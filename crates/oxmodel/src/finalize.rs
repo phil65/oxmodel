@@ -41,25 +41,32 @@ fn ids(module: &Module) -> impl Iterator<Item = DefId> + use<> {
 
 /// Rebuild every type of the module; `f` sees the module as it was before.
 fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
-    let mut bodies = Vec::with_capacity(module.defs.len());
+    let mut types = Vec::new();
+    let mut map = |ty: &Ty| types.push(ty.clone().map(&mut |ty| f(module, ty)));
     for def in &module.defs {
-        let mut map = |ty: &Ty| ty.clone().map(&mut |ty| f(module, ty));
-        let mut body = def.body.clone();
-        match &mut body {
-            Body::Alias(ty) => *ty = map(ty),
+        match &def.body {
+            Body::Alias(ty) => map(ty),
             Body::Class(class) => {
-                for field in &mut class.fields {
-                    field.ty = map(&field.ty);
-                }
-                if let Extra::Typed(ty) = &mut class.extra {
-                    *ty = map(ty);
+                class.fields.iter().for_each(|field| map(&field.ty));
+                if let Extra::Typed(ty) = &class.extra {
+                    map(ty);
                 }
             }
         }
-        bodies.push(body);
     }
-    for (def, body) in module.defs.iter_mut().zip(bodies) {
-        def.body = body;
+    // In the same order.
+    let mut types = types.into_iter();
+    let mut set = |ty: &mut Ty| *ty = types.next().expect("one for each");
+    for def in &mut module.defs {
+        match &mut def.body {
+            Body::Alias(ty) => set(ty),
+            Body::Class(class) => {
+                class.fields.iter_mut().for_each(|field| set(&mut field.ty));
+                if let Extra::Typed(ty) = &mut class.extra {
+                    set(ty);
+                }
+            }
+        }
     }
 }
 

@@ -266,10 +266,14 @@ fn leads_out(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
             let out = |value: &Value| value.as_str().is_some_and(|r| !r.starts_with('#'));
-            let mapping = map.get("mapping").and_then(Value::as_object);
-            map.get("$ref").is_some_and(out)
-                || mapping.is_some_and(|m| m.values().any(|v| out(v) && is_reference(v)))
-                || map.values().any(leads_out)
+            map.iter().any(|(key, value)| match value {
+                Value::String(_) => key == "$ref" && out(value),
+                Value::Object(inner) => {
+                    (key == "mapping" && inner.values().any(|v| out(v) && is_reference(v)))
+                        || leads_out(value)
+                }
+                value => leads_out(value),
+            })
         }
         Value::Array(items) => items.iter().any(leads_out),
         _ => false,

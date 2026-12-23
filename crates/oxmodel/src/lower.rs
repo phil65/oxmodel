@@ -22,6 +22,15 @@ const MAX_COMBINATIONS: usize = 64;
 /// Deeper nesting (only possible in pathological documents) becomes `Any`.
 const MAX_DEPTH: usize = 96;
 
+/// What `check_keywords` looks at next to the `UNSUPPORTED` ones.
+const CHECKED: &[&str] = &[
+    "allOf",
+    "patternProperties",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "uniqueItems",
+];
+
 /// Keywords that restrict values in a way the generated types don't check.
 const UNSUPPORTED: &[&str] = &[
     "not",
@@ -1398,6 +1407,14 @@ impl<'a> Lowerer<'a> {
         let Some(map) = schema.as_object() else {
             return;
         };
+        // Most schemas have none of them: one pass instead of a lookup for each.
+        let checked = |key: &String| {
+            let key = key.as_str();
+            CHECKED.contains(&key) || UNSUPPORTED.contains(&key)
+        };
+        if !map.keys().any(checked) {
+            return;
+        }
         for keyword in UNSUPPORTED
             .iter()
             .filter(|keyword| map.contains_key(**keyword))
