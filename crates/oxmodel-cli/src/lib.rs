@@ -138,11 +138,17 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         io::stdout().write_all(generated.code.as_bytes())?;
         return Ok(0);
     };
+    // Before the first of two files is written.
+    if output.is_dir() {
+        return Err(format!("{}: is a folder", output.display()).into());
+    }
     let mut files = vec![(output.clone(), generated.code)];
     if let (Some(module), Some(types)) = (&args.types_module, generated.types) {
         let name = module.rsplit('.').next().unwrap_or_default();
         let path = output.with_file_name(format!("{name}.py"));
-        if path == *output {
+        // For Windows and macOS, `Types.py` is the same file.
+        let same = |file: &Path| file.to_string_lossy().to_lowercase();
+        if same(&path) == same(output) {
             return Err(format!("{}: both modules would be this file", path.display()).into());
         }
         // First, as the other one imports it.

@@ -315,7 +315,11 @@ type Pets = list[Pet]
     );
     fs::write(at("kinds.py"), "").unwrap();
     assert_eq!(run("models.py", &["--check"]), 1);
-    assert_eq!(run("kinds.py", &[]), 2);
+    fs::create_dir(at("sub")).unwrap();
+    for output in ["kinds.py", "Kinds.py", "sub"] {
+        assert_eq!(run(output, &[]), 2);
+    }
+    assert_eq!(fs::read_to_string(at("kinds.py")).unwrap(), "");
 }
 
 #[test]

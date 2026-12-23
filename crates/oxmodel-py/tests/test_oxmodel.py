@@ -481,9 +481,9 @@ def test_load():
         "properties": {
             "at": {"type": "string", "format": "date"},
             "children": {"type": "array", "items": {"$ref": "#"}},
-            "owner": {"$ref": "#/$defs/OxmodelBase"},
+            "owner": {"$ref": "#/$defs/_OxmodelBase"},
         },
-        "$defs": {"OxmodelBase": {"type": "object", "properties": {"x": {"type": "integer"}}}},
+        "$defs": {"_OxmodelBase": {"type": "object", "properties": {"x": {"type": "integer"}}}},
     }
     model = oxmodel.load(schema, base_class=Base)
     assert model.__name__ == "Node"
@@ -499,6 +499,26 @@ def test_load():
     for other in ({"type": "array"}, document({"A": {"type": "object"}})):
         with pytest.raises(oxmodel.OxmodelError, match="there is no class"):
             oxmodel.load(other)
+
+
+def test_load_circles():
+    day = {"type": "string", "format": "date"}
+    schemas = {
+        "A": {"type": "object", "properties": {"b": ref("B"), "sub": ref("Sub"), "day": day}},
+        "B": {"type": "object", "properties": {"a": ref("A"), "c": ref("C"), "day": day}},
+        "C": {"type": "object", "properties": {"b": ref("B"), "day": day}},
+        "Sub": {"allOf": [ref("A"), {"type": "object", "properties": {"c": ref("C")}}]},
+    }
+    types = oxmodel.generate(document(schemas)).load()
+    assert issubclass(types["Sub"], types["A"])
+    deep = {"day": "2026-01-01"}
+    data = {"b": {"a": {"sub": {"c": {"b": deep}, "day": "2026-01-02"}}, "c": {"b": deep}}}
+    for name, value in (("A", data), ("B", data["b"]), ("C", {"b": data["b"]}), ("Sub", data)):
+        model = types[name].model_validate(value)
+        assert model.model_dump(mode="json", exclude_unset=True) == value
+    for circle in ({"$ref": "#"}, {"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#"}}}):
+        with pytest.raises(oxmodel.OxmodelError, match="there is no class"):
+            oxmodel.load(circle)
 
 
 def test_load_all():

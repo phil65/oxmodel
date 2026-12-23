@@ -20,7 +20,8 @@ type Source = str | bytes | os.PathLike[str] | Mapping[str, Any]
 
 __all__ = ["Generated", "OxmodelError", "Warning", "__version__", "generate", "load"]
 
-_BASE_MODULE, _BASE = "oxmodel_given", "OxmodelBase"
+# No schema gets a name with an underscore in front.
+_BASE_MODULE, _BASE = "oxmodel_given", "_OxmodelBase"
 
 
 @dataclass(frozen=True, slots=True)
