@@ -26,6 +26,12 @@ struct Args {
     /// Class to derive the models from, instead of `pydantic.BaseModel`
     #[arg(long, value_name = "PACKAGE.CLASS")]
     base_class: Option<String>,
+    /// Generate the schemas written inline in request bodies and responses too
+    #[arg(long)]
+    operations: bool,
+    /// Use one class for inline objects that are the same
+    #[arg(long)]
+    merge_classes: bool,
     /// Name all fields in `snake_case`, with the original name as alias
     #[arg(long)]
     snake_case: bool,
@@ -74,6 +80,8 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
     let options = Options {
         class_name: args.class_name.clone(),
         base_class: args.base_class.clone(),
+        operations: args.operations,
+        merge_classes: args.merge_classes,
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,
         formats: !args.no_formats,

@@ -5,16 +5,24 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty};
+use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
+use crate::lower::integer_bound;
 use crate::names::field_name;
 use crate::{Options, Warning};
 
 pub fn finalize(module: &mut Module, options: &Options) {
+    if options.merge_classes {
+        merge_classes(module);
+    }
     let nullable: Vec<bool> = (0..module.defs.len())
         .map(|i| module.defs[i].nullable)
         .collect();
     map_types(module, |_, ty| match ty {
         Ty::Named(id) if nullable[id.0] => ty.nullable(),
+        ty => ty,
+    });
+    map_types(module, |_, ty| match ty {
+        Ty::Union(union) => Ty::Union(separate_numbers(union)),
         ty => ty,
     });
     break_alias_cycles(module);
@@ -49,6 +57,103 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     }
     for (def, body) in module.defs.iter_mut().zip(bodies) {
         def.body = body;
+    }
+}
+
+/// For Python, `0 == False` and `1 == True`: Pydantic would read the integer 0 as `False` for
+/// `float | Literal[False]`. With `int` as a member of its own and literals last it doesn't.
+fn separate_numbers(mut union: Union) -> Union {
+    let is_literal = |ty: &Ty| matches!(ty, Ty::Literal(_));
+    let mixed = |ty: &Ty| matches!(ty, Ty::Literal(v) if v.iter().any(|v| !v.is_string()));
+    if !union.members.iter().any(mixed) {
+        return union;
+    }
+    let integer = |ty: &Ty| match ty {
+        Ty::Atom(Atom::Float) => Some(Ty::Atom(Atom::Int)),
+        Ty::Constrained(inner, constraints) if **inner == Ty::Atom(Atom::Float) => {
+            let mut constraints = constraints.clone();
+            constraints.retain_mut(|constraint| match constraint {
+                Constraint::Number(name, number) => integer_bound(name, number),
+                _ => true,
+            });
+            Some(Ty::Atom(Atom::Int).constrained(constraints))
+        }
+        _ => None,
+    };
+    let known = |ty: &Ty| match ty {
+        Ty::Constrained(inner, _) => **inner == Ty::Atom(Atom::Int),
+        ty => *ty == Ty::Atom(Atom::Int),
+    };
+    let place = union.members.iter().position(|ty| integer(ty).is_some());
+    if let Some(place) = place
+        && !union.members.iter().any(known)
+    {
+        let integer = integer(&union.members[place]).expect("just found");
+        union.members.insert(place, integer);
+    }
+    union.members.sort_by_key(is_literal);
+    union
+}
+
+/// Replace inline classes that are the same as another one. The shortest name stays, or that of
+/// a schema with a name in the document.
+fn merge_classes(module: &mut Module) {
+    let named: HashSet<DefId> = module.names.iter().map(|(_, id)| *id).collect();
+    let mut order: Vec<DefId> = ids(module).collect();
+    order.sort_by_key(|id| (!named.contains(id), module.def(*id).name.len()));
+    // Classes can become the same when those in them have.
+    loop {
+        let mut known: HashMap<String, DefId> = HashMap::new();
+        let mut instead: HashMap<DefId, DefId> = HashMap::new();
+        for id in &order {
+            let def = module.def(*id);
+            if let Some(class) = def.class() {
+                let content = format!("{:?}", (&def.description, def.nullable, class));
+                match known.get(&content) {
+                    Some(same) if !named.contains(id) => {
+                        instead.insert(*id, *same);
+                    }
+                    Some(_) => {}
+                    None => {
+                        known.insert(content, *id);
+                    }
+                }
+            }
+        }
+        if instead.is_empty() {
+            return;
+        }
+        // The others move up.
+        let mut kept = 0;
+        let moved = ids(module).map(|id| {
+            let new = DefId(kept);
+            kept += usize::from(!instead.contains_key(&id));
+            new
+        });
+        let moved: Vec<DefId> = moved.collect();
+        let target = |id: DefId| moved[instead.get(&id).unwrap_or(&id).0];
+        map_types(module, |_, ty| match ty {
+            Ty::Named(id) => Ty::Named(target(id)),
+            ty => ty,
+        });
+        let mut index = 0;
+        module.defs.retain(|_| {
+            index += 1;
+            !instead.contains_key(&DefId(index - 1))
+        });
+        for def in &mut module.defs {
+            if let Body::Class(class) = &mut def.body {
+                class.base = class.base.map(target);
+            }
+        }
+        for (_, id) in &mut module.names {
+            *id = target(*id);
+        }
+        order.retain(|id| !instead.contains_key(id));
+        for id in &mut order {
+            *id = moved[id.0];
+        }
+        // `named` ids move too: they are the first ones and none before them goes away.
     }
 }
 

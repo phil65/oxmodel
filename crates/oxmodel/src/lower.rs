@@ -10,7 +10,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value};
 use typed_arena::Arena;
 
-use crate::document::{Document, normalize_ref, unescape};
+use crate::document::{Document, Named, normalize_ref, unescape};
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
 use crate::merge::{merge, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
@@ -243,6 +243,12 @@ impl<'a> Lowerer<'a> {
     /// Add the named schemas and, last, the document's own.
     fn register(&mut self) -> Result<Vec<(String, DefId)>, Error> {
         let mut schemas = self.document.schemas()?;
+        if self.options.operations {
+            let inline = crate::operations::inline_schemas(self.document).into_iter();
+            schemas.extend(inline.filter(|named| {
+                reference(named.schema).is_none() || !self.plain_ref(named.schema)
+            }));
+        }
         let mut names = vec![None; schemas.len()];
         if let Some(name) = &self.options.class_name {
             self.check_class_name(name)?;
@@ -250,29 +256,30 @@ impl<'a> Lowerer<'a> {
         let root = self.document.root();
         let own = self.document.is_schema && self.root_is_definition(schemas.is_empty());
         if own {
-            schemas.push((ROOT, ROOT.into(), root));
+            schemas.push(Named {
+                key: ROOT.into(),
+                pointer: ROOT.into(),
+                name: self.root_name(),
+                schema: root,
+            });
             // A name that was asked for goes first, others after those of the definitions.
             let name = self.options.class_name.as_deref();
             names.push(name.map(|name| self.names.take(name)));
         }
         // Schemas whose name is a class name already keep it, whatever the others are called.
         for exact in [true, false] {
-            for ((key, pointer, _), name) in schemas.iter().zip(&mut names) {
-                let candidate = if pointer == ROOT {
-                    self.root_name()
-                } else {
-                    TypeNames::candidate(key)
-                };
-                if name.is_none() && (candidate == *key) == exact {
+            for (named, name) in schemas.iter().zip(&mut names) {
+                let candidate = TypeNames::candidate(&named.name);
+                if name.is_none() && (candidate == named.key) == exact {
                     *name = Some(self.names.take(&candidate));
                 }
             }
         }
         let mut ids = Vec::new();
-        for ((key, reference, schema), name) in schemas.into_iter().zip(names) {
-            let id = self.add_slot(Some(schema), name.expect("named above"));
-            self.by_ref.insert(reference, id);
-            ids.push((key.into(), id));
+        for (named, name) in schemas.into_iter().zip(names) {
+            let id = self.add_slot(Some(named.schema), name.expect("named above"));
+            self.by_ref.insert(named.pointer, id);
+            ids.push((named.key, id));
         }
         // Or the document is only a reference to one of its definitions.
         if self.document.is_schema
@@ -1507,7 +1514,7 @@ fn bounds(schema: &Value, integer: bool) -> Vec<Constraint> {
 }
 
 /// Make a bound of an integer an integer itself; `false` if it says nothing about integers.
-fn integer_bound(name: &mut &'static str, number: &mut serde_json::Number) -> bool {
+pub fn integer_bound(name: &mut &'static str, number: &mut serde_json::Number) -> bool {
     if !number.is_f64() {
         return true;
     }

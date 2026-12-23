@@ -234,7 +234,7 @@ pub enum Default {
     Validated(Value),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Field {
     /// The property in the document.
     pub wire: String,
@@ -246,7 +246,7 @@ pub struct Field {
     pub deprecated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Class {
     pub base: Option<DefId>,
     pub fields: Vec<Field>,

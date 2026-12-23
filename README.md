@@ -70,6 +70,13 @@ class Pet(BaseModel):
   additional properties: there, `links` would be another property.
 - **Nothing is dropped silently.** What the models don't check is a warning; `--strict` makes it an error.
 
+## Requests and responses
+
+By default only the named schemas of an OpenAPI document (`components.schemas`) are generated, and what they refer to.
+With `--operations`, schemas written inline in request bodies and responses get a name from the `operationId`:
+`CreatePetBody`, `CreatePetResponse` (the first 2xx) and `CreatePetResponse404`. This covers JSON and form contents.
+In `generated.names` they have their JSON pointer (`#/paths/~1pets/post/requestBody/content/application~1json/schema`).
+
 ## JSON Schema
 
 A document without `openapi` or `swagger` is read as JSON Schema, draft 4 to 2020-12. The schema itself becomes a
@@ -110,6 +117,8 @@ write the same code, so this compares the tools, not two implementations of one.
 |---|---|---|
 | `--class-name Settings` | `class_name=` | the name for a JSON Schema itself |
 | `--base-class my.pkg.Base` | `base_class=` | derive the models from this class |
+| `--operations` | `operations=True` | also generate the schemas written inline in request bodies and responses |
+| `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--no-descriptions` | `descriptions=False` | no docstrings and field descriptions |
 | `--no-formats` | `formats=False` | `str` for `date-time`, `uuid`, `uri`, ... |
@@ -124,8 +133,7 @@ oxmodel is young and does one thing. If you need more,
 
 **Input**
 
-- Only `components.schemas` (and `definitions` of Swagger 2.0) and what they refer to. Schemas written inline in
-  operations (request bodies, responses, parameters) are not generated.
+- No models for query, path and header parameters, nor for contents other than JSON and forms.
 - No references to other files or URLs: they become `Any`, with a warning. Bundle the document first.
 - JSON Schema: no draft 3, and no `$dynamicRef` / `$recursiveRef` (with a warning).
 - No GraphQL, Avro, Protobuf or example data.
@@ -135,7 +143,6 @@ oxmodel is young and does one thing. If you need more,
 - Only Pydantic v2 `BaseModel`: no dataclasses, `TypedDict` or `msgspec`.
 - One module; schema names with dots (`billing.alert`) don't become packages.
 - No `Enum` classes, no templates, no hooks for own types or names.
-- Identical inline objects are not merged into one class.
 - `title`, `examples`, `readOnly` / `writeOnly` and `x-*` extensions are not in the models.
 
 **Validation: where the models accept more than the schema**

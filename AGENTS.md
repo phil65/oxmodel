@@ -12,11 +12,12 @@ what is missing, benchmarks); keep it in step with behavior changes.
 - `crates/oxmodel/`: the library, a pipeline:
   - `document`: JSON / YAML → `serde_json::Value`, references, named schemas.
   - `json_schema`: only for JSON Schema documents: rewrites references by `$id` and anchor to pointers, drafts.
+  - `operations`: only with the option: inline schemas of request bodies and responses, and their names.
   - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
     members, unions). `plan_object` decides between base class, flattening and `dict`;
     `distribute` multiplies out unions next to other keywords; `merge` combines scalar schemas.
   - `ir`: types, classes, aliases.
-  - `finalize`: what needs all definitions: `null` of referenced classes, regex engines, field names,
+  - `finalize`: what needs all definitions: identical classes (option), numbers next to boolean literals, `null` of referenced classes, regex engines, field names,
     discriminators, defaults (in this order: each step reads the ones before).
   - `order`: definitions after those they use; bases always first.
   - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings.

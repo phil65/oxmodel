@@ -320,9 +320,16 @@ def check(
     else:
         schemas = root.get("schemas") or document["definitions"]
     old = not plain and str(document.get("openapi", "2")).startswith(("2", "3.0"))
+    # The schemas of operations have their pointer as name.
+    places = [name for name in generated.names if name.startswith("#/") and name not in schemas]
+    schemas = {
+        **schemas,
+        **{name: Maker(document, random.Random()).resolve(name) for name in places},
+    }
     changed = {name: modern(schema) if old else schema for name, schema in schemas.items()}
     checker = formats()
-    referee = {"components": {"schemas": changed}} if root else {"definitions": changed}
+    components = {name: schema for name, schema in changed.items() if name not in places}
+    referee = {"components": {"schemas": components}} if root else {"definitions": components}
     rng = random.Random(seed)
     maker = Maker(document if plain else referee, rng)
     formatted = [text for name in FORMATS for text in TEXTS.get(name, [])]
@@ -342,7 +349,8 @@ def check(
                 break
             if name not in validators:
                 pointer = name.replace("~", "~0").replace("/", "~1")
-                schema = {"$ref": f"#/{prefix}/{pointer}", **referee}
+                own = changed[name] if name in places else {"$ref": f"#/{prefix}/{pointer}"}
+                schema = {"allOf": [own], **referee}
                 try:
                     adapter = TypeAdapter(getattr(module, generated.names[name]))
                 except Exception as error:  # noqa: BLE001
@@ -407,12 +415,15 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--show", type=int, default=12, help="examples per kind of problem")
     parser.add_argument("--snake-case", action="store_true")
+    parser.add_argument("--operations", action="store_true")
+    parser.add_argument("--merge-classes", action="store_true")
     parser.add_argument(
         "--levels", type=int, default=99, help="skip deeper payloads (jsonschema can be slow)"
     )
     args = parser.parse_args()
     warnings.simplefilter("ignore")
-    options = {"levels": args.levels, "snake_case": args.snake_case}
+    options = {key: getattr(args, key) for key in ("levels", "snake_case", "operations")}
+    options["merge_classes"] = args.merge_classes
     bad = check(args.document, args.seconds, args.seed, args.show, **options)
     sys.exit(1 if bad else 0)
 

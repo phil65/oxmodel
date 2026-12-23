@@ -13,6 +13,7 @@ mod layout;
 mod lower;
 mod merge;
 mod names;
+mod operations;
 mod order;
 mod python;
 
@@ -28,6 +29,10 @@ pub struct Options {
     pub class_name: Option<String>,
     /// Dotted path of the class the models derive from, instead of `pydantic.BaseModel`.
     pub base_class: Option<String>,
+    /// Generate the schemas written inline in request bodies and responses too.
+    pub operations: bool,
+    /// Use one class for inline objects that are the same.
+    pub merge_classes: bool,
     /// Write descriptions as docstrings and `Field(description=...)`.
     pub descriptions: bool,
     /// Rename all fields to `snake_case` (with an alias for the name in the document).
@@ -46,6 +51,8 @@ impl Default for Options {
         Self {
             class_name: None,
             base_class: None,
+            operations: false,
+            merge_classes: false,
             descriptions: true,
             snake_case: false,
             formats: true,
@@ -77,7 +84,7 @@ pub struct Generated {
     /// Where the models accept more than the document says, in document order.
     pub warnings: Vec<Warning>,
     /// The class or type alias of each named schema: (schema name, Python name). A JSON Schema
-    /// itself has the name `#`.
+    /// itself has the name `#`, schemas of operations have their pointer.
     pub names: Vec<(String, String)>,
 }
 

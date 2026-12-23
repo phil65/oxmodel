@@ -166,7 +166,8 @@ def main() -> None:
         runs += 1
         try:
             signal.alarm(20)  # ends the process
-            build(oxmodel.generate(text).code)
+            both = rng.random() < 0.5
+            build(oxmodel.generate(text, operations=both, merge_classes=both).code)
         except (Exception, BaseException) as error:
             if isinstance(error, KeyboardInterrupt):
                 raise

@@ -940,3 +940,172 @@ fn unevaluated_properties_next_to_an_external_reference() {
     let code = schema(&document, &Options::default()).code;
     assert!(!code.contains("forbid"), "{code}");
 }
+
+// ---- operations and identical classes
+
+#[test]
+fn schemas_in_operations() {
+    let pet = json!({"$ref": "#/components/schemas/Pet"});
+    let json = |schema: Value| json!({"content": {"application/json": {"schema": schema}}});
+    let form = json!({"type": "object", "properties": {"file": {"type": "string"}}});
+    let document = json!({
+        "openapi": "3.1.0",
+        "paths": {
+            "/pets/{id}": {
+                "get": {"operationId": "pets.get", "responses": {
+                    "200": json(pet.clone()),
+                    "404": {"$ref": "#/components/responses/NotFound"},
+                }},
+                "post": {"operationId": "pets.add", "requestBody": {"content": {
+                    "multipart/form-data": {"schema": form},
+                    "application/json": {"schema": {"type": "object", "required": ["name"],
+                                                    "properties": {"name": {"type": "string"}}}},
+                    "text/plain": {"schema": {"type": "string"}},
+                }}, "responses": {
+                    "201": json(json!({"type": "array", "items": pet})),
+                    "409": json(json!({"type": "object", "properties": {"holder": pet}})),
+                }},
+            },
+            "/ping": {"get": {"responses": {"200": json(json!({"type": "boolean"}))}}},
+        },
+        "components": {
+            "schemas": {"Pet": {"type": "string"}},
+            "responses": {"NotFound": json(json!({"type": "object", "properties": {"id": {"type": "string"}}}))},
+        },
+    });
+    let names = |operations: bool| {
+        let options = Options {
+            operations,
+            ..Options::default()
+        };
+        schema(&document, &options).names
+    };
+    assert_eq!(names(false).len(), 1);
+    let names = names(true);
+    let python: Vec<_> = names.iter().map(|(_, name)| name.as_str()).collect();
+    assert_eq!(
+        python,
+        [
+            "Pet",
+            "NotFoundResponse",
+            "PetsAddBody",
+            "PetsAddBodyFormData",
+            "PetsAddResponse",
+            "PetsAddResponse409",
+            "GetPingResponse",
+        ]
+    );
+    assert_eq!(
+        names[2].0,
+        "#/paths/~1pets~1{id}/post/requestBody/content/application~1json/schema"
+    );
+}
+
+#[test]
+fn schemas_in_swagger_operations() {
+    let document = json!({
+        "swagger": "2.0",
+        "paths": {"/a": {"post": {
+            "operationId": "add",
+            "parameters": [{"in": "query", "name": "q"},
+                           {"in": "body", "name": "b", "schema": {"type": "object", "properties": {"x": {"type": "integer"}}}}],
+            "responses": {"200": {"schema": {"type": "array", "items": {"$ref": "#/definitions/A"}}}},
+        }}},
+        "definitions": {"A": {"type": "string"}},
+    });
+    let options = Options {
+        operations: true,
+        ..Options::default()
+    };
+    check(
+        &definitions(&schema(&document, &options).code),
+        "
+type A = str
+
+
+class AddBody(BaseModel):
+    x: int | None = None
+
+
+type AddResponse = list[A]
+",
+    );
+}
+
+#[test]
+fn identical_classes() {
+    let icon = json!({"type": "object", "properties": {"size": {"type": "object", "properties": {"px": {"type": "integer"}}}}});
+    let point = json!({"type": "object", "properties": {"x": {"type": "integer"}}});
+    let document = json!({
+        "title": "Root",
+        "properties": {"project": {"type": "object", "properties": {"icon": icon}}, "icon": icon, "at": point},
+        "$defs": {"Point": point, "SamePoint": point},
+    });
+    let options = Options {
+        merge_classes: true,
+        ..Options::default()
+    };
+    let generated = schema(&document, &options);
+    check(
+        &definitions(&generated.code),
+        "
+class Point(BaseModel):
+    x: int | None = None
+
+
+class SamePoint(BaseModel):
+    x: int | None = None
+
+
+class RootIconSize(BaseModel):
+    px: int | None = None
+
+
+class RootIcon(BaseModel):
+    size: RootIconSize | None = None
+
+
+class RootProject(BaseModel):
+    icon: RootIcon | None = None
+
+
+class Root(BaseModel):
+    project: RootProject | None = None
+    icon: RootIcon | None = None
+    at: Point | None = None
+",
+    );
+    let names: Vec<_> = generated
+        .names
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect();
+    assert_eq!(names, ["Point", "SamePoint", "Root"]);
+}
+
+#[test]
+fn numbers_next_to_boolean_literals() {
+    let off = json!({"enum": [false, "auto"]});
+    let code = body(&json!({
+        "A": {"anyOf": [off, {"type": "number"}]},
+        "B": {"anyOf": [{"type": "number", "minimum": 0.5}, off]},
+        "C": {"anyOf": [off, {"type": "integer"}]},
+        "D": {"anyOf": [{"enum": ["auto"]}, {"type": "number"}]},
+    }));
+    check(
+        &code,
+        r#"
+type A = int | float | Literal[False, "auto"]
+
+type B = (
+    Annotated[int, Field(ge=1)]
+    | Annotated[float, Field(ge=0.5)]
+    | Literal[False, "auto"]
+)
+
+type C = int | Literal[False, "auto"]
+
+type D = Literal["auto"] | float
+"#,
+    );
+}

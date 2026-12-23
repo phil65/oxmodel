@@ -28,6 +28,16 @@ pub enum Error {
     BaseClass(String),
 }
 
+/// A schema that gets a definition of its own.
+pub struct Named<'a> {
+    /// What the document calls it; for a schema without a name, its pointer.
+    pub key: String,
+    pub pointer: String,
+    /// Text to make the class name from.
+    pub name: String,
+    pub schema: &'a Value,
+}
+
 /// A parsed OpenAPI document or JSON Schema.
 pub struct Document {
     root: Value,
@@ -82,8 +92,8 @@ impl Document {
         &self.root
     }
 
-    /// The named schemas in document order: name, reference and schema.
-    pub fn schemas(&self) -> Result<Vec<(&str, String, &Value)>, Error> {
+    /// The named schemas in document order.
+    pub fn schemas(&self) -> Result<Vec<Named<'_>>, Error> {
         let mut schemas = Vec::new();
         let mut found = self.is_schema;
         for prefix in self.prefixes {
@@ -93,7 +103,12 @@ impl Document {
             found = true;
             schemas.extend(named.iter().map(|(name, schema)| {
                 let token = name.replace('~', "~0").replace('/', "~1");
-                (name.as_str(), format!("{prefix}/{token}"), schema)
+                Named {
+                    key: name.clone(),
+                    pointer: format!("{prefix}/{token}"),
+                    name: name.clone(),
+                    schema,
+                }
             }));
         }
         let problem = "no component schemas (`components.schemas`)";
@@ -269,7 +284,10 @@ mod tests {
             br#"{"openapi":"3.1.0","components":{"schemas":{"a/b c":{"x":[1,2]}}}}"#,
         )
         .unwrap();
-        assert_eq!(doc.schemas().unwrap()[0].1, "#/components/schemas/a~1b c");
+        assert_eq!(
+            doc.schemas().unwrap()[0].pointer,
+            "#/components/schemas/a~1b c"
+        );
         assert_eq!(
             doc.resolve("#/components/schemas/a~1b%20c/x/1"),
             Some(&Value::from(2))

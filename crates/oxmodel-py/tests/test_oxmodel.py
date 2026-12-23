@@ -70,6 +70,26 @@ def test_json_schema(tmp_path: Path):
         oxmodel.generate(schema, class_name="not a name")
 
 
+def test_zero_is_not_false():
+    models = load({"A": {"anyOf": [{"type": "number"}, {"enum": [False]}]}})
+    adapter = TypeAdapter(models.A)
+    for text in ("0", "false", "1", "0.5"):
+        assert adapter.dump_json(adapter.validate_json(text)) == text.encode()
+
+
+def test_operations_and_merged_classes():
+    answer = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+    content = {"content": {"application/json": {"schema": answer}}}
+    paths = {
+        path: {"get": {"operationId": f"get_{path[1:]}", "responses": {"200": content}}}
+        for path in ("/a", "/bb")
+    }
+    source = {**document({}), "paths": paths}
+    assert oxmodel.generate(source).names == {}
+    names = oxmodel.generate(source, operations=True, merge_classes=True).names
+    assert list(names.values()) == ["GetAResponse", "GetBbResponse"]
+
+
 def test_pydantic_reads_back_its_own_schema():
     class Item(BaseModel):
         price: float
