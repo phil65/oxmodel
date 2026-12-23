@@ -13,7 +13,7 @@ pub fn emit(module: &Module, order: &[DefId], options: &Options) -> String {
         options,
         base: "BaseModel",
         imports: BTreeMap::new(),
-        datetime: false,
+        modules: BTreeSet::new(),
         out: Writer::new(options.line_length),
     };
     if let Some(path) = &options.base_class {
@@ -45,7 +45,8 @@ struct Emitter<'a> {
     base: &'a str,
     /// Imported names by module.
     imports: BTreeMap<&'a str, BTreeSet<&'a str>>,
-    datetime: bool,
+    /// Modules imported as a whole.
+    modules: BTreeSet<&'static str>,
     out: Writer,
 }
 
@@ -70,11 +71,11 @@ impl<'a> Emitter<'a> {
             .imports
             .iter()
             .partition(|(module, _)| standard.contains(module));
-        if self.datetime || !standard.is_empty() {
+        if !self.modules.is_empty() || !standard.is_empty() {
             head.out.push('\n');
         }
-        if self.datetime {
-            head.line(0, "import datetime as dt");
+        for module in &self.modules {
+            head.line(0, &format!("import {module}"));
         }
         for (i, group) in [standard, other].iter().enumerate() {
             if i == 1 && !group.is_empty() {
@@ -166,9 +167,6 @@ impl<'a> Emitter<'a> {
             config.push("validate_by_name=True");
             config.push("serialize_by_alias=True");
         }
-        if class.python_regex {
-            config.push("regex_engine=\"python-re\"");
-        }
         let guarded = |field: &Field| {
             ["model_validate", "model_dump"]
                 .iter()
@@ -242,8 +240,17 @@ impl<'a> Emitter<'a> {
                     Constraint::Number(name, number) => format!("{name}={number}"),
                     Constraint::Length(name, length) => format!("{name}={length}"),
                     Constraint::Pattern(pattern) => format!("pattern={}", python::string(pattern)),
+                    Constraint::PythonPattern(pattern) => {
+                        format!("pattern=re.compile({})", python::string(pattern))
+                    }
                 });
                 let args = args.map(Expr::atom).collect();
+                if constraints
+                    .iter()
+                    .any(|c| matches!(c, Constraint::PythonPattern(_)))
+                {
+                    self.modules.insert("re");
+                }
                 self.annotated(inner, args)
             }
             Ty::Nullable(inner) => {
@@ -286,7 +293,9 @@ impl<'a> Emitter<'a> {
             Atom::Uuid => self.import("uuid", name),
             Atom::Ipv4 | Atom::Ipv6 => self.import("ipaddress", name),
             Atom::Url | Atom::DateTime | Atom::Base64 => self.import("pydantic", name),
-            Atom::Date | Atom::Time | Atom::Duration => self.datetime = true,
+            Atom::Date | Atom::Time | Atom::Duration => {
+                self.modules.insert("datetime as dt");
+            }
             Atom::None | Atom::Bool | Atom::Int | Atom::Float | Atom::Str | Atom::Bytes => {}
         }
         Expr::atom(name)

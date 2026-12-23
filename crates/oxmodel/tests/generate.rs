@@ -289,6 +289,25 @@ class Both(BaseModel):
 }
 
 #[test]
+fn all_of_allows_null_if_all_members_do() {
+    check(
+        &body_30(&json!({
+            "A": {"type": "object", "required": ["both", "one"], "properties": {
+                "both": {"allOf": [{"type": "string", "nullable": true},
+                                   {"type": "string", "nullable": true, "maxLength": 3}]},
+                "one": {"allOf": [{"type": "string", "nullable": true},
+                                  {"type": "string", "maxLength": 3}]},
+            }},
+        })),
+        r"
+class A(BaseModel):
+    both: Annotated[str, Field(max_length=3)] | None
+    one: Annotated[str, Field(max_length=3)]
+",
+    );
+}
+
+#[test]
 fn all_of_with_scalars_keeps_the_narrower_limits() {
     check(
         &body(&json!({
@@ -521,12 +540,10 @@ fn patterns_and_their_engines() {
     check(
         &body(&schemas),
         r#"
-type Slug = Annotated[str, Field(pattern="^(?!-)[a-z-]+$")]
+type Slug = Annotated[str, Field(pattern=re.compile("^(?!-)[a-z-]+$"))]
 
 
 class A(BaseModel):
-    model_config = ConfigDict(regex_engine="python-re")
-
     slug: Slug | None = None
     bad: str | None = None
 

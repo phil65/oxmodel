@@ -48,6 +48,18 @@ TEXTS = {
 FORMATS = {"date-time", "time", "duration", "uri", "url", "decimal", "ipv6", "byte"}
 
 
+def formats() -> jsonschema.FormatChecker:
+    """Make the referee accept only the known texts for the formats that become types."""
+    checker = jsonschema.FormatChecker(formats=())
+    for name, texts in TEXTS.items():
+
+        def known(value: object, texts: list[str] = texts) -> bool:
+            return not isinstance(value, str) or value in texts
+
+        checker.checks(name)(known)
+    return checker
+
+
 def modern(schema: Any) -> Any:
     """Rewrite the OpenAPI 3.0 dialect to JSON Schema 2020-12."""
     if isinstance(schema, list):
@@ -269,7 +281,9 @@ def check(path: Path, seconds: float, seed: int, limit: int, **options: Any) -> 
     root = document.get("components") or {}
     prefix = "components/schemas" if root else "definitions"
     schemas = root.get("schemas") or document["definitions"]
-    changed = {name: modern(schema) for name, schema in schemas.items()}
+    old = str(document.get("openapi", "2")).startswith(("2", "3.0"))
+    changed = {name: modern(schema) if old else schema for name, schema in schemas.items()}
+    checker = formats()
     referee = {"components": {"schemas": changed}} if root else {"definitions": changed}
     rng = random.Random(seed)
     maker = Maker(referee, rng)
@@ -297,7 +311,10 @@ def check(path: Path, seconds: float, seed: int, limit: int, **options: Any) -> 
                     problems["broken"].append(f"{name}: {error}")
                     names = [n for n in names if n != name]
                     continue
-                validators[name] = jsonschema.Draft202012Validator(schema), adapter
+                validators[name] = (
+                    jsonschema.Draft202012Validator(schema, format_checker=checker),
+                    adapter,
+                )
             validator, adapter = validators[name]
             payload = maker.make(changed[name])
             if payload is None and isinstance(getattr(module, generated.names[name]), type):

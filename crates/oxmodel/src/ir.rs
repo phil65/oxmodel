@@ -69,6 +69,8 @@ pub enum Constraint {
     Number(&'static str, Number),
     Length(&'static str, u64),
     Pattern(String),
+    /// A pattern for Python's `re` (look-around, backreferences).
+    PythonPattern(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,8 +251,6 @@ pub struct Class {
     pub base: Option<DefId>,
     pub fields: Vec<Field>,
     pub extra: Extra,
-    /// Some pattern needs Python's `re` (look-around, backreferences).
-    pub python_regex: bool,
 }
 
 #[derive(Debug, Clone)]

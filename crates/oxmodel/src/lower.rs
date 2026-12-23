@@ -500,6 +500,58 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether every part allows `null`, and at least one says so.
+    fn null_in_all(&mut self, parts: &[Part<'a>]) -> bool {
+        let mut verdicts = parts.iter().map(|part| match part {
+            Part::Full(schema) => self.null_verdict(schema, 0),
+            Part::Own(schema) => own_null_verdict(schema),
+            Part::Union(schema, key) => self.union_null_verdict(schema, key, 0),
+        });
+        let mut said = false;
+        verdicts.all(|verdict| {
+            said |= verdict == Some(true);
+            verdict != Some(false)
+        }) && said
+    }
+
+    /// Whether a schema allows `null`; `None` if it doesn't say anything about types.
+    fn null_verdict(&mut self, schema: &'a Value, depth: usize) -> Option<bool> {
+        if depth > 16 {
+            return Some(false);
+        }
+        if schema.get("nullable") == Some(&Value::Bool(true)) {
+            return Some(true);
+        }
+        let mut verdicts = Vec::new();
+        if let Some(target) = reference(schema) {
+            let target = self.resolve(target).and_then(|id| self.slots[id.0].schema);
+            verdicts.push(target.and_then(|target| self.null_verdict(target, depth + 1)));
+            if self.plain_ref(schema) {
+                return verdicts[0];
+            }
+        }
+        verdicts.push(own_null_verdict(schema));
+        for member in array(schema, "allOf") {
+            verdicts.push(self.null_verdict(member, depth + 1));
+        }
+        for key in ["anyOf", "oneOf"] {
+            verdicts.push(self.union_null_verdict(schema, key, depth));
+        }
+        verdicts
+            .into_iter()
+            .flatten()
+            .reduce(|all, verdict| all && verdict)
+    }
+
+    fn union_null_verdict(&mut self, schema: &'a Value, key: &str, depth: usize) -> Option<bool> {
+        let members = array(schema, key).iter();
+        let verdicts: Vec<_> = members.map(|m| self.null_verdict(m, depth + 1)).collect();
+        verdicts
+            .into_iter()
+            .flatten()
+            .reduce(|any, verdict| any || verdict)
+    }
+
     // ---- lowering
 
     fn lower(&mut self, schema: &'a Value, target: &Target) -> Ty {
@@ -556,7 +608,15 @@ impl<'a> Lowerer<'a> {
                 let branches = self.branches(schema, union);
                 self.lower_union(&branches, tag(schema), target)
             }
-            _ => self.lower_conjunction(&parts, whole, target, &key),
+            _ => {
+                let ty = self.lower_conjunction(&parts, whole, target, &key);
+                // The types of the parts are combined without `null`, which all have to allow.
+                if self.null_in_all(&parts) {
+                    ty.nullable()
+                } else {
+                    ty
+                }
+            }
         };
         self.depth -= 1;
         self.memo.insert(key, ty.clone());
@@ -691,7 +751,6 @@ impl<'a> Lowerer<'a> {
         }
         let types = combinations.iter().enumerate().map(|(i, branches)| {
             let name = self.combination_name(branches, i, target);
-            let null = branches.iter().all(|b| allows_null(b));
             let mut parts = fixed.clone();
             for branch in branches {
                 if is_substantive(branch) || has_combinators(branch) || reference(branch).is_some()
@@ -706,8 +765,7 @@ impl<'a> Lowerer<'a> {
             {
                 parts.retain(|p| !matches!(p, Part::Own(v) if only_type(v)));
             }
-            let ty = self.lower_parts(parts, whole, &Target::Inline(name));
-            if null { ty.nullable() } else { ty }
+            self.lower_parts(parts, whole, &Target::Inline(name))
         });
         let types = types.collect();
         Ty::union(types, tag(whole))
@@ -853,7 +911,6 @@ impl<'a> Lowerer<'a> {
             base: base.as_ref().map(|(id, _)| *id),
             fields: Vec::new(),
             extra: Extra::Unspecified,
-            python_regex: false,
         };
         let id = match target {
             Target::Def(id) => *id,
@@ -1209,6 +1266,23 @@ fn allows_null(schema: &Value) -> bool {
         || ["anyOf", "oneOf"]
             .iter()
             .any(|key| array(schema, key).iter().any(is_null))
+}
+
+/// Whether the own keywords of a schema allow `null`. Without a `type`, `properties` and `items`
+/// are taken for the description of an object or array.
+fn own_null_verdict(schema: &Value) -> Option<bool> {
+    let own_enum = schema.get("enum").and_then(Value::as_array);
+    if schema.get("nullable") == Some(&Value::Bool(true)) || is_null(schema) {
+        Some(true)
+    } else if let Some(types) = schema.get("type") {
+        Some(type_names(types).contains(&"null"))
+    } else if let Some(values) = own_enum {
+        Some(values.contains(&Value::Null))
+    } else if is_object(schema) || is_scalar(schema) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Whether the schema's own keywords describe an object and nothing else.

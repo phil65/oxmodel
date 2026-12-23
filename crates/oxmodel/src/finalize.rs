@@ -113,10 +113,9 @@ fn engine(pattern: &str) -> Engine {
     }
 }
 
-/// Leave out patterns no engine reads, and find the classes that need Python's `re`.
+/// Leave out patterns no engine reads, and mark those for Python's `re`.
 fn settle_patterns(module: &mut Module) {
     let mut engines: HashMap<String, Engine> = HashMap::new();
-    let mut python = vec![false; module.defs.len()];
     let mut dropped = Vec::new();
     for id in ids(module) {
         walk_types(module, id, |path, ty| {
@@ -127,13 +126,11 @@ fn settle_patterns(module: &mut Module) {
                 let Constraint::Pattern(pattern) = constraint else {
                     continue;
                 };
-                match engines
+                let engine = engines
                     .entry(pattern.clone())
-                    .or_insert_with(|| engine(pattern))
-                {
-                    Engine::Rust => {}
-                    Engine::Python => python[id.0] = true,
-                    Engine::Neither => dropped.push((id, path.to_string(), pattern.clone())),
+                    .or_insert_with(|| engine(pattern));
+                if *engine == Engine::Neither {
+                    dropped.push((id, path.to_string(), pattern.clone()));
                 }
             }
         });
@@ -146,40 +143,25 @@ fn settle_patterns(module: &mut Module) {
             &format!("pattern {pattern:?} is not checked: invalid regex"),
         );
     }
-    if engines.values().any(|engine| *engine == Engine::Neither) {
-        map_types(module, |_, ty| match ty {
-            Ty::Constrained(inner, mut constraints) => {
-                constraints.retain(|c| {
-                    !matches!(c, Constraint::Pattern(p) if engines.get(p) == Some(&Engine::Neither))
-                });
-                inner.constrained(constraints)
-            }
-            ty => ty,
-        });
-    }
-    if !python.contains(&true) {
+    if engines.values().all(|engine| *engine == Engine::Rust) {
         return;
     }
-    // A pattern in an alias counts for the classes that use the alias.
-    loop {
-        let mut changed = false;
-        for id in ids(module) {
-            let mut uses = false;
-            walk_types(module, id, |_, ty| {
-                uses |=
-                    matches!(ty, Ty::Named(t) if python[t.0] && module.def(*t).class().is_none());
-            });
-            changed |= uses && !std::mem::replace(&mut python[id.0], true);
+    map_types(module, |_, ty| match ty {
+        Ty::Constrained(inner, constraints) => {
+            let settled = constraints
+                .into_iter()
+                .filter_map(|constraint| match constraint {
+                    Constraint::Pattern(pattern) => match engines[&pattern] {
+                        Engine::Rust => Some(Constraint::Pattern(pattern)),
+                        Engine::Python => Some(Constraint::PythonPattern(pattern)),
+                        Engine::Neither => None,
+                    },
+                    other => Some(other),
+                });
+            inner.constrained(settled.collect())
         }
-        if !changed {
-            break;
-        }
-    }
-    for (def, python) in module.defs.iter_mut().zip(python) {
-        if let Body::Class(class) = &mut def.body {
-            class.python_regex = python;
-        }
-    }
+        ty => ty,
+    });
 }
 
 fn walk_types<'a>(module: &'a Module, id: DefId, mut f: impl FnMut(&str, &'a Ty)) {
@@ -217,6 +199,13 @@ fn name_fields(module: &mut Module, options: &Options) {
                 Ty::Tuple(_) => "tuple",
                 Ty::Dict(_) => "dict",
                 Ty::Named(id) => &module.def(*id).name,
+                Ty::Constrained(_, constraints)
+                    if constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::PythonPattern(_))) =>
+                {
+                    "re"
+                }
                 Ty::Literal(_) | Ty::Constrained(..) | Ty::Nullable(_) | Ty::Union(_) => return,
             });
         });

@@ -170,6 +170,7 @@ def test_look_around_patterns():
     assert models.A(slug="a-b").slug == "a-b"
     with pytest.raises(ValidationError):
         models.A(slug="-a")
+    assert TypeAdapter(models.Slug).validate_python("a") == "a"
 
 
 def test_base_class():
