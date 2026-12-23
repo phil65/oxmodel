@@ -96,8 +96,8 @@ pub fn lower<'a>(
     arena: &'a Arena<Value>,
     options: &'a Options,
 ) -> Result<Module, Error> {
-    if options.camel_aliases && options.base_class.is_none() {
-        return Err(Error::CamelAliases);
+    if (options.camel_aliases || !options.alias_config) && options.base_class.is_none() {
+        return Err(Error::NoBaseForAliases);
     }
     let base = options
         .base_class
@@ -1264,6 +1264,12 @@ impl<'a> Lowerer<'a> {
             .is_some_and(|p| p != &Value::Object(Map::new()))
         {
             self.warn("`patternProperties` is not checked");
+        }
+        // Members of `allOf` become a part of this type; those with a name have their own warnings.
+        for member in array(schema, "allOf") {
+            if reference(member).is_none() || !self.plain_ref(member) {
+                self.check_keywords(member);
+            }
         }
     }
 

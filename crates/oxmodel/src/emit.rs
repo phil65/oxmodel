@@ -164,10 +164,9 @@ impl<'a> Emitter<'a> {
             Extra::Allow | Extra::Typed(_) => config.push("extra=\"allow\""),
             Extra::Forbid => config.push("extra=\"forbid\""),
         }
-        // With `camel_aliases`, the base class has the settings for aliases too.
-        let aliased = |class: &Class| {
-            !self.options.camel_aliases && class.fields.iter().any(|field| field.name != field.wire)
-        };
+        let own_config = self.options.alias_config && !self.options.camel_aliases;
+        let aliased =
+            |class: &Class| own_config && class.fields.iter().any(|field| field.name != field.wire);
         let bases = || {
             class
                 .base

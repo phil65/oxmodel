@@ -122,6 +122,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |
+| `--no-alias-config` | `alias_config=False` | leave `validate_by_name` and `serialize_by_alias` to the class of `--base-class` |
 | `--no-descriptions` | `descriptions=False` | no docstrings and field descriptions |
 | `--no-formats` | `formats=False` | `str` for `date-time`, `uuid`, `uri`, ... |
 | `--line-length 100` | `line_length=` | default: 88 |

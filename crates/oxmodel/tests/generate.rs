@@ -1301,13 +1301,27 @@ class Input(Base):
     a_b: str = Field(alias="a_b")
 "#,
     );
+    let own = Options {
+        camel_aliases: false,
+        alias_config: false,
+        ..options.clone()
+    };
+    check(
+        &definitions(&run("3.1.0", &schemas, &own).code),
+        r#"
+class Input(Base):
+    thread_id: str = Field(alias="threadId")
+    tag: str = Field(alias="_tag")
+    a_b: str
+"#,
+    );
     let options = Options {
         base_class: None,
         ..options
     };
     let document = json!({"openapi": "3.1.0", "components": {"schemas": schemas}});
     let result = generate(document.to_string().as_bytes(), &options);
-    assert!(matches!(result, Err(Error::CamelAliases)));
+    assert!(matches!(result, Err(Error::NoBaseForAliases)));
 }
 
 #[test]
@@ -1372,5 +1386,20 @@ class Node(BaseModel):
     check(
         &definitions(&other.code),
         &format!("{node}\n\ntype Tree = Node\n"),
+    );
+}
+
+#[test]
+fn keywords_in_all_of_members_are_a_warning_too() {
+    let schemas = json!({
+        "A": {"allOf": [{"type": "array", "uniqueItems": true}, {"allOf": [{"unevaluatedItems": false}]}]},
+        "B": {"allOf": [{"$ref": "#/components/schemas/A"}]},
+    });
+    assert_eq!(
+        warnings(&schemas),
+        [
+            "A: `uniqueItems` is not checked",
+            "A: `unevaluatedItems` is not checked"
+        ]
     );
 }

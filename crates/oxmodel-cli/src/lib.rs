@@ -41,6 +41,9 @@ struct Args {
     /// The base class has `alias_generator=to_camel`: leave out the aliases it makes
     #[arg(long, requires = "base_class")]
     camel_aliases: bool,
+    /// Leave `validate_by_name` and `serialize_by_alias` to the base class
+    #[arg(long, requires = "base_class")]
+    no_alias_config: bool,
     /// Leave out docstrings and field descriptions
     #[arg(long)]
     no_descriptions: bool,
@@ -92,6 +95,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,
         camel_aliases: args.camel_aliases,
+        alias_config: !args.no_alias_config,
         formats: !args.no_formats,
         line_length: args.line_length,
         source_name: name.map(|name| name.to_string_lossy().into_owned()),

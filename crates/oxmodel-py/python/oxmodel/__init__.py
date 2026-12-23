@@ -53,6 +53,7 @@ def generate(
     descriptions: bool = True,
     snake_case: bool = False,
     camel_aliases: bool = False,
+    alias_config: bool = True,
     formats: bool = True,
     line_length: int = 88,
 ) -> Generated:
@@ -72,9 +73,11 @@ def generate(
             doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
-        camel_aliases: Whether `base_class` has `alias_generator=to_camel` in its config, with
-            `validate_by_name` and `serialize_by_alias` as needed: aliases that come from it are
-            left out, which lets every type checker accept the Python names as arguments
+        camel_aliases: Whether `base_class` has `alias_generator=to_camel` in its config: aliases
+            that come from it are left out, which lets every type checker accept the Python names
+            as arguments. Implies `alias_config=False`
+        alias_config: Whether classes with aliases set `validate_by_name` and
+            `serialize_by_alias`; otherwise `base_class` decides
         formats: Whether string formats (`date-time`, `uuid`, `uri`, ...) become Python types
             instead of `str`
         line_length: The longest line to aim for
@@ -108,6 +111,7 @@ def generate(
         descriptions=descriptions,
         snake_case=snake_case,
         camel_aliases=camel_aliases,
+        alias_config=alias_config,
         formats=formats,
         line_length=line_length,
         source_name=name,

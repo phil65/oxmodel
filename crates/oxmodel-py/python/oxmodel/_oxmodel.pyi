@@ -13,6 +13,7 @@ def generate(
     descriptions: bool,
     snake_case: bool,
     camel_aliases: bool,
+    alias_config: bool,
     formats: bool,
     line_length: int,
     source_name: str | None,
