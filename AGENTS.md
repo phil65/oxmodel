@@ -1,0 +1,68 @@
+# AGENTS.md (`oxmodel`)
+
+## Overview
+
+`oxmodel` generates Pydantic v2 models from OpenAPI documents. It is not a port of
+datamodel-code-generator: fewer options, its own output style, and the goal that the models
+accept exactly what the schemas allow, or warn. The README is the user documentation (output, options,
+what is missing, benchmarks); keep it in step with behavior changes.
+
+## Layout
+
+- `crates/oxmodel/`: the library, a pipeline:
+  - `document`: JSON / YAML → `serde_json::Value`, references.
+  - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
+    members, unions). `plan_object` decides between base class, flattening and `dict`;
+    `distribute` multiplies out unions next to other keywords; `merge` combines scalar schemas.
+  - `ir`: types, classes, aliases.
+  - `finalize`: what needs all definitions: `null` of referenced classes, regex engines, field names,
+    discriminators, defaults (in this order: each step reads the ones before).
+  - `order`: definitions after those they use; bases always first.
+  - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings.
+- `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel).
+- `crates/oxmodel-py/`: PyO3 bindings, PyPI `oxmodel`; the wheel has the command as well.
+- `scripts/conformance.py`: the check that matters most, see below.
+
+## Commands
+
+```bash
+cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test -p oxmodel -p oxmodel-cli
+cd crates/oxmodel-py && uv sync && uv run pytest -q
+uv sync --reinstall-package oxmodel            # after Rust changes (a dev build: quick, slow code)
+uvx ruff format . && uvx ruff check .          # in the root
+cd crates/oxmodel-py && uvx ty check python tests ../../scripts --python .venv
+
+# random payloads from the schemas, judged by jsonschema, against the generated models
+uv run --project crates/oxmodel-py python scripts/conformance.py openapi.yaml --seconds 40
+```
+
+Run the conformance check on a few large specifications (GitHub, Stripe, OpenAI, Kubernetes) after any
+change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
+
+## Invariants
+
+- **Never reject a valid payload.** Where a keyword can't be expressed, the type gets wider and there is
+  a warning; a keyword is never dropped silently (`UNSUPPORTED`, `check_keywords`).
+- **`class_of` (what a definition will be) and `lower` (what it becomes) must agree**: both go
+  through `parts` and `plan_object`. A base class that turns out to be an alias is broken code.
+- **Text from the document is data.** It gets into the code through `python::string`, `python::docstring` and
+  `names` only; the test `text_from_the_document_stays_text` covers it.
+- The same property schema gives the same class (`memo`), however it is reached.
+- Names don't depend on what refers to a component: components take their names first, those that are
+  class names already before the others.
+- The output needs no formatter: `test_code_is_formatted_like_ruff`.
+
+## Specs
+
+| Spec | URL | Targets | Code | Update check |
+|---|---|---|---|---|
+| OpenAPI | https://spec.openapis.org/oas/latest.html | 3.0, 3.1 (and `definitions` of Swagger 2.0) | `document.rs`, `lower.rs` | new minor versions |
+| JSON Schema | https://json-schema.org/specification | 2020-12 (as far as OpenAPI 3.1 uses it) | `lower.rs`, `merge.rs` | new drafts |
+| Pydantic | https://docs.pydantic.dev/latest/ | 2.11+ (`validate_by_name`, `serialize_by_alias`) | `emit.rs`, `names.rs` (reserved names) | new minor versions |
+
+## Conventions
+
+Rust edition 2024, MSRV 1.95; Python >= 3.14 with the owner's ruff rules (`ruff.toml`) and ty. All packages
+share the version in `Cargo.toml` (`[workspace.package]`, plus the `oxmodel` dependency in
+`crates/oxmodel-cli/Cargo.toml`). Pushing and releasing need the owner's OK.

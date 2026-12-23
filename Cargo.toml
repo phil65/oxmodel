@@ -1,0 +1,29 @@
+[workspace]
+members = ["crates/oxmodel", "crates/oxmodel-cli", "crates/oxmodel-py"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["Philipp Temminghoff <philipptemminghoff@googlemail.com>"]
+repository = "https://github.com/phil65/oxmodel"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+fancy-regex = "0.22"
+indexmap = "2"
+pyo3 = { version = "0.30", features = ["abi3-py314"] }
+regex = "1"
+serde = "1"
+serde-saphyr = "3"
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+thiserror = "2"
+typed-arena = "2"
+unicode-ident = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

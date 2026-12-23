@@ -1,0 +1,268 @@
+//! Python names for schemas and properties.
+
+use std::collections::HashSet;
+
+use unicode_ident::{is_xid_continue, is_xid_start};
+
+const KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+/// Names a generated module may import or read, so no class can have them.
+const RESERVED_TYPES: &[&str] = &[
+    "Annotated",
+    "Any",
+    "AnyUrl",
+    "AwareDatetime",
+    "Base64Bytes",
+    "BaseModel",
+    "ConfigDict",
+    "Decimal",
+    "Field",
+    "IPv4Address",
+    "IPv6Address",
+    "Literal",
+    "UUID",
+];
+
+/// Attributes of `BaseModel` a field would hide.
+const RESERVED_FIELDS: &[&str] = &[
+    "construct",
+    "copy",
+    "dict",
+    "from_orm",
+    "json",
+    "model_computed_fields",
+    "model_config",
+    "model_construct",
+    "model_copy",
+    "model_dump",
+    "model_dump_json",
+    "model_extra",
+    "model_fields",
+    "model_fields_set",
+    "model_json_schema",
+    "model_parametrized_name",
+    "model_post_init",
+    "model_rebuild",
+    "model_validate",
+    "model_validate_json",
+    "model_validate_strings",
+    "parse_file",
+    "parse_obj",
+    "parse_raw",
+    "schema",
+    "schema_json",
+    "update_forward_refs",
+    "validate",
+];
+
+pub fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c == '_' || is_xid_start(c)) && chars.all(is_xid_continue)
+}
+
+pub fn is_keyword(name: &str) -> bool {
+    KEYWORDS.contains(&name)
+}
+
+/// `simple-user` → `SimpleUser`, `cvss_v3` → `CvssV3`; capitals inside words stay.
+pub fn pascal_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut start = true;
+    for c in name.chars() {
+        if c == '_' || !is_xid_continue(c) {
+            start = true;
+        } else if start {
+            out.extend(c.to_uppercase());
+            start = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `userID` → `user_id`, `HTTPServer` → `http_server`.
+pub fn snake_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_uppercase() {
+            let after_lower = i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_numeric());
+            let ends_acronym = i > 0
+                && chars[i - 1].is_uppercase()
+                && chars.get(i + 1).is_some_and(|next| next.is_lowercase());
+            if (after_lower || ends_acronym) && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The names of classes and aliases, each given out once.
+pub struct TypeNames {
+    used: HashSet<String>,
+}
+
+impl TypeNames {
+    /// `extra`: a further name the module imports.
+    pub fn new(extra: Option<&str>) -> Self {
+        let used = RESERVED_TYPES
+            .iter()
+            .copied()
+            .chain(extra)
+            .map(String::from)
+            .collect();
+        Self { used }
+    }
+
+    /// A valid class name for some text, not checked for being free.
+    pub fn candidate(text: &str) -> String {
+        let name = pascal_case(text);
+        match name.chars().next() {
+            None => "Model".into(),
+            Some(c) if is_xid_start(c) && !is_keyword(&name) => name,
+            Some(_) => format!("Model{name}"),
+        }
+    }
+
+    pub fn is_free(&self, name: &str) -> bool {
+        !self.used.contains(name)
+    }
+
+    /// Take a name, with a number if it is in use (`Pet`, `Pet2`, ...).
+    pub fn take(&mut self, name: &str) -> String {
+        let mut candidate = String::from(name);
+        if RESERVED_TYPES.contains(&name) {
+            candidate.push_str("Model");
+        }
+        let stem = candidate.clone();
+        let separator = if stem.ends_with(|c: char| c.is_ascii_digit()) {
+            "_"
+        } else {
+            ""
+        };
+        let mut number = 2;
+        while !self.used.insert(candidate.clone()) {
+            candidate = format!("{stem}{separator}{number}");
+            number += 1;
+        }
+        candidate
+    }
+}
+
+/// The attribute for a property. `taken` tells which names can't be used in this class.
+pub fn field_name(wire: &str, snake: bool, taken: impl Fn(&str) -> bool) -> String {
+    let mut name = sanitize_field(wire);
+    if snake {
+        name = snake_case(&name);
+    }
+    let bad = |name: &str| is_keyword(name) || RESERVED_FIELDS.contains(&name) || taken(name);
+    if !bad(&name) {
+        return name;
+    }
+    // A field with the name of its type (`Config: Config`): `config` reads better than `Config_`.
+    let lower = snake_case(&name);
+    if lower != name && !bad(&lower) {
+        return lower;
+    }
+    name.push('_');
+    let stem = name.clone();
+    let mut number = 2;
+    while bad(&name) {
+        name = format!("{stem}{number}");
+        number += 1;
+    }
+    name
+}
+
+fn sanitize_field(wire: &str) -> String {
+    let (prefix, rest) = match wire.as_bytes() {
+        [b'+', b'0'..=b'9', ..] => ("plus_", &wire[1..]),
+        [b'-', b'0'..=b'9', ..] => ("minus_", &wire[1..]),
+        _ => ("", wire),
+    };
+    let mut name = String::from(prefix);
+    for c in rest.chars() {
+        if is_xid_continue(c) {
+            name.push(c);
+        } else if !name.ends_with('_') {
+            name.push('_');
+        }
+    }
+    // A leading underscore makes a private attribute.
+    let trimmed = name.trim_start_matches('_');
+    let trimmed = if is_identifier(wire) {
+        trimmed
+    } else {
+        trimmed.trim_end_matches('_')
+    };
+    match trimmed.chars().next() {
+        None => "field".into(),
+        Some(c) if is_xid_start(c) => trimmed.into(),
+        Some(_) => format!("field_{trimmed}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_names() {
+        for (text, name) in [
+            ("simple-user", "SimpleUser"),
+            ("billing.credit_grant", "BillingCreditGrant"),
+            ("cvss_v3", "CvssV3"),
+            ("HTTPError", "HTTPError"),
+            ("404 response", "Model404Response"),
+            ("", "Model"),
+            ("none", "ModelNone"),
+            ("größe", "Größe"),
+        ] {
+            assert_eq!(TypeNames::candidate(text), name);
+        }
+        let mut names = TypeNames::new(None);
+        assert_eq!(names.take("Pet"), "Pet");
+        assert_eq!(names.take("Pet"), "Pet2");
+        assert_eq!(names.take("Field"), "FieldModel");
+        assert_eq!(names.take("Sha1"), "Sha1");
+        assert_eq!(names.take("Sha1"), "Sha1_2");
+    }
+
+    #[test]
+    fn field_names() {
+        for (wire, name) in [
+            ("id", "id"),
+            ("userName", "userName"),
+            ("_links", "links"),
+            ("+1", "plus_1"),
+            ("-1", "minus_1"),
+            ("@type", "type"),
+            ("$ref", "ref"),
+            ("content-type", "content_type"),
+            ("in", "in_"),
+            ("schema", "schema_"),
+            ("model_config", "model_config_"),
+            ("2fa", "field_2fa"),
+            ("trailing_", "trailing_"),
+            ("a[]", "a"),
+            ("", "field"),
+            ("***", "field"),
+        ] {
+            assert_eq!(field_name(wire, false, |_| false), name, "{wire}");
+        }
+        assert_eq!(field_name("Config", false, |n| n == "Config"), "config");
+        assert_eq!(field_name("id", false, |n| n == "id" || n == "id_"), "id_2");
+        assert_eq!(field_name("userID", true, |_| false), "user_id");
+        assert_eq!(field_name("HTTPServer", true, |_| false), "http_server");
+    }
+}

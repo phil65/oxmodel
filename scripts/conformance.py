@@ -1,0 +1,358 @@
+"""Check that generated models agree with the schemas they come from.
+
+For every component of an OpenAPI document this makes random payloads from the schema, lets
+`jsonschema` (which knows nothing of oxmodel) decide which are valid, and compares:
+
+- a valid payload must be accepted by the generated model ("rejected" if not),
+- and come back unchanged from `model_dump_json` ("changed" if not),
+- a payload with one mistake in it should be refused ("loose" if not; reported, not an error,
+  as oxmodel documents what it doesn't check).
+
+    uv run --project crates/oxmodel-py python scripts/conformance.py openapi.yaml --seconds 40
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import random
+import re
+import sys
+import time
+import warnings
+from collections import Counter
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import jsonschema
+import oxmodel
+import yaml
+from pydantic import TypeAdapter, ValidationError
+
+TEXTS = {
+    "date-time": ["2024-02-03T04:05:06Z", "2020-12-31T23:59:59+02:00"],
+    "date": ["2024-02-03"],
+    "time": ["04:05:06"],
+    "duration": ["P1DT2H"],
+    "uuid": ["7d444840-9dc0-11d1-b245-5ffdce74fad2"],
+    "uri": ["https://example.com/a?b=c"],
+    "url": ["https://example.com/a"],
+    "ipv4": ["192.168.0.1"],
+    "ipv6": ["::1"],
+    "byte": ["aGVsbG8="],
+    "decimal": ["12.5"],
+}
+# These come back in another spelling.
+FORMATS = {"date-time", "time", "duration", "uri", "url", "decimal", "ipv6", "byte"}
+
+
+def modern(schema: Any) -> Any:
+    """Rewrite the OpenAPI 3.0 dialect to JSON Schema 2020-12."""
+    if isinstance(schema, list):
+        return [modern(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    if "$ref" in schema and isinstance(schema["$ref"], str):
+        ref = {"$ref": schema["$ref"]}
+        return {"anyOf": [ref, {"type": "null"}]} if schema.get("nullable") is True else ref
+    out = {}
+    for key, value in schema.items():
+        if key in {"properties", "patternProperties", "$defs"} and isinstance(value, dict):
+            out[key] = {name: modern(item) for name, item in value.items()}
+        elif key in {"example", "examples", "default", "enum", "const", "required"}:
+            out[key] = value
+        else:
+            out[key] = modern(value)
+    for bound, exclusive in (("minimum", "exclusiveMinimum"), ("maximum", "exclusiveMaximum")):
+        if isinstance(out.get(exclusive), bool) and out.pop(exclusive) and bound in out:
+            out[exclusive] = out.pop(bound)
+    if out.pop("nullable", False) is True:
+        return {"anyOf": [out, {"type": "null"}]}
+    return out
+
+
+class Maker:
+    """Makes payloads from schemas; not all are valid, the referee sorts them out."""
+
+    def __init__(self, document: dict[str, Any], rng: random.Random) -> None:
+        self.document = document
+        self.rng = rng
+
+    def resolve(self, ref: str) -> Any:
+        node: Any = self.document
+        for token in ref.removeprefix("#/").split("/"):
+            node = node[token.replace("~1", "/").replace("~0", "~")]
+        return node
+
+    def flatten(self, schema: dict[str, Any], depth: int = 0) -> dict[str, Any]:
+        """Combine references, `allOf` and one member of each union into one schema."""
+        if depth > 12:
+            return {}
+        out = {k: v for k, v in schema.items() if k not in {"$ref", "allOf", "anyOf", "oneOf"}}
+        parts = [self.resolve(schema["$ref"])] if "$ref" in schema else []
+        parts += schema.get("allOf", [])
+        parts += [self.rng.choice(schema[k]) for k in ("anyOf", "oneOf") if schema.get(k)]
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            for key, value in self.flatten(part, depth + 1).items():
+                match key, out.get(key):
+                    case "properties", dict() as known:
+                        both = {k: {"allOf": [known[k], value[k]]} for k in known.keys() & value}
+                        out[key] = known | value | both
+                    case "required", list() as known:
+                        out[key] = [*known, *value]
+                    case "enum", list() as known:
+                        out[key] = [v for v in known if v in value]
+                    case _:
+                        out[key] = value
+        return out
+
+    def make(self, schema: Any, depth: int = 0) -> Any:
+        rng = self.rng
+        if not isinstance(schema, dict):
+            return rng.choice([1, "x"])
+        schema = self.flatten(schema)
+        if "const" in schema:
+            return schema["const"]
+        if schema.get("enum"):
+            return rng.choice(schema["enum"])
+        kind = schema.get("type")
+        if isinstance(kind, list):
+            kind = rng.choice(kind)
+        if kind is None:
+            kind = next((k for k, v in KINDS.items() if v & schema.keys()), None)
+        match kind:
+            case "null":
+                return None
+            case "boolean":
+                return rng.random() < 0.5
+            case "integer" | "number":
+                return self.number(schema, integer=kind == "integer")
+            case "string":
+                return self.text(schema)
+            case "array":
+                low = schema.get("minItems", 0)
+                high = min(schema.get("maxItems", low + 2), low + 2)
+                count = rng.randint(low, max(low, high)) if depth < 7 else low
+                prefix = [self.make(item, depth + 1) for item in schema.get("prefixItems", [])]
+                items = schema.get("items", {})
+                rest = range(len(prefix), count)
+                return prefix + [self.make(items, depth + 1) for _ in rest]
+            case "object":
+                return self.object(schema, depth)
+            case _:
+                return rng.choice(["x", 1, True, {"any": [1]}])
+
+    def object(self, schema: dict[str, Any], depth: int) -> dict[str, Any]:
+        required = set(schema.get("required", []))
+        chance = max(0.0, 0.6 - depth * 0.12)
+        out = {
+            name: self.make(item, depth + 1)
+            for name, item in schema.get("properties", {}).items()
+            if name in required or self.rng.random() < chance
+        }
+        extra = schema.get("additionalProperties")
+        if isinstance(extra, dict) and self.rng.random() < 0.7:
+            out["extra key"] = self.make(extra, depth + 1)
+        elif extra is True:
+            out["extra key"] = {"any": 1}
+        return out
+
+    def number(self, schema: dict[str, Any], *, integer: bool) -> float:
+        low = schema.get("minimum", schema.get("exclusiveMinimum"))
+        high = schema.get("maximum", schema.get("exclusiveMaximum"))
+        low = low if low is not None else (min(0, high) if high is not None else 0)
+        high = high if high is not None else low + 100
+        if integer:
+            return self.rng.choice([int(low), int(high), int((low + high) // 2)])
+        return self.rng.choice([low, high, (low + high) / 2])
+
+    def text(self, schema: dict[str, Any]) -> str:
+        if schema.get("format") in TEXTS:
+            return self.rng.choice(TEXTS[schema["format"]])
+        if "pattern" in schema:
+            pattern = schema["pattern"]
+            samples = ["", "a", "abc", "A1", "123", "2024-01-01", "0" * 40, "a" * 64, "a/b", "en"]
+            samples += ["#ff00aa", "ff00aa", "0.5", "1.2.3", "+15551234", "https://a.example/b"]
+            return next((s for s in samples if re.search(pattern, s)), "x")
+        low = schema.get("minLength", 0)
+        text = self.rng.choice(["", "text", 'ünï "q"', "12"])
+        return text.ljust(low, "x")[: schema.get("maxLength", 10**6)]
+
+
+KINDS = {
+    "object": {"properties", "additionalProperties"},
+    "array": {"items", "prefixItems"},
+}
+
+
+def places(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    out = [path] if path else []
+    for key, item in items:
+        if isinstance(item, dict | list):
+            out += places(item, (*path, key))
+        else:
+            out.append((*path, key))
+    return out
+
+
+def spoil(value: Any, rng: random.Random) -> tuple[str, tuple[Any, ...], Any] | None:
+    """Make one mistake somewhere in a payload."""
+    options = places(value) if isinstance(value, dict | list) else []
+    if not options:
+        return None
+    path = rng.choice(options)
+    value = copy.deepcopy(value)
+    node = value
+    for key in path[:-1]:
+        node = node[key]
+    kind = rng.choice(["remove", "type", "null", "value"])
+    match kind:
+        case "remove":
+            if not isinstance(node, dict):
+                return None
+            del node[path[-1]]
+        case "type":
+            node[path[-1]] = [["?"]] if isinstance(node[path[-1]], dict) else {"?": []}
+        case "null":
+            node[path[-1]] = None
+        case _:
+            if not isinstance(node[path[-1]], str):
+                return None
+            node[path[-1]] = "\N{SNOWMAN} no such value"
+    return kind, path, value
+
+
+def same(before: Any, after: Any, ignored: list[str], path: str = "") -> str | None:
+    """Return the path of the first difference, if any."""
+    match before, after:
+        case dict(), dict():
+            for key, item in before.items():
+                if key not in after:
+                    if key == "extra key":
+                        continue
+                    return f"{path}.{key} is missing"
+                if problem := same(item, after[key], ignored, f"{path}.{key}"):
+                    return problem
+            added = after.keys() - before.keys()
+            return f"{path}.{added.pop()} was added" if added else None
+        case list(), list() if len(before) == len(after):
+            pairs = enumerate(zip(before, after, strict=True))
+            return next(
+                (p for i, (a, b) in pairs if (p := same(a, b, ignored, f"{path}[{i}]"))), None
+            )
+        case str(), str() if before in ignored:
+            return None
+        case _:
+            equal = before == after and isinstance(before, bool) == isinstance(after, bool)
+            return None if equal else f"{path}: {before!r} became {after!r}"
+
+
+def load(path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    if text.lstrip().startswith("{"):
+        return json.loads(text)
+    return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
+def check(path: Path, seconds: float, seed: int, limit: int, **options: Any) -> int:
+    document = load(path)
+    generated = oxmodel.generate(path, **options)
+    module = ModuleType("generated_models")
+    sys.modules[module.__name__] = module
+    exec(compile(generated.code, f"<models of {path.name}>", "exec"), module.__dict__)
+
+    root = document.get("components") or {}
+    prefix = "components/schemas" if root else "definitions"
+    schemas = root.get("schemas") or document["definitions"]
+    changed = {name: modern(schema) for name, schema in schemas.items()}
+    referee = {"components": {"schemas": changed}} if root else {"definitions": changed}
+    rng = random.Random(seed)
+    maker = Maker(referee, rng)
+    formatted = [text for name in FORMATS for text in TEXTS.get(name, [])]
+
+    counts: Counter[str] = Counter()
+    problems: dict[str, list[str]] = {"rejected": [], "changed": [], "loose": [], "broken": []}
+    covered = set()
+    names = list(schemas)
+    rng.shuffle(names)
+    validators: dict[str, tuple[Any, TypeAdapter[Any]]] = {}
+    start = time.monotonic()
+    rounds = 0
+    while time.monotonic() - start < seconds:
+        rounds += 1
+        for name in names:
+            if time.monotonic() - start > seconds:
+                break
+            if name not in validators:
+                pointer = name.replace("~", "~0").replace("/", "~1")
+                schema = {"$ref": f"#/{prefix}/{pointer}", **referee}
+                try:
+                    adapter = TypeAdapter(getattr(module, generated.names[name]))
+                except Exception as error:  # noqa: BLE001
+                    problems["broken"].append(f"{name}: {error}")
+                    names = [n for n in names if n != name]
+                    continue
+                validators[name] = jsonschema.Draft202012Validator(schema), adapter
+            validator, adapter = validators[name]
+            payload = maker.make(changed[name])
+            if payload is None and isinstance(getattr(module, generated.names[name]), type):
+                continue  # a class is never None; the annotations that use it allow it
+            if not validator.is_valid(payload):
+                counts["unusable"] += 1
+                continue
+            covered.add(name)
+            counts["valid"] += 1
+            text = json.dumps(payload)
+            try:
+                model = adapter.validate_json(text)
+            except ValidationError as error:
+                counts["rejected"] += 1
+                first = error.errors(include_url=False, include_context=False)[0]
+                problems["rejected"].append(f"{name}: {first} in {text[:200]}")
+                continue
+            back = json.loads(adapter.dump_json(model, exclude_unset=True))
+            if difference := same(payload, back, formatted):
+                counts["changed"] += 1
+                problems["changed"].append(f"{name}{difference}")
+            for _ in range(3):
+                if not (spoiled := spoil(payload, rng)):
+                    continue
+                kind, where, wrong = spoiled
+                if validator.is_valid(wrong):
+                    continue
+                counts["invalid"] += 1
+                try:
+                    adapter.validate_json(json.dumps(wrong))
+                except ValidationError:
+                    continue
+                counts[f"loose: {kind}"] += 1
+                problems["loose"].append(f"{name}: {kind} at {where}")
+
+    print(f"{path.name}: {len(covered)} of {len(schemas)} schemas covered in {rounds} rounds")
+    print("  ", dict(sorted(counts.items())))
+    for kind, lines in problems.items():
+        for line in list(dict.fromkeys(lines))[:limit]:
+            print(f"   {kind}: {line[:500]}")
+    return counts["rejected"] + counts["changed"] + len(problems["broken"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Check generated models against their schemas")
+    parser.add_argument("document", type=Path)
+    parser.add_argument("--seconds", type=float, default=40)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--show", type=int, default=12, help="examples per kind of problem")
+    parser.add_argument("--snake-case", action="store_true")
+    args = parser.parse_args()
+    warnings.simplefilter("ignore")
+    bad = check(args.document, args.seconds, args.seed, args.show, snake_case=args.snake_case)
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+[package]
+name = "oxmodel-cli"
+description = "Command line for oxmodel: Pydantic v2 models from OpenAPI documents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["openapi", "pydantic", "codegen", "python", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "oxmodel"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+oxmodel = { version = "0.1.0", path = "../oxmodel" }
+
+[dev-dependencies]
+tempfile.workspace = true

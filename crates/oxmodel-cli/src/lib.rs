@@ -1,0 +1,105 @@
+//! The command line, as a library: the Python wheel has the same command.
+
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::{error, fs};
+
+use clap::Parser;
+use oxmodel::Options;
+
+/// Generate Pydantic v2 models from an OpenAPI document.
+#[derive(Parser)]
+#[command(name = "oxmodel", version)]
+struct Args {
+    /// OpenAPI document, JSON or YAML (`-`: standard input)
+    input: PathBuf,
+    /// File to write (default: standard output); left alone if nothing changes
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Don't write; fail if the output file is not up to date
+    #[arg(long, requires = "output")]
+    check: bool,
+    /// Class to derive the models from, instead of `pydantic.BaseModel`
+    #[arg(long, value_name = "PACKAGE.CLASS")]
+    base_class: Option<String>,
+    /// Name all fields in `snake_case`, with the original name as alias
+    #[arg(long)]
+    snake_case: bool,
+    /// Leave out docstrings and field descriptions
+    #[arg(long)]
+    no_descriptions: bool,
+    /// Use `str` for `date-time`, `uuid`, `uri` and other string formats
+    #[arg(long)]
+    no_formats: bool,
+    /// Longest line to aim for
+    #[arg(long, default_value_t = 88)]
+    line_length: usize,
+    /// Fail if the models can't express something in the document
+    #[arg(long)]
+    strict: bool,
+    /// Don't print warnings
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+/// Run the command with its arguments (the program name first) and return the exit code.
+pub fn main_with(args: impl IntoIterator<Item = OsString>) -> u8 {
+    let args = match Args::try_parse_from(args) {
+        Ok(args) => args,
+        Err(error) => {
+            let _ = error.print();
+            return u8::try_from(error.exit_code()).unwrap_or(2);
+        }
+    };
+    run(&args).unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        2
+    })
+}
+
+fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
+    let stdin = args.input == Path::new("-");
+    let source = if stdin {
+        let mut source = Vec::new();
+        io::stdin().read_to_end(&mut source)?;
+        source
+    } else {
+        fs::read(&args.input).map_err(|e| format!("{}: {e}", args.input.display()))?
+    };
+    let name = args.input.file_name().filter(|_| !stdin);
+    let options = Options {
+        base_class: args.base_class.clone(),
+        descriptions: !args.no_descriptions,
+        snake_case: args.snake_case,
+        formats: !args.no_formats,
+        line_length: args.line_length,
+        source_name: name.map(|name| name.to_string_lossy().into_owned()),
+    };
+    let generated = oxmodel::generate(&source, &options)?;
+    if !args.quiet {
+        for warning in &generated.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    if args.strict && !generated.warnings.is_empty() {
+        eprintln!("error: {} warnings with --strict", generated.warnings.len());
+        return Ok(1);
+    }
+    let Some(output) = &args.output else {
+        io::stdout().write_all(generated.code.as_bytes())?;
+        return Ok(0);
+    };
+    let current = fs::read(output).ok();
+    // Git may have checked the file out with Windows line endings.
+    let current = current.map(|c| String::from_utf8_lossy(&c).replace("\r\n", "\n"));
+    if current.as_deref() == Some(generated.code.as_str()) {
+        return Ok(0);
+    }
+    if args.check {
+        eprintln!("error: {} is not up to date", output.display());
+        return Ok(1);
+    }
+    fs::write(output, generated.code).map_err(|e| format!("{}: {e}", output.display()))?;
+    Ok(0)
+}

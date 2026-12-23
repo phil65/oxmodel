@@ -1,0 +1,64 @@
+//! Python bindings; the public API is in `python/oxmodel/__init__.py`.
+
+use std::ffi::OsString;
+
+use oxmodel::Options;
+use pyo3::create_exception;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+create_exception!(
+    oxmodel,
+    OxmodelError,
+    PyValueError,
+    "The document can't be turned into models."
+);
+
+/// Code, warnings as (location, message), and (schema name, Python name) pairs.
+type Parts = (String, Vec<(String, String)>, Vec<(String, String)>);
+
+#[pyfunction]
+#[pyo3(signature = (source, *, base_class, descriptions, snake_case, formats, line_length, source_name))]
+#[expect(clippy::too_many_arguments, reason = "keyword arguments in Python")]
+fn generate(
+    py: Python<'_>,
+    source: &[u8],
+    base_class: Option<String>,
+    descriptions: bool,
+    snake_case: bool,
+    formats: bool,
+    line_length: usize,
+    source_name: Option<String>,
+) -> PyResult<Parts> {
+    let options = Options {
+        base_class,
+        descriptions,
+        snake_case,
+        formats,
+        line_length,
+        source_name,
+    };
+    let generated = py
+        .detach(|| oxmodel::generate(source, &options))
+        .map_err(|error| OxmodelError::new_err(error.to_string()))?;
+    let warnings = generated
+        .warnings
+        .into_iter()
+        .map(|w| (w.location, w.message))
+        .collect();
+    Ok((generated.code, warnings, generated.names))
+}
+
+/// Run the command line and return its exit code.
+#[pyfunction]
+fn run_cli(py: Python<'_>, args: Vec<OsString>) -> u8 {
+    py.detach(|| oxmodel_cli::main_with(args))
+}
+
+#[pymodule(gil_used = false)]
+fn _oxmodel(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("OxmodelError", m.py().get_type::<OxmodelError>())?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(generate, m)?)?;
+    m.add_function(wrap_pyfunction!(run_cli, m)?)
+}

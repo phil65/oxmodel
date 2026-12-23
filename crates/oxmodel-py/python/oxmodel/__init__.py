@@ -1,0 +1,93 @@
+"""Generate Pydantic v2 models from OpenAPI documents."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from oxmodel._oxmodel import OxmodelError, __version__
+from oxmodel._oxmodel import generate as _generate
+
+if TYPE_CHECKING:
+    import os
+
+__all__ = ["Generated", "OxmodelError", "Warning", "__version__", "generate"]
+
+
+@dataclass(frozen=True, slots=True)
+class Warning:  # noqa: A001
+    """Something in the document the generated models don't express."""
+
+    location: str
+    """The component and the path below it (`Pet.tags[]`)."""
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.location}: {self.message}"
+
+
+@dataclass(frozen=True, slots=True)
+class Generated:
+    """A generated module."""
+
+    code: str
+    """The source of the module."""
+    warnings: list[Warning] = field(default_factory=list)
+    """Where the models accept more than the document says."""
+    names: dict[str, str] = field(default_factory=dict)
+    """The class or type alias of each component schema."""
+
+
+def generate(
+    source: str | bytes | os.PathLike[str] | Mapping[str, Any],
+    *,
+    base_class: str | None = None,
+    descriptions: bool = True,
+    snake_case: bool = False,
+    formats: bool = True,
+    line_length: int = 88,
+) -> Generated:
+    """Generate a Python module from an OpenAPI document.
+
+    Args:
+        source: The document: a path object, JSON or YAML text, or the parsed document. A `str`
+            is always the text, never a path.
+        base_class: Dotted path of a class to derive the models from, instead of
+            `pydantic.BaseModel`
+        descriptions: Whether to write docstrings and field descriptions
+        snake_case: Whether to name all fields in `snake_case`, with the original name as alias
+        formats: Whether string formats (`date-time`, `uuid`, `uri`, ...) become Python types
+            instead of `str`
+        line_length: The longest line to aim for
+
+    Returns:
+        The code, with warnings about what it doesn't express
+
+    Raises:
+        OxmodelError: If the source is not an OpenAPI document with component schemas
+    """
+    name = None
+    match source:
+        case bytes():
+            data = source
+        case str():
+            data = source.encode()
+        case Mapping():
+            data = json.dumps(source).encode()
+        case _:
+            path = Path(source)
+            name = path.name
+            data = path.read_bytes()
+    code, warnings, names = _generate(
+        data,
+        base_class=base_class,
+        descriptions=descriptions,
+        snake_case=snake_case,
+        formats=formats,
+        line_length=line_length,
+        source_name=name,
+    )
+    return Generated(code, [Warning(*warning) for warning in warnings], dict(names))

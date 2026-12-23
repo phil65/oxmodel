@@ -1,0 +1,19 @@
+[package]
+name = "oxmodel-py"
+description = "Python bindings for oxmodel (PyO3)"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "_oxmodel"
+crate-type = ["cdylib"]
+
+[dependencies]
+oxmodel = { path = "../oxmodel" }
+oxmodel-cli = { path = "../oxmodel-cli" }
+pyo3.workspace = true

@@ -1,0 +1,317 @@
+//! The typed representation between schemas and Python code.
+
+use serde_json::{Number, Value};
+
+use crate::Warning;
+
+/// Index of a definition in [`Module::defs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DefId(pub usize);
+
+/// A type that needs no parameters: its Python spelling and where it comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Atom {
+    Any,
+    None,
+    Bool,
+    Int,
+    Float,
+    Str,
+    Bytes,
+    Base64,
+    Decimal,
+    Date,
+    DateTime,
+    Time,
+    Duration,
+    Uuid,
+    Url,
+    Ipv4,
+    Ipv6,
+}
+
+impl Atom {
+    /// How annotations spell the type.
+    pub fn python(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::None => "None",
+            Self::Bool => "bool",
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Str => "str",
+            Self::Bytes => "bytes",
+            Self::Base64 => "Base64Bytes",
+            Self::Decimal => "Decimal",
+            Self::Date => "dt.date",
+            Self::DateTime => "AwareDatetime",
+            Self::Time => "dt.time",
+            Self::Duration => "dt.timedelta",
+            Self::Uuid => "UUID",
+            Self::Url => "AnyUrl",
+            Self::Ipv4 => "IPv4Address",
+            Self::Ipv6 => "IPv6Address",
+        }
+    }
+
+    /// The name an annotation with this type looks up.
+    pub fn root_name(self) -> &'static str {
+        self.python()
+            .split('.')
+            .next()
+            .expect("split yields one item")
+    }
+}
+
+/// A keyword argument of `Field` that restricts a type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Constraint {
+    Number(&'static str, Number),
+    Length(&'static str, u64),
+    Pattern(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ty {
+    Atom(Atom),
+    /// Strings, integers and booleans only.
+    Literal(Vec<Value>),
+    List(Box<Ty>),
+    /// Fixed items (`prefixItems`).
+    Tuple(Vec<Ty>),
+    Dict(Box<Ty>),
+    Named(DefId),
+    Constrained(Box<Ty>, Vec<Constraint>),
+    Nullable(Box<Ty>),
+    Union(Union),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Union {
+    pub members: Vec<Ty>,
+    /// Name of the tag property the document gives.
+    pub declared_tag: Option<String>,
+    /// Python name of the field that tells the members apart, set by `finalize`.
+    pub discriminator: Option<String>,
+}
+
+impl Ty {
+    pub const ANY: Self = Self::Atom(Atom::Any);
+
+    pub fn nullable(self) -> Self {
+        match self {
+            Self::Atom(Atom::Any | Atom::None) | Self::Nullable(_) => self,
+            other => Self::Nullable(Box::new(other)),
+        }
+    }
+
+    pub fn list(self) -> Self {
+        Self::List(Box::new(self))
+    }
+
+    pub fn dict(self) -> Self {
+        Self::Dict(Box::new(self))
+    }
+
+    pub fn constrained(self, constraints: Vec<Constraint>) -> Self {
+        if constraints.is_empty() {
+            self
+        } else {
+            Self::Constrained(Box::new(self), constraints)
+        }
+    }
+
+    /// The union of some types: flat, without duplicates, and with `None` outside.
+    pub fn union(types: Vec<Self>, tag: Option<String>) -> Self {
+        let mut members: Vec<Self> = Vec::new();
+        let mut null = false;
+        let mut add = |ty: Self| match ty {
+            Self::Literal(values) => {
+                // One `Literal` for all values, at the place of the first.
+                let known = members.iter_mut().find_map(|m| match m {
+                    Self::Literal(known) => Some(known),
+                    _ => None,
+                });
+                match known {
+                    Some(known) => {
+                        for value in values {
+                            if !known.contains(&value) {
+                                known.push(value);
+                            }
+                        }
+                    }
+                    None => members.push(Self::Literal(values)),
+                }
+            }
+            ty if members.contains(&ty) => {}
+            ty => members.push(ty),
+        };
+        for ty in types {
+            let ty = match ty {
+                Self::Atom(Atom::None) => {
+                    null = true;
+                    continue;
+                }
+                Self::Atom(Atom::Any) => return Self::ANY,
+                Self::Nullable(inner) => {
+                    null = true;
+                    *inner
+                }
+                other => other,
+            };
+            match ty {
+                Self::Union(inner) if inner.declared_tag.is_none() => {
+                    inner.members.into_iter().for_each(&mut add);
+                }
+                other => add(other),
+            }
+        }
+        let ty = match members.len() {
+            0 => return Self::Atom(if null { Atom::None } else { Atom::Any }),
+            1 => members.remove(0),
+            _ => Self::Union(Union {
+                members,
+                declared_tag: tag,
+                discriminator: None,
+            }),
+        };
+        if null { ty.nullable() } else { ty }
+    }
+
+    /// Call `f` for this type and every type in it, outside in.
+    pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
+        f(self);
+        match self {
+            Self::Atom(_) | Self::Literal(_) | Self::Named(_) => {}
+            Self::List(inner)
+            | Self::Dict(inner)
+            | Self::Constrained(inner, _)
+            | Self::Nullable(inner) => inner.walk(f),
+            Self::Tuple(items) => items.iter().for_each(|item| item.walk(f)),
+            Self::Union(union) => union.members.iter().for_each(|member| member.walk(f)),
+        }
+    }
+
+    /// Rebuild the type inside out.
+    pub fn map(self, f: &mut impl FnMut(Self) -> Self) -> Self {
+        let mapped = match self {
+            Self::Atom(_) | Self::Literal(_) | Self::Named(_) => self,
+            Self::List(inner) => Self::List(Box::new(inner.map(f))),
+            Self::Dict(inner) => Self::Dict(Box::new(inner.map(f))),
+            Self::Constrained(inner, c) => Self::Constrained(Box::new(inner.map(f)), c),
+            Self::Nullable(inner) => inner.map(f).nullable(),
+            Self::Tuple(items) => Self::Tuple(items.into_iter().map(|t| t.map(f)).collect()),
+            Self::Union(union) => {
+                let members = union.members.into_iter().map(|t| t.map(f)).collect();
+                Self::union(members, union.declared_tag)
+            }
+        };
+        f(mapped)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Extra {
+    /// Nothing said: Pydantic's default (ignored).
+    Unspecified,
+    Allow,
+    Forbid,
+    Typed(Ty),
+}
+
+/// What a field's right-hand side says about its default.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Default {
+    /// The field must be given.
+    Required,
+    /// The field may be missing; `None` then.
+    Missing,
+    /// A value of the annotated type.
+    Value(Value),
+    /// JSON that Pydantic has to turn into the annotated type.
+    Validated(Value),
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    /// The property in the document.
+    pub wire: String,
+    /// The attribute, set by `finalize`.
+    pub name: String,
+    pub ty: Ty,
+    pub default: Default,
+    pub description: Option<String>,
+    pub deprecated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Class {
+    pub base: Option<DefId>,
+    pub fields: Vec<Field>,
+    pub extra: Extra,
+    /// Some pattern needs Python's `re` (look-around, backreferences).
+    pub python_regex: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Body {
+    Class(Class),
+    Alias(Ty),
+}
+
+#[derive(Debug, Clone)]
+pub struct Def {
+    pub name: String,
+    pub description: Option<String>,
+    /// The schema of a class also allows `null`: every use of the class does.
+    pub nullable: bool,
+    pub body: Body,
+}
+
+impl Def {
+    pub fn class(&self) -> Option<&Class> {
+        match &self.body {
+            Body::Class(class) => Some(class),
+            Body::Alias(_) => None,
+        }
+    }
+}
+
+pub struct Module {
+    pub defs: Vec<Def>,
+    pub warnings: Vec<Warning>,
+}
+
+impl Module {
+    pub fn def(&self, id: DefId) -> &Def {
+        &self.defs[id.0]
+    }
+
+    /// The class an id stands for, through aliases.
+    pub fn resolve_class(&self, mut id: DefId) -> Option<(DefId, &Class)> {
+        for _ in 0..=self.defs.len() {
+            match &self.def(id).body {
+                Body::Class(class) => return Some((id, class)),
+                Body::Alias(Ty::Named(target)) => id = *target,
+                Body::Alias(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// A class and its bases, the class first.
+    pub fn lineage(&self, id: DefId) -> impl Iterator<Item = &Class> {
+        let mut next = Some(id);
+        std::iter::from_fn(move || {
+            let class = self.def(next?).class()?;
+            next = class.base;
+            Some(class)
+        })
+    }
+
+    /// The field for a property, inherited ones included.
+    pub fn field(&self, id: DefId, wire: &str) -> Option<&Field> {
+        self.lineage(id)
+            .find_map(|class| class.fields.iter().find(|f| f.wire == wire))
+    }
+}

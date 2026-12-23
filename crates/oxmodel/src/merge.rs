@@ -1,0 +1,89 @@
+//! Combining scalar and array schemas that all have to hold (`allOf`).
+
+use serde_json::{Map, Value, json};
+
+/// One schema for several without properties; what can't be combined comes from the last one.
+pub fn merge(schemas: &[&Value]) -> Value {
+    let mut merged = Map::new();
+    for schema in schemas.iter().filter_map(|s| s.as_object()) {
+        for (key, value) in schema {
+            if matches!(
+                key.as_str(),
+                "allOf" | "anyOf" | "oneOf" | "$ref" | "nullable"
+            ) {
+                continue;
+            }
+            let combined = match merged.get(key) {
+                Some(known) if known != value => combine(key, known, value),
+                _ => value.clone(),
+            };
+            merged.insert(key.clone(), combined);
+        }
+    }
+    // A bound with the boolean `exclusiveMinimum` of OpenAPI 3.0 belongs to its `minimum`; after
+    // merging bounds of several schemas, the inclusive reading is the one that accepts all.
+    for key in ["exclusiveMinimum", "exclusiveMaximum"] {
+        if schemas.len() > 1 && merged.get(key).is_some_and(Value::is_boolean) {
+            let same = schemas
+                .iter()
+                .all(|s| s.get(key).is_none() || s.get(key) == merged.get(key));
+            if !same {
+                merged.remove(key);
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
+fn combine(key: &str, a: &Value, b: &Value) -> Value {
+    let pick = |larger: bool| match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) if (x > y) == larger => a.clone(),
+        _ => b.clone(),
+    };
+    match key {
+        "minimum" | "exclusiveMinimum" | "minLength" | "minItems" | "minProperties" => pick(true),
+        "maximum" | "exclusiveMaximum" | "maxLength" | "maxItems" | "maxProperties" => pick(false),
+        "items" => json!({"allOf": [a, b]}),
+        "enum" => match (a.as_array(), b.as_array()) {
+            (Some(a), Some(b)) => a.iter().filter(|v| b.contains(v)).cloned().collect(),
+            _ => b.clone(),
+        },
+        "type" => {
+            let (a, b) = (type_names(a), type_names(b));
+            let mut both: Vec<&str> = a.iter().filter(|t| b.contains(t)).copied().collect();
+            // Integers are numbers.
+            if !both.contains(&"integer")
+                && ((a.contains(&"integer") && b.contains(&"number"))
+                    || (a.contains(&"number") && b.contains(&"integer")))
+            {
+                both.push("integer");
+            }
+            json!(if both.is_empty() { b } else { both })
+        }
+        _ => b.clone(),
+    }
+}
+
+/// The value of `type` as a list.
+pub fn type_names(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(name) => vec![name],
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_narrower_side() {
+        let a = json!({"type": "number", "minimum": 1, "maximum": 9, "enum": [1, 2, 3]});
+        let b = json!({"type": "integer", "minimum": 3, "maximum": 20, "enum": [3, 2, 7]});
+        assert_eq!(
+            merge(&[&a, &b]),
+            json!({"type": ["integer"], "minimum": 3, "maximum": 9, "enum": [2, 3]})
+        );
+    }
+}
