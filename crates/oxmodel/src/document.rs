@@ -10,6 +10,7 @@ use crate::json_schema;
 
 /// Why a document can't be turned into models.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("the source is not valid UTF-8: {0}")]
     Encoding(#[from] std::str::Utf8Error),

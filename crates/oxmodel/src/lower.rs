@@ -113,20 +113,14 @@ pub fn lower<'a>(
         path: Vec::new(),
         depth: 0,
     };
-    let mut names = lowerer.register()?;
+    let names = lowerer.register()?;
     let mut next = 0;
     // References to other places in the document add definitions while this runs.
     while next < lowerer.slots.len() {
         lowerer.ensure(DefId(next));
         next += 1;
     }
-    // The schema of the document may be a definition only by reference.
-    if document.is_schema
-        && names.last().is_none_or(|(name, _)| name != ROOT)
-        && let Some(id) = reference(document.root()).and_then(|r| lowerer.by_ref.get(r))
-    {
-        names.push((ROOT.into(), *id));
-    }
+
     let defs = lowerer.slots.into_iter().map(|slot| slot.def).collect();
     Ok(Module {
         defs,
@@ -253,16 +247,18 @@ impl<'a> Lowerer<'a> {
         if let Some(name) = &self.options.class_name {
             self.check_class_name(name)?;
         }
-        if self.document.is_schema && self.root_is_definition(schemas.is_empty()) {
-            schemas.push((ROOT, ROOT.into(), self.document.root()));
+        let root = self.document.root();
+        let own = self.document.is_schema && self.root_is_definition(schemas.is_empty());
+        if own {
+            schemas.push((ROOT, ROOT.into(), root));
             // A name that was asked for goes first, others after those of the definitions.
             let name = self.options.class_name.as_deref();
             names.push(name.map(|name| self.names.take(name)));
         }
         // Schemas whose name is a class name already keep it, whatever the others are called.
         for exact in [true, false] {
-            for ((key, ..), name) in schemas.iter().zip(&mut names) {
-                let candidate = if *key == ROOT && self.document.is_schema {
+            for ((key, pointer, _), name) in schemas.iter().zip(&mut names) {
+                let candidate = if pointer == ROOT {
                     self.root_name()
                 } else {
                     TypeNames::candidate(key)
@@ -277,6 +273,13 @@ impl<'a> Lowerer<'a> {
             let id = self.add_slot(Some(schema), name.expect("named above"));
             self.by_ref.insert(reference, id);
             ids.push((key.into(), id));
+        }
+        // Or the document is only a reference to one of its definitions.
+        if self.document.is_schema
+            && !own
+            && let Some(id) = reference(root).and_then(|r| self.resolve(r))
+        {
+            ids.push((ROOT.into(), id));
         }
         Ok(ids)
     }
@@ -302,7 +305,8 @@ impl<'a> Lowerer<'a> {
             map.iter()
                 .all(|(k, v)| CONTAINER.contains(&k.as_str()) || (k == "type" && v == "object"))
         });
-        let local = reference(root).is_some_and(|r| self.document.resolve(r).is_some());
+        let local =
+            reference(root).is_some_and(|r| r != ROOT && self.document.resolve(r).is_some());
         only || self.options.class_name.is_some() || !(container || (local && self.plain_ref(root)))
     }
 
@@ -927,14 +931,15 @@ impl<'a> Lowerer<'a> {
         let nested = ["allOf", "oneOf", "anyOf"]
             .iter()
             .flat_map(|key| array(schema, key));
-        let target = reference(schema).and_then(|r| self.document.resolve(&normalize_ref(r)));
+        let target = reference(schema).map(|r| self.document.resolve(&normalize_ref(r)));
         CONDITIONAL.iter().any(|key| has(key))
+            || target == Some(None)
             || open("additionalProperties")
             || (open("unevaluatedProperties") && !outermost)
             // Several members may match, each with its own properties.
             || array(schema, "anyOf").iter().filter(|v| !is_null(v)).count() > 1
             || nested
-                .chain(target)
+                .chain(target.flatten())
                 .any(|schema| self.evaluates_unknown(schema, false, seen))
     }
 

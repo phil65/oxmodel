@@ -25,7 +25,7 @@ from collections import Counter
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import jsonschema
 import oxmodel
@@ -313,7 +313,8 @@ def check(
         schemas = {}
         for key in ("definitions", "$defs"):
             schemas |= document.get(key, {})
-            pointers |= {n: f"#/{key}/{n}" for n in document.get(key, {})}
+            tokens = {n: n.replace("~", "~0").replace("/", "~1") for n in document.get(key, {})}
+            pointers |= {n: f"#/{key}/{quote(token)}" for n, token in tokens.items()}
         if "#" in generated.names:
             schemas["#"], pointers["#"] = document, "#"
     else:

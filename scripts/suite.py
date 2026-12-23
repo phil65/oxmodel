@@ -50,6 +50,8 @@ def compatible(rule: str | None, draft: int) -> bool:
 
 def implied(schema: Any, data: Any) -> bool:
     """Whether keywords without a `type` are about values of this type at all."""
+    if "type" in schema:
+        return True
     text = json.dumps(schema)
     if not isinstance(data, dict) and any(f'"{key}"' in text for key in OBJECT):
         return False
@@ -109,7 +111,7 @@ def main() -> None:
     print(f"draft {args.draft}:", dict(sorted(counts.items())))
     for problem in problems[: args.show]:
         print(f"  {problem[:300]}")
-    sys.exit(1 if problems else 0)
+    sys.exit(1 if problems or not counts["schemas"] else 0)
 
 
 if __name__ == "__main__":

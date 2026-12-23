@@ -892,3 +892,51 @@ fn a_large_union_next_to_properties() {
         100
     );
 }
+
+#[test]
+fn a_json_schema_that_is_a_reference() {
+    let main = json!({"type": "object", "properties": {"id": {"type": "integer"}}});
+    for (document, expected) in [
+        (
+            json!({"$ref": "#/$defs/My%20Type", "$defs": {"My Type": main}}),
+            "MyType",
+        ),
+        (
+            json!({"$ref": "o.json", "$defs": {"5% off": {"$id": "o.json", "type": "string"}}}),
+            "Model5Off",
+        ),
+        (
+            json!({"$ref": "#/$defs/b/$defs/Main", "$defs": {"b": {"$defs": {"Main": main}}}}),
+            "BMain",
+        ),
+        (json!({"$ref": "#"}), "Model"),
+    ] {
+        let generated = schema(&document, &Options::default());
+        let (key, name) = generated.names.last().unwrap();
+        assert_eq!((key.as_str(), name.as_str()), ("#", expected));
+        let found = ["class ", "type "]
+            .iter()
+            .any(|kind| generated.code.contains(&format!("{kind}{name}")));
+        assert!(found, "{}", generated.code);
+    }
+}
+
+#[test]
+fn a_definition_called_like_the_root() {
+    let document =
+        json!({"title": "Settings", "properties": {"a": {}}, "$defs": {"#": {"type": "integer"}}});
+    let names = schema(&document, &Options::default()).names;
+    assert_eq!(names.last().unwrap(), &("#".into(), "Settings".into()));
+}
+
+#[test]
+fn unevaluated_properties_next_to_an_external_reference() {
+    let document = json!({
+        "type": "object",
+        "allOf": [{"$ref": "https://a.example/base.json"}],
+        "properties": {"local": {"type": "string"}},
+        "unevaluatedProperties": false,
+    });
+    let code = schema(&document, &Options::default()).code;
+    assert!(!code.contains("forbid"), "{code}");
+}

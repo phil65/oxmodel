@@ -32,6 +32,9 @@ pub fn is_schema(root: &Map<String, Value>) -> bool {
         "type",
         "properties",
         "items",
+        "prefixItems",
+        "additionalProperties",
+        "patternProperties",
         "enum",
         "const",
         "allOf",
@@ -210,11 +213,17 @@ fn join(base: &str, reference: &str) -> String {
     for segment in whole.split('/') {
         match segment {
             "." => {}
-            ".." if segments.len() > 1 => {
-                segments.pop();
+            ".." => {
+                // The first segment of an absolute path is empty.
+                if segments.last().is_some_and(|s| !s.is_empty()) {
+                    segments.pop();
+                }
             }
             _ => segments.push(segment),
         }
+    }
+    if whole.ends_with("/.") || whole.ends_with("/..") {
+        segments.push("");
     }
     format!("{origin}{}", segments.join("/"))
 }
@@ -246,6 +255,14 @@ mod tests {
                 "https://a.example/z.json",
             ),
             ("https://a.example", "z.json", "https://a.example/z.json"),
+            (
+                "https://a.example/x.json",
+                "../z.json",
+                "https://a.example/z.json",
+            ),
+            ("x/a.json", "../b.json", "b.json"),
+            ("https://a.example/x/y.json", ".", "https://a.example/x/"),
+            ("https://a.example/x/y/z.json", "..", "https://a.example/x/"),
             (
                 "https://a.example/x",
                 "//b.example/y",

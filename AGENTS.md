@@ -42,7 +42,7 @@ uv run --project crates/oxmodel-py python scripts/fuzz.py openapi.yaml --seconds
 uv run --project crates/oxmodel-py python scripts/suite.py JSON-Schema-Test-Suite --draft 2020
 ```
 
-Both of the first two read JSON Schemas too (`--levels 8` for recursive ones, where `jsonschema` is slow).
+Both of the first two read JSON Schemas too (`--levels 6` for recursive ones, where `jsonschema` is slow).
 
 Run the conformance check on a few large specifications (GitHub, Stripe, OpenAI, Kubernetes) after any
 change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
