@@ -121,6 +121,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
+| `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |
 | `--no-descriptions` | `descriptions=False` | no docstrings and field descriptions |
 | `--no-formats` | `formats=False` | `str` for `date-time`, `uuid`, `uri`, ... |
 | `--line-length 100` | `line_length=` | default: 88 |
@@ -154,7 +155,7 @@ oxmodel is young and does one thing. If you need more,
 - Unknown properties are ignored unless the schema has `additionalProperties`.
 - With a warning: constraints without a `type` (`{"minimum": 3}`), `unevaluatedItems`,
   `unevaluatedProperties` next to conditions, `not`, `if`, `dependentRequired`, `dependentSchemas`, `contains`, `propertyNames`, `patternProperties`,
-  `uniqueItems`, `minProperties` / `maxProperties` next to properties, `prefixItems` without a fixed length, unions of
+  `uniqueItems`, `minProperties` / `maxProperties` next to properties, the order of `prefixItems` without a fixed length, unions of
   only `required`, enums with fractions, arrays or objects, `$dynamicRef`, invalid regular expressions, and
   required properties without a definition.
 - `format: email`, `hostname` and unknown formats are plain `str`.

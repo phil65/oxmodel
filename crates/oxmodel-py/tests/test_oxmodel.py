@@ -359,3 +359,26 @@ def test_command(tmp_path: Path):
     assert subprocess.run(command, check=False).returncode == 0
     assert "type A = str" in target.read_text()
     assert subprocess.run([*command, "--check"], check=False).returncode == 0
+
+
+def test_camel_aliases():
+    names = [
+        *("threadId", "thread_id", "_tag", "__x", "a1b", "a1B", "a_1_b", "userID", "HTTPServer"),
+        *("x__y", "trailing_", "async", "Kind", "v2beta1", "x-header", "é_b", "_fooBar", "html5Url"),
+    ]
+    base = ModuleType("camel_base")
+    sys.modules[base.__name__] = base
+    exec(
+        "from pydantic import BaseModel, ConfigDict\n"
+        "from pydantic.alias_generators import to_camel\n"
+        "class Base(BaseModel):\n"
+        "    model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)\n",
+        base.__dict__,
+    )
+    schema = {"type": "object", "properties": {name: {"type": "string"} for name in names}}
+    for snake_case in (True, False):
+        options = {"base_class": "camel_base.Base", "camel_aliases": True}
+        model = load({"A": schema}, snake_case=snake_case, **options).A
+        assert sorted(field.alias for field in model.model_fields.values()) == sorted(names)
+    with pytest.raises(oxmodel.OxmodelError, match="base class"):
+        oxmodel.generate(document({"A": schema}), camel_aliases=True)

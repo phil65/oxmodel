@@ -12,6 +12,7 @@ def generate(
     constant_defaults: bool,
     descriptions: bool,
     snake_case: bool,
+    camel_aliases: bool,
     formats: bool,
     line_length: int,
     source_name: str | None,

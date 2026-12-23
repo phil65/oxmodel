@@ -1192,3 +1192,112 @@ fn operations_without_components() {
     let code = schema(&swagger, &options).code;
     assert!(code.contains("type PetBody = list[str]"), "{code}");
 }
+
+#[test]
+fn arrays_with_typed_first_items() {
+    let item = json!({"$ref": "#/components/schemas/Name"});
+    let schemas = json!({
+        "Name": {"type": "string"},
+        "NonEmpty": {"type": "array", "prefixItems": [item], "items": item, "minItems": 1},
+        "Mixed": {"type": "array", "prefixItems": [item, {"type": "integer"}], "items": {"type": "boolean"}},
+        "UpTo": {"type": "array", "prefixItems": [item, item], "items": false},
+        "Open": {"type": "array", "prefixItems": [item]},
+    });
+    check(
+        &body(&schemas),
+        "
+type Name = str
+
+type NonEmpty = Annotated[list[Name], Field(min_length=1)]
+
+type Mixed = list[Name | int | bool]
+
+type UpTo = Annotated[list[Name], Field(max_length=2)]
+
+type Open = list[Any]
+",
+    );
+    let message = "which item is where in `prefixItems` without a fixed length is not checked";
+    assert_eq!(
+        warnings(&schemas),
+        [format!("Mixed: {message}"), format!("Open: {message}")]
+    );
+}
+
+#[test]
+fn lengths_that_no_value_has() {
+    check(
+        &body(&json!({"Request": {"type": "object", "properties": {
+            "stream": {"type": "string", "minLength": 1, "maxLength": 0},
+            "tools": {"type": "array", "items": {"type": "object"}, "minItems": 2, "maxItems": 1},
+        }}})),
+        "
+class Request(BaseModel):
+    stream: None = None
+    tools: None = None
+",
+    );
+}
+
+#[test]
+fn constants_with_descriptions() {
+    let kinds = json!([
+        {"type": "string", "enum": ["other", "none"]},
+        {"type": "string", "const": "read", "description": "Show a file.\nOr a part."},
+        {"type": "string", "enum": ["a", "b"], "description": "Letters."},
+    ]);
+    let schemas = json!({
+        "Kind": {"description": "What it is.", "oneOf": kinds},
+        "Plain": {"oneOf": kinds},
+        "Types": {"oneOf": [{"type": "string", "description": "A name."}, {"const": 1, "description": "One."}]},
+    });
+    check(
+        &body(&schemas),
+        r#"
+type Kind = Literal["other", "none", "read", "a", "b"]
+"""What it is.
+
+- `read`: Show a file.
+  Or a part.
+- `a`, `b`: Letters."""
+
+type Plain = Literal["other", "none", "read", "a", "b"]
+"""- `read`: Show a file.
+  Or a part.
+- `a`, `b`: Letters."""
+
+type Types = str | Literal[1]
+"#,
+    );
+}
+
+#[test]
+fn aliases_from_the_base_class() {
+    let schemas = json!({"Input": {"type": "object", "required": ["threadId", "_tag", "a_b"], "properties": {
+        "threadId": {"type": "string"},
+        "_tag": {"type": "string"},
+        "a_b": {"type": "string"},
+    }}});
+    let options = Options {
+        base_class: Some("my.Base".into()),
+        snake_case: true,
+        camel_aliases: true,
+        ..Options::default()
+    };
+    check(
+        &definitions(&run("3.1.0", &schemas, &options).code),
+        r#"
+class Input(Base):
+    thread_id: str
+    tag: str = Field(alias="_tag")
+    a_b: str = Field(alias="a_b")
+"#,
+    );
+    let options = Options {
+        base_class: None,
+        ..options
+    };
+    let document = json!({"openapi": "3.1.0", "components": {"schemas": schemas}});
+    let result = generate(document.to_string().as_bytes(), &options);
+    assert!(matches!(result, Err(Error::CamelAliases)));
+}

@@ -26,6 +26,8 @@ pub enum Error {
     ClassName(String, &'static str),
     #[error("invalid base class {0:?}: expected a dotted path like `package.module.Class`")]
     BaseClass(String),
+    #[error("`camel_aliases` needs a base class that makes the aliases")]
+    CamelAliases,
 }
 
 /// A schema that gets a definition of its own.

@@ -38,6 +38,9 @@ struct Args {
     /// Name all fields in `snake_case`, with the original name as alias
     #[arg(long)]
     snake_case: bool,
+    /// The base class has `alias_generator=to_camel`: leave out the aliases it makes
+    #[arg(long, requires = "base_class")]
+    camel_aliases: bool,
     /// Leave out docstrings and field descriptions
     #[arg(long)]
     no_descriptions: bool,
@@ -88,6 +91,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         constant_defaults: args.constant_defaults,
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,
+        camel_aliases: args.camel_aliases,
         formats: !args.no_formats,
         line_length: args.line_length,
         source_name: name.map(|name| name.to_string_lossy().into_owned()),

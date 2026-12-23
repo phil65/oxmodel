@@ -96,6 +96,9 @@ pub fn lower<'a>(
     arena: &'a Arena<Value>,
     options: &'a Options,
 ) -> Result<Module, Error> {
+    if options.camel_aliases && options.base_class.is_none() {
+        return Err(Error::CamelAliases);
+    }
     let base = options
         .base_class
         .as_deref()
@@ -367,8 +370,17 @@ impl<'a> Lowerer<'a> {
     }
 
     fn description(&self, schema: &Value) -> Option<String> {
-        let text = schema.get("description")?.as_str()?.trim();
-        (self.options.descriptions && !text.is_empty()).then(|| text.to_string())
+        if !self.options.descriptions {
+            return None;
+        }
+        let text = schema.get("description").and_then(Value::as_str);
+        let text = text.map(str::trim).filter(|text| !text.is_empty());
+        let parts: Vec<String> = text
+            .map(String::from)
+            .into_iter()
+            .chain(constant_descriptions(schema))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     // ---- references
@@ -1321,11 +1333,17 @@ impl<'a> Lowerer<'a> {
             }
             return Ty::Atom(atom);
         }
+        if impossible(&constraints) {
+            return Ty::Atom(Atom::None);
+        }
         Ty::Atom(atom).constrained(constraints)
     }
 
     fn lower_array(&mut self, schema: &'a Value, target: &Target) -> Ty {
-        let constraints = length(schema, "minItems", "maxItems");
+        let mut constraints = length(schema, "minItems", "maxItems");
+        if impossible(&constraints) {
+            return Ty::Atom(Atom::None);
+        }
         let (prefix, rest) = items(schema);
         if !prefix.is_empty() {
             let exact = rest == Some(&Value::Bool(false))
@@ -1338,8 +1356,25 @@ impl<'a> Lowerer<'a> {
                 });
                 return Ty::Tuple(items.collect());
             }
-            self.warn("`prefixItems` of arrays without a fixed length is not checked");
-            return Ty::ANY.list().constrained(constraints);
+            let mut types: Vec<Ty> = Vec::new();
+            for (i, item) in prefix.iter().enumerate() {
+                let name = format!("Item{}", i + 1);
+                types.push(self.lower_inner(item, target, &name, &format!("[{i}]")));
+            }
+            match rest {
+                _ if exact => {}
+                Some(rest) => types.push(self.lower_inner(rest, target, "Item", "[]")),
+                None => types.push(Ty::ANY),
+            }
+            if rest == Some(&Value::Bool(false)) && schema.get("maxItems").is_none() {
+                constraints.push(Constraint::Length("max_length", prefix.len() as u64));
+            }
+            if types.iter().any(|ty| *ty != types[0]) {
+                self.warn(
+                    "which item is where in `prefixItems` without a fixed length is not checked",
+                );
+            }
+            return Ty::union(types, None).list().constrained(constraints);
         }
         let items = match rest {
             Some(items) => self.lower_inner(items, target, "Item", "[]"),
@@ -1470,6 +1505,40 @@ fn is_scalar(schema: &Value) -> bool {
         && ["type", "enum", "const", "items", "prefixItems"]
             .iter()
             .any(|k| schema.get(k).is_some())
+}
+
+/// What an `enum` with a description for each value (`oneOf` with constants) says about them.
+fn constant_descriptions(schema: &Value) -> Option<String> {
+    let branches = ["oneOf", "anyOf"].map(|key| array(schema, key));
+    let branches = branches.into_iter().find(|branches| !branches.is_empty())?;
+    let mut lines = Vec::new();
+    for branch in branches {
+        let values = match (branch.get("const"), branch.get("enum")) {
+            (Some(value), _) => std::slice::from_ref(value),
+            (None, Some(Value::Array(values))) => values,
+            _ if is_null(branch) => continue,
+            _ => return None,
+        };
+        let text = branch.get("description").and_then(Value::as_str);
+        let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let values: Vec<String> = values
+            .iter()
+            .map(|value| match value {
+                Value::String(value) => format!("`{value}`"),
+                value => format!("`{value}`"),
+            })
+            .collect();
+        let text = text.replace('\n', "\n  ");
+        lines.push(format!("- {}: {text}", values.join(", ")));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Whether no length is left, as in `minLength: 1, maxLength: 0` for "never set".
+fn impossible(constraints: &[Constraint]) -> bool {
+    matches!(constraints, [Constraint::Length(_, min), Constraint::Length(_, max), ..] if min > max)
 }
 
 fn length(schema: &Value, min: &str, max: &str) -> Vec<Constraint> {

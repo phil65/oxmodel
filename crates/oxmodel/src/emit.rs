@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
 use crate::layout::{Expr, Writer};
 use crate::lower::split_path;
+use crate::names::to_camel;
 use crate::{Options, python};
 
 pub fn emit(module: &Module, order: &[DefId], options: &Options) -> String {
@@ -163,7 +164,10 @@ impl<'a> Emitter<'a> {
             Extra::Allow | Extra::Typed(_) => config.push("extra=\"allow\""),
             Extra::Forbid => config.push("extra=\"forbid\""),
         }
-        let aliased = |class: &Class| class.fields.iter().any(|field| field.name != field.wire);
+        // With `camel_aliases`, the base class has the settings for aliases too.
+        let aliased = |class: &Class| {
+            !self.options.camel_aliases && class.fields.iter().any(|field| field.name != field.wire)
+        };
         let bases = || {
             class
                 .base
@@ -206,7 +210,12 @@ impl<'a> Emitter<'a> {
                 Some(python::value(value))
             }
         };
-        if field.name != field.wire {
+        let implied = if self.options.camel_aliases {
+            to_camel(&field.name)
+        } else {
+            Some(field.name.clone())
+        };
+        if implied.as_ref() != Some(&field.wire) {
             args.push(Expr::atom(format!("alias={}", python::string(&field.wire))));
         }
         if validate {

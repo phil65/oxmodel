@@ -107,6 +107,45 @@ pub fn snake_case(name: &str) -> String {
     out
 }
 
+/// What `pydantic.alias_generators.to_camel` returns; `None` for names that are not ASCII.
+pub fn to_camel(name: &str) -> Option<String> {
+    if !name.is_ascii() {
+        return None;
+    }
+    let bytes = name.as_bytes();
+    let unchanged = bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes.iter().all(u8::is_ascii_alphanumeric)
+        && !bytes
+            .windows(2)
+            .any(|pair| pair[0].is_ascii_digit() && pair[1].is_ascii_lowercase());
+    if unchanged {
+        return Some(name.into());
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut first = true;
+    for (i, &c) in bytes.iter().enumerate() {
+        let before = i.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(i + 1);
+        if c.is_ascii_alphabetic() {
+            let starts = !before.is_some_and(|c| c.is_ascii_alphabetic());
+            // Only a letter with nothing but underscores before it is made small again.
+            let upper = starts && !(first && bytes[..i].iter().all(|c| *c == b'_'));
+            out.push(char::from(if upper {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }));
+            first = false;
+        } else if c != b'_'
+            || !before.is_some_and(|c| c.is_ascii_alphanumeric())
+            || !after.is_some_and(u8::is_ascii_alphanumeric)
+        {
+            out.push(char::from(c));
+        }
+    }
+    Some(out)
+}
+
 /// The names of classes and aliases, each given out once.
 pub struct TypeNames {
     used: HashSet<String>,

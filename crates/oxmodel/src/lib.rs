@@ -39,6 +39,9 @@ pub struct Options {
     pub descriptions: bool,
     /// Rename all fields to `snake_case` (with an alias for the name in the document).
     pub snake_case: bool,
+    /// The base class has `alias_generator=to_camel` (and says how aliases are used): leave out
+    /// the aliases that come from it.
+    pub camel_aliases: bool,
     /// Map string formats (`date-time`, `uuid`, `uri`, ...) to Python types; otherwise `str`.
     pub formats: bool,
     /// The longest line the layout aims for.
@@ -58,6 +61,7 @@ impl Default for Options {
             constant_defaults: false,
             descriptions: true,
             snake_case: false,
+            camel_aliases: false,
             formats: true,
             line_length: 88,
             source_name: None,
