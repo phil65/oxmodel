@@ -128,6 +128,12 @@ oxmodel is young and does one thing. If you need more,
 - `format: email`, `hostname` and unknown formats are plain `str`.
 - A class whose schema allows `null` is `X | None` wherever it is used, but `X` itself is never `None`.
 
+**Validation: where they accept less**
+
+- A field with an alias can also be filled by its Python name. If a payload has an unknown property of just that
+  name (`links` next to `_links`), it ends up in the field. Classes that declare `additionalProperties` don't have
+  this problem.
+
 **Differences on the way back**: `AnyUrl`, `AwareDatetime` and similar types may be written in another
 spelling than they came in (`https://a.example` → `https://a.example/`); `--no-formats` avoids it.
 

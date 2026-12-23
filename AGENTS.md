@@ -44,7 +44,7 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 
 ## Invariants
 
-- **Never reject a valid payload.** Where a keyword can't be expressed, the type gets wider and there is
+- **Never reject a valid payload** (one deliberate exception: `validate_by_name`, see the README). Where a keyword can't be expressed, the type gets wider and there is
   a warning; a keyword is never dropped silently (`UNSUPPORTED`, `check_keywords`).
 - **Bases are classes that exist.** `lower_conjunction` lowers what a schema refers to first; `class_of`
   looks at the result. In a circular `allOf` there is none yet, and the schema is flattened.

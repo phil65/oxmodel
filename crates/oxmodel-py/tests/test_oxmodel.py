@@ -169,6 +169,22 @@ def test_null_in_all_members(parts: list[dict[str, Any]]) -> None:
     assert adapter.validate_python("a") == "a"
 
 
+@pytest.mark.parametrize(
+    ("parts", "value"),
+    [
+        ([{"type": ["string", "null"]}, {"anyOf": [{"minLength": 1}, {"type": "integer"}]}], "a"),
+        ([{"type": ["object", "null"]}, {"properties": {"a": {"type": "string"}}}], {"a": "x"}),
+        ([{"type": ["array", "null"]}, {"items": {"type": "string"}}], ["x"]),
+        ([ref("B"), {"type": ["string", "null"]}], "a"),
+    ],
+)
+def test_null_with_members_about_other_types(parts: list[dict[str, Any]], value: Any):
+    circular = {"allOf": [ref("A"), {"type": ["string", "null"]}]}
+    models = load({"A": {"allOf": parts}, "B": circular, "C": {"properties": {"a": ref("A")}}})
+    for data in (None, value):
+        assert models.C.model_validate({"a": data}).model_dump() == {"a": data}
+
+
 @pytest.mark.parametrize("text", ['"""', 'x"', '\\"', '""""', '"\n"""\n"', "\\"])
 def test_docstrings(text: str) -> None:
     models = load({"A": {"description": text, "properties": {"x": {}}}})

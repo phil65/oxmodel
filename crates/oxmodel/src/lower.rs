@@ -471,9 +471,9 @@ impl<'a> Lowerer<'a> {
     /// Whether every part allows `null`, and at least one says so.
     fn null_in_all(&mut self, parts: &[Part<'a>]) -> bool {
         let mut verdicts = parts.iter().map(|part| match part {
-            Part::Full(schema) => self.null_verdict(schema, 0),
+            Part::Full(schema) => self.null_verdict(schema, &mut HashSet::new()),
             Part::Own(schema) => own_null_verdict(schema),
-            Part::Union(schema, key) => self.union_null_verdict(schema, key, 0),
+            Part::Union(schema, key) => self.union_null_verdict(schema, key, &mut HashSet::new()),
         });
         let mut said = false;
         verdicts.all(|verdict| {
@@ -483,9 +483,14 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether a schema allows `null`; `None` if it doesn't say anything about types.
-    fn null_verdict(&mut self, schema: &'a Value, depth: usize) -> Option<bool> {
-        if depth > 16 {
-            return Some(false);
+    fn null_verdict(
+        &mut self,
+        schema: &'a Value,
+        seen: &mut HashSet<*const Value>,
+    ) -> Option<bool> {
+        // In a circle, the other members decide.
+        if !seen.insert(schema) {
+            return None;
         }
         if schema.get("nullable") == Some(&Value::Bool(true)) {
             return Some(true);
@@ -493,17 +498,17 @@ impl<'a> Lowerer<'a> {
         let mut verdicts = Vec::new();
         if let Some(target) = reference(schema) {
             let target = self.resolve(target).and_then(|id| self.slots[id.0].schema);
-            verdicts.push(target.and_then(|target| self.null_verdict(target, depth + 1)));
+            verdicts.push(target.and_then(|target| self.null_verdict(target, seen)));
             if self.plain_ref(schema) {
                 return verdicts[0];
             }
         }
         verdicts.push(own_null_verdict(schema));
         for member in array(schema, "allOf") {
-            verdicts.push(self.null_verdict(member, depth + 1));
+            verdicts.push(self.null_verdict(member, seen));
         }
         for key in ["anyOf", "oneOf"] {
-            verdicts.push(self.union_null_verdict(schema, key, depth));
+            verdicts.push(self.union_null_verdict(schema, key, seen));
         }
         verdicts
             .into_iter()
@@ -511,13 +516,21 @@ impl<'a> Lowerer<'a> {
             .reduce(|all, verdict| all && verdict)
     }
 
-    fn union_null_verdict(&mut self, schema: &'a Value, key: &str, depth: usize) -> Option<bool> {
+    fn union_null_verdict(
+        &mut self,
+        schema: &'a Value,
+        key: &str,
+        seen: &mut HashSet<*const Value>,
+    ) -> Option<bool> {
         let members = array(schema, key).iter();
-        let verdicts: Vec<_> = members.map(|m| self.null_verdict(m, depth + 1)).collect();
-        verdicts
-            .into_iter()
-            .flatten()
-            .reduce(|any, verdict| any || verdict)
+        let verdicts: Vec<_> = members.map(|m| self.null_verdict(m, seen)).collect();
+        if verdicts.contains(&Some(true)) {
+            Some(true)
+        } else if verdicts.contains(&None) {
+            None
+        } else {
+            verdicts.first().map(|_| false)
+        }
     }
 
     // ---- lowering
@@ -1236,8 +1249,8 @@ fn allows_null(schema: &Value) -> bool {
             .any(|key| array(schema, key).iter().any(is_null))
 }
 
-/// Whether the own keywords of a schema allow `null`. Without a `type`, `properties` and `items`
-/// are taken for the description of an object or array.
+/// Whether the own keywords of a schema allow `null`; `None` if they are about other types only,
+/// as `properties` and `items` without a `type`.
 fn own_null_verdict(schema: &Value) -> Option<bool> {
     let own_enum = schema.get("enum").and_then(Value::as_array);
     if schema.get("nullable") == Some(&Value::Bool(true)) || is_null(schema) {
@@ -1246,10 +1259,8 @@ fn own_null_verdict(schema: &Value) -> Option<bool> {
         Some(type_names(types).contains(&"null"))
     } else if let Some(values) = own_enum {
         Some(values.contains(&Value::Null))
-    } else if is_object(schema) || is_scalar(schema) {
-        Some(false)
     } else {
-        None
+        schema.get("const").map(|_| false)
     }
 }
 

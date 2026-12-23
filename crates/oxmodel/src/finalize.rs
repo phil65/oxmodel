@@ -119,18 +119,22 @@ fn python_reads(pattern: &str) -> bool {
         r"\p", r"\P", r"\h", r"\H", r"\K", r"\z", r"\Z", r"\X", r"\R", r"\G", r"\e", r"\k", r"\g",
         r"\x{", r"\u{", r"\U{", "[[", "[^[", "[:", "&&", "--", "~~", "||",
     ];
-    // Python has flags for the whole pattern at its start only.
-    let flags = pattern.match_indices("(?").any(|(i, _)| {
-        let rest = pattern[i + 2..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
-        i > 0 && rest.starts_with(')')
+    // Of what can follow `(?`, only what both read the same way.
+    let groups = pattern.match_indices("(?").all(|(i, _)| {
+        let rest = &pattern[i + 2..];
+        if let Some(behind) = rest.strip_prefix("<=").or_else(|| rest.strip_prefix("<!")) {
+            // Look-behind needs a fixed length.
+            let inner = behind.split(')').next().unwrap_or_default();
+            return !inner.contains(['*', '+', '?', '{', '|', '(']);
+        }
+        let flags = rest.trim_start_matches(['i', 'm', 's', 'x']);
+        [":", "=", "!", ">", "P<", "P="]
+            .iter()
+            .any(|start| rest.starts_with(start))
+            || (flags.len() < rest.len()
+                && (flags.starts_with(':') || (i == 0 && flags.starts_with(')'))))
     });
-    // Look-behind of variable length, and groups named without a `P`.
-    let behind = pattern.match_indices("(?<").any(|(i, _)| {
-        let rest = &pattern[i + 3..];
-        let inner = rest.split(')').next().unwrap_or_default();
-        !rest.starts_with(['=', '!']) || inner.contains(['*', '+', '?', '{', '|', '('])
-    });
-    !(unknown.iter().any(|syntax| pattern.contains(syntax)) || flags || behind)
+    groups && !unknown.iter().any(|syntax| pattern.contains(syntax))
 }
 
 /// Leave out patterns no engine reads, and mark those for Python's `re`.
@@ -580,7 +584,7 @@ fn looks_valid(atom: Atom, text: &str) -> bool {
         Atom::Ipv4 => return text.parse::<std::net::Ipv4Addr>().is_ok(),
         Atom::Ipv6 => return text.parse::<std::net::Ipv6Addr>().is_ok(),
         Atom::Bytes => return true,
-        Atom::Url if text.contains("xn--") => return false,
+        Atom::Url if text.to_ascii_lowercase().contains("xn--") => return false,
         // The last part of the host starts with a letter, so it is no IP address.
         Atom::Url => format!(
             r"https?://({LABEL}\.)*[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?(:\d{{1,4}})?(/[\x21-\x7e]*)?"
@@ -611,6 +615,12 @@ mod tests {
             (r"(a)\1", Engine::Python),
             (r"^(?!foo)\p{L}+$", Engine::Neither),
             ("(?<=a+)b", Engine::Neither),
+            (r"^(?!foo)[\u0020-\u007e]+$", Engine::Python),
+            ("(?i)(?!a)b", Engine::Python),
+            ("(?U)(?!a)b", Engine::Neither),
+            ("(?-i)(?!a)b", Engine::Neither),
+            ("(?!a)(?-u:b)", Engine::Neither),
+            ("(?(a)b|c)", Engine::Neither),
             ("(", Engine::Neither),
         ] {
             assert!(engine(pattern) == expected, "{pattern}");
