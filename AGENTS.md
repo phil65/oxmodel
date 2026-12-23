@@ -16,6 +16,7 @@ what is missing, benchmarks); keep it in step with behavior changes.
     `uri`: the one spelling of a place, and Windows paths.
   - `json_schema`: only for JSON Schema documents: rewrites references by `$id` and anchor to pointers, drafts.
   - `operations`: only with the option: inline schemas of request bodies and responses, and their names.
+  - `parameters`: only with the option: object schemas made from the parameters of operations.
   - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
     members, unions). `plan_object` decides between base class, flattening and `dict`;
     `distribute` multiplies out unions next to other keywords; `merge` combines scalar schemas.
@@ -46,6 +47,7 @@ uv run --project crates/oxmodel-py python scripts/fuzz.py openapi.yaml --seconds
 uv run --project crates/oxmodel-py python scripts/suite.py JSON-Schema-Test-Suite --draft 2020
 ```
 
+`conformance.py` reads documents in several files, and has `--operations` and `--parameters`.
 Both of the first two read JSON Schemas too (`--levels 6` for recursive ones, where `jsonschema` is slow).
 
 Run the conformance check on a few large specifications (GitHub, Stripe, OpenAI, Kubernetes) after any

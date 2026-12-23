@@ -33,6 +33,9 @@ struct Args {
     /// Generate the schemas written inline in request bodies and responses too
     #[arg(long)]
     operations: bool,
+    /// Generate a class for the query, path, header and cookie parameters of each operation
+    #[arg(long)]
+    parameters: bool,
     /// Fetch the URLs that the input or its files refer to
     #[arg(long)]
     fetch: bool,
@@ -104,6 +107,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         class_name: args.class_name.clone(),
         base_class: args.base_class.clone(),
         operations: args.operations,
+        parameters: args.parameters,
         merge_classes: args.merge_classes,
         constant_defaults: args.constant_defaults,
         descriptions: !args.no_descriptions,

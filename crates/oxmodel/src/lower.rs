@@ -277,8 +277,20 @@ impl<'a> Lowerer<'a> {
         } else {
             Vec::new()
         };
+        let mut parameters = Vec::new();
+        let mut same = Vec::new();
+        if self.options.parameters {
+            let found = crate::parameters::schemas(self.document, self.arena);
+            parameters = found.schemas;
+            same = found.same;
+            self.warnings.extend(found.warnings);
+        }
         let mut schemas = match self.document.schemas() {
-            Err(_) if !(operations.is_empty() && self.document.external_schemas().is_empty()) => {
+            Err(_)
+                if !(operations.is_empty()
+                    && parameters.is_empty()
+                    && self.document.external_schemas().is_empty()) =>
+            {
                 Vec::new()
             }
             schemas => schemas?,
@@ -287,6 +299,7 @@ impl<'a> Lowerer<'a> {
             .into_iter()
             .partition(|named| reference(named.schema).is_none() || !self.plain_ref(named.schema));
         schemas.extend(inline);
+        schemas.extend(parameters);
         let mut names = vec![None; schemas.len()];
         if let Some(name) = &self.options.class_name {
             self.check_class_name(name)?;
@@ -325,8 +338,15 @@ impl<'a> Lowerer<'a> {
             if let Some(chain) = chain {
                 self.slots[id.0].def.description = chain.description;
             }
-            self.by_ref.insert(named.pointer, id);
+            if !named.pointer.is_empty() {
+                self.by_ref.insert(named.pointer, id);
+            }
             ids.push((named.key, id));
+        }
+        for (key, first) in same {
+            if let Some((_, id)) = ids.iter().find(|(key, _)| *key == first) {
+                ids.push((key, *id));
+            }
         }
         self.register_external(&mut ids);
         // What operations only refer to is usually there already.

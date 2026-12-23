@@ -22,7 +22,7 @@ generated.names  # {"simple-user": "SimpleUser", ...}
 
 ```console
 $ uv tool install oxmodel      # or: pip install oxmodel (the command and the Python module, Python 3.14+)
-$ cargo install oxmodel-cli    # only the command, no Python needed
+$ cargo install oxmodel-cli    # only the command, no Python needed (but a C compiler)
 ```
 
 The Rust library is the crate `oxmodel`. The generated models run on Python 3.12 and later.
@@ -76,6 +76,45 @@ By default only the named schemas of an OpenAPI document (`components.schemas`) 
 With `--operations`, schemas written inline in request bodies and responses get a name from the `operationId`:
 `CreatePetBody`, `CreatePetResponse` (the first 2xx) and `CreatePetResponse404`. This covers JSON and form contents.
 In `generated.names` they have their JSON pointer (`#/paths/~1pets/post/requestBody/content/application~1json/schema`).
+
+## Parameters
+
+With `--parameters`, each operation gets a class for its query, path, header and cookie parameters, as far as it has
+some: `ListPetsQuery`, `ListPetsPath`, `ListPetsHeaders`, `ListPetsCookies`.
+
+```yaml
+/pets:
+  get:
+    operationId: listPets
+    parameters:
+      - {name: limit, in: query, description: At most., schema: {type: integer, maximum: 100, default: 20}}
+      - {name: 'filter[kind]', in: query, schema: {enum: [cat, dog]}}
+      - {name: X-Request-ID, in: header, required: true, schema: {type: string}}
+```
+
+```python
+class ListPetsQuery(BaseModel):
+    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+    limit: Annotated[int, Field(le=100)] = Field(default=20, description="At most.")
+    filter_kind: Literal["cat", "dog"] | None = Field(
+        default=None, alias="filter[kind]"
+    )
+
+
+class ListPetsHeaders(BaseModel):
+    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+    X_Request_ID: str = Field(alias="X-Request-ID")
+```
+
+- **The classes describe values, not how they are written in a URL**: `style`, `explode`, `allowEmptyValue` and the JSON
+  of parameters with `content` are up to your code. So is the case of headers: the alias is the name in the document.
+- Parameters of a path apply to all its operations. If several operations share a parameter with fields of its own, it
+  is one class: `FilterParameter`.
+- `Accept`, `Content-Type` and `Authorization` are left out as header parameters, as OpenAPI 3 says.
+- The form fields of Swagger 2.0 (`in: formData`) become `UploadFileBody`.
+- In `generated.names` they are `#/paths/~1pets/get/parameters/query` (`path`, `header`, `cookie`, `formData`).
 
 ## Several files
 
@@ -139,6 +178,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--class-name Settings` | `class_name=` | the name for a JSON Schema itself |
 | `--base-class my.pkg.Base` | `base_class=` | derive the models from this class |
 | `--operations` | `operations=True` | also generate the schemas written inline in request bodies and responses |
+| `--parameters` | `parameters=True` | also generate classes for the parameters of operations |
 | `--fetch` | `fetch=True` | fetch the URLs that are referred to |
 | `--base specs/` | `base=` | file, folder or URL that references are relative to, instead of the input file |
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
@@ -159,7 +199,8 @@ oxmodel is young and does one thing. If you need more,
 
 **Input**
 
-- No models for query, path and header parameters, nor for contents other than JSON and forms.
+- No models for contents other than JSON and forms, for response headers and callbacks, nor for `in: querystring` of
+  OpenAPI 3.2.
 - In OpenAPI documents, `$id` and `$anchor` are only used for references between files.
 - No authentication for `--fetch`, and only the certificates of the usual authorities.
 - JSON Schema: no draft 3, and no `$dynamicRef` / `$recursiveRef` (with a warning).

@@ -99,6 +99,8 @@ class Maker:
         node: Any = self.document
         for token in unquote(ref).removeprefix("#").split("/")[1:]:
             token = token.replace("~1", "/").replace("~0", "~")  # noqa: PLW2901
+            while isinstance(node, dict) and token not in node and "$ref" in node:
+                node = self.resolve(node["$ref"])
             node = node[int(token)] if isinstance(node, list) else node[token]
         return node
 
@@ -273,6 +275,8 @@ def same(before: Any, after: Any, ignored: list[str], path: str = "") -> str | N
 
 def load(path: Path) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8")
+    # Python's `re` doesn't know these; what the referee gets is a subset of them.
+    text = re.sub(r"\\{1,2}p\{\w+\}", "a-zA-Z", text)
     if text.lstrip().startswith("{"):
         return json.loads(text)
     return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
@@ -317,6 +321,40 @@ def pointer_of(name: str) -> str:
         return name
     file = file.replace("~", "~0").replace("/", "~1") if mark else name.replace("/", "~1")
     return f"#/x-files/{quote(file, safe='~')}{pointer}"
+
+
+def parameters(document: dict[str, Any], pointer: str) -> dict[str, Any]:
+    """Make the object schema for the parameters of an operation in one place."""
+    resolve = Maker(document, random.Random()).resolve
+    operation, _, place = pointer.rpartition("/parameters/")
+    found = {}
+    for holder in (operation.rpartition("/")[0], operation):
+        try:
+            listed = resolve(f"{holder}/parameters")
+        except KeyError:
+            continue
+        for parameter in listed:
+            while "$ref" in parameter:
+                parameter = resolve(parameter["$ref"])  # noqa: PLW2901
+            if parameter["in"] == place:
+                found[parameter["name"]] = parameter
+    ignored = {"accept", "authorization", "content-type"} if "openapi" in document else set()
+    if place == "header":
+        found = {name: p for name, p in found.items() if name.lower() not in ignored}
+
+    def schema(parameter: dict[str, Any]) -> Any:
+        for media in (parameter, *parameter.get("content", {}).values()):
+            if "schema" in media:
+                return media["schema"]
+        extra = {"format": "binary", "type": "string"} if parameter.get("type") == "file" else {}
+        own = {k: v for k, v in parameter.items() if k not in {"name", "in", "required"}}
+        return own | extra if "swagger" in document else {}
+
+    return {
+        "type": "object",
+        "properties": {name: schema(parameter) for name, parameter in found.items()},
+        "required": [name for name, p in found.items() if p.get("required") or place == "path"],
+    }
 
 
 def nesting(value: Any) -> int:
@@ -364,7 +402,11 @@ def check(
     # The schemas of operations and of other files have their pointer as name.
     places = [name for name in generated.names if name not in schemas]
     whole = Maker(document, random.Random())
-    schemas = {**schemas, **{name: whole.resolve(pointer_of(name)) for name in places}}
+    for name in places:
+        pointer = pointer_of(name)
+        of_operation = re.search(r"^#/(?!components/).*/parameters/[a-zA-Z]+$", pointer)
+        found = parameters(document, pointer) if of_operation else whole.resolve(pointer)
+        schemas = {**schemas, name: found}
     pointers |= {name: pointer_of(name) for name in places}
     changed = {name: modern(schema) if old else schema for name, schema in schemas.items()}
     checker = formats()
@@ -458,13 +500,16 @@ def main() -> None:
     parser.add_argument("--show", type=int, default=12, help="examples per kind of problem")
     parser.add_argument("--snake-case", action="store_true")
     parser.add_argument("--operations", action="store_true")
+    parser.add_argument("--parameters", action="store_true")
     parser.add_argument("--merge-classes", action="store_true")
     parser.add_argument(
         "--levels", type=int, default=99, help="skip deeper payloads (jsonschema can be slow)"
     )
     args = parser.parse_args()
     warnings.simplefilter("ignore")
-    options = {key: getattr(args, key) for key in ("levels", "snake_case", "operations")}
+    options = {
+        key: getattr(args, key) for key in ("levels", "snake_case", "operations", "parameters")
+    }
     options["merge_classes"] = args.merge_classes
     bad = check(args.document, args.seconds, args.seed, args.show, **options)
     sys.exit(1 if bad else 0)

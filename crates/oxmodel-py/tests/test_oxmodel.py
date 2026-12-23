@@ -423,3 +423,27 @@ def test_several_files(tmp_path: Path):
     assert "fetch=True" not in warning.message
     with pytest.raises(OSError, match="missing"):
         oxmodel.generate(document(schemas), base=tmp_path / "missing" / "api.json")
+
+
+def test_parameters():
+    parameters = [
+        {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 20}},
+        {"name": "filter[kind]", "in": "query", "schema": {"enum": ["cat", "dog"]}},
+        {"name": "X-Request-ID", "in": "header", "required": True, "schema": {"type": "string"}},
+    ]
+    paths = {"/pets": {"get": {"operationId": "listPets", "parameters": parameters}}}
+    source = {**document({}), "paths": paths}
+    assert oxmodel.generate(source, operations=True).names == {}
+    generated = oxmodel.generate(source, parameters=True, snake_case=True)
+    assert generated.names == {
+        "#/paths/~1pets/get/parameters/query": "ListPetsQuery",
+        "#/paths/~1pets/get/parameters/header": "ListPetsHeaders",
+    }
+    module = ModuleType("models_of_parameters")
+    sys.modules[module.__name__] = module
+    exec(generated.code, module.__dict__)
+    query = module.ListPetsQuery(filter_kind="cat")
+    assert query.model_dump() == {"limit": 20, "filter[kind]": "cat"}
+    assert module.ListPetsHeaders.model_validate({"X-Request-ID": "1"}).x_request_id == "1"
+    with pytest.raises(ValidationError):
+        module.ListPetsHeaders.model_validate({})

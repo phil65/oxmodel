@@ -16,6 +16,7 @@ mod merge;
 mod names;
 mod operations;
 mod order;
+mod parameters;
 mod python;
 mod uri;
 
@@ -34,6 +35,8 @@ pub struct Options {
     pub base_class: Option<String>,
     /// Generate the schemas written inline in request bodies and responses too.
     pub operations: bool,
+    /// Generate a class for the query, path, header and cookie parameters of each operation.
+    pub parameters: bool,
     /// Use one class for inline objects that are the same.
     pub merge_classes: bool,
     /// Give required constants (`const`, an `enum` of one value) their value as default.
@@ -66,6 +69,7 @@ impl Default for Options {
             class_name: None,
             base_class: None,
             operations: false,
+            parameters: false,
             merge_classes: false,
             constant_defaults: false,
             descriptions: true,
@@ -102,7 +106,8 @@ pub struct Generated {
     /// Where the models accept more than the document says, in document order.
     pub warnings: Vec<Warning>,
     /// The class or type alias of each named schema: (schema name, Python name). A JSON Schema
-    /// itself has the name `#`, schemas of operations have their pointer. Those of other documents
+    /// itself has the name `#`, schemas of operations have their pointer, parameters that of the
+    /// operation and their place (`#/paths/~1pets/get/parameters/query`). Those of other documents
     /// have the reference that leads to them from the input (`common.yaml#/$defs/Money`).
     pub names: Vec<(String, String)>,
 }

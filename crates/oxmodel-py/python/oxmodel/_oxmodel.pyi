@@ -8,6 +8,7 @@ def generate(
     class_name: str | None,
     base_class: str | None,
     operations: bool,
+    parameters: bool,
     fetch: bool,
     base: str | None,
     merge_classes: bool,

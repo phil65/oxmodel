@@ -14,6 +14,7 @@ const METHODS: &[&str] = &[
 pub struct Operation<'a> {
     /// Its `operationId`, or its method and path.
     pub id: String,
+    pub method: &'static str,
     pub entry: Entry<'a>,
 }
 
@@ -27,16 +28,15 @@ pub fn operations<'a>(
         let id = document.get(&entry, "operationId");
         let id = id.and_then(|id| id.value.as_str());
         Some(Operation {
+            method,
             id: id.map_or_else(|| format!("{method} {}", item.key), String::from),
             entry,
         })
     })
 }
 
-pub fn path_items(document: &Document) -> impl Iterator<Item = Entry<'_>> {
-    let maps = [["paths"], ["webhooks"]].into_iter();
-    maps.flat_map(|keys| document.map(&keys)).flatten()
-}
+/// Where the paths are.
+pub const PATHS: [&str; 2] = ["paths", "webhooks"];
 
 /// Bodies and responses with a schema of their own, those of `components` first.
 pub fn inline_schemas(document: &Document) -> Vec<Named<'_>> {
@@ -58,7 +58,8 @@ pub fn inline_schemas(document: &Document) -> Vec<Named<'_>> {
             found.contents(&parameter, &with_suffix(parameter.key, "Body"));
         }
     }
-    for item in path_items(document) {
+    let paths = PATHS.iter().filter_map(|key| document.map(&[key]));
+    for item in paths.flatten() {
         if let Some(parameters) = document.get(&item, "parameters") {
             found.parameters(&parameters, item.key);
         }

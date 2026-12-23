@@ -104,6 +104,10 @@ impl Document {
         })
     }
 
+    pub fn is_swagger(&self) -> bool {
+        self.root.get("swagger").is_some() && self.root.get("openapi").is_none()
+    }
+
     pub fn root(&self) -> &Value {
         &self.root
     }

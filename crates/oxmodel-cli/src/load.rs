@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io, path};
@@ -58,8 +58,11 @@ pub fn location(base: &OsStr) -> io::Result<String> {
     } else {
         folder
     };
-    // Windows takes `..` as text, others look at where links lead.
-    let folder = if cfg!(windows) {
+    if !fs::metadata(folder)?.is_dir() {
+        return Err(ErrorKind::NotADirectory.into());
+    }
+    // `..` after a link leads to where the link leads; Windows takes it as text.
+    let folder = if cfg!(windows) || !folder.components().any(|c| c == Component::ParentDir) {
         path::absolute(folder)?
     } else {
         folder.canonicalize()?
@@ -99,11 +102,15 @@ fn file_path(uri: &str) -> Option<Result<PathBuf, LoadError>> {
         .replace("%23", "#")
         .replace("%25", "%");
     Some(if cfg!(windows) {
-        let drive = path.strip_prefix('/').filter(|p| p.get(1..2) == Some(":"));
-        Ok(match drive {
-            Some(path) => path.into(),
-            None if path.starts_with('/') => path.into(),
-            None => format!("//{path}").into(),
+        let path = path.replace('\\', "/");
+        let local = path.trim_start_matches('/');
+        Ok(if local == path {
+            format!("//{path}").into()
+        } else if local.get(1..2) == Some(":") {
+            local.into()
+        } else {
+            // One slash: with two it would be on another computer.
+            format!("/{local}").into()
         })
     } else if path.starts_with('/') {
         Ok(path.into())
