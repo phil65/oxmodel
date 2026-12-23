@@ -128,7 +128,7 @@ impl<'a> Emitter<'a> {
         if let Some(description) = &def.description {
             self.out.line(4, &python::docstring(description, 4));
         }
-        let config = Self::config(class);
+        let config = self.config(class);
         let empty = config.is_empty() && class.fields.is_empty();
         if def.description.is_some() && !empty {
             self.out.out.push('\n');
@@ -156,15 +156,31 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn config(class: &Class) -> Vec<Expr> {
+    fn config(&self, class: &Class) -> Vec<Expr> {
         let mut config = Vec::new();
         match class.extra {
             Extra::Unspecified => {}
             Extra::Allow | Extra::Typed(_) => config.push("extra=\"allow\""),
             Extra::Forbid => config.push("extra=\"forbid\""),
         }
-        if class.fields.iter().any(|field| field.name != field.wire) {
+        let aliased = |class: &Class| class.fields.iter().any(|field| field.name != field.wire);
+        let bases = || {
+            class
+                .base
+                .into_iter()
+                .flat_map(|base| self.module.lineage(base))
+        };
+        let open = std::iter::once(class)
+            .chain(bases())
+            .find(|class| class.extra != Extra::Unspecified)
+            .is_some_and(|class| matches!(class.extra, Extra::Allow | Extra::Typed(_)));
+        // Where any property is allowed, one with the name of a field is still another one.
+        if aliased(class) && !open {
             config.push("validate_by_name=True");
+        } else if open && bases().any(aliased) {
+            config.push("validate_by_name=False");
+        }
+        if aliased(class) {
             config.push("serialize_by_alias=True");
         }
         let guarded = |field: &Field| {

@@ -35,6 +35,8 @@ cd crates/oxmodel-py && uvx ty check python tests ../../scripts --python .venv
 
 # random payloads from the schemas, judged by jsonschema, against the generated models
 uv run --project crates/oxmodel-py python scripts/conformance.py openapi.yaml --seconds 40
+# damaged documents: no crash, no hang, and the models still work
+uv run --project crates/oxmodel-py python scripts/fuzz.py openapi.yaml --seconds 30
 ```
 
 Run the conformance check on a few large specifications (GitHub, Stripe, OpenAI, Kubernetes) after any
@@ -44,8 +46,10 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 
 - **Never reject a valid payload.** Where a keyword can't be expressed, the type gets wider and there is
   a warning; a keyword is never dropped silently (`UNSUPPORTED`, `check_keywords`).
-- **`class_of` (what a definition will be) and `lower` (what it becomes) must agree**: both go
-  through `parts` and `plan_object`. A base class that turns out to be an alias is broken code.
+- **Bases are classes that exist.** `lower_conjunction` lowers what a schema refers to first; `class_of`
+  looks at the result. In a circular `allOf` there is none yet, and the schema is flattened.
+- **A field's name can't hide a type** that its class or a subclass reads, nor be another property of
+  the family (`finalize::families`).
 - **Text from the document is data.** It gets into the code through `python::string`, `python::docstring` and
   `names` only; the test `text_from_the_document_stays_text` covers it.
 - The same property schema gives the same class (`memo`), however it is reached.

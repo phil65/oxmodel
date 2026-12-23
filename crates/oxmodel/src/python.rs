@@ -81,10 +81,11 @@ pub fn docstring(text: &str, indent: usize) -> String {
             }
             escape(c, &mut out);
         }
-    }
-    if out.ends_with('"') && out.len() > 3 {
-        out.pop();
-        out.push_str("\\\"");
+        // A quote at the very end that isn't escaped yet.
+        if quotes > 0 && i + 1 == text.lines().count() {
+            out.pop();
+            out.push_str("\\\"");
+        }
     }
     out.push_str("\"\"\"");
     out

@@ -7,33 +7,33 @@ pub fn merge(schemas: &[&Value]) -> Value {
     let mut merged = Map::new();
     for schema in schemas.iter().filter_map(|s| s.as_object()) {
         for (key, value) in schema {
-            if matches!(
-                key.as_str(),
-                "allOf" | "anyOf" | "oneOf" | "$ref" | "nullable"
-            ) {
+            let mut key = key.as_str();
+            // The boolean `exclusiveMinimum` of OpenAPI 3.0 belongs to the `minimum` next to it:
+            // written as a bound of its own, it can be combined with those of other schemas.
+            for (bound, exclusive) in BOUNDS {
+                if key == bound && schema.get(exclusive) == Some(&Value::Bool(true)) {
+                    key = exclusive;
+                } else if key == exclusive && value.is_boolean() {
+                    key = "";
+                }
+            }
+            if matches!(key, "" | "allOf" | "anyOf" | "oneOf" | "$ref" | "nullable") {
                 continue;
             }
             let combined = match merged.get(key) {
                 Some(known) if known != value => combine(key, known, value),
                 _ => value.clone(),
             };
-            merged.insert(key.clone(), combined);
-        }
-    }
-    // A bound with the boolean `exclusiveMinimum` of OpenAPI 3.0 belongs to its `minimum`; after
-    // merging bounds of several schemas, the inclusive reading is the one that accepts all.
-    for key in ["exclusiveMinimum", "exclusiveMaximum"] {
-        if schemas.len() > 1 && merged.get(key).is_some_and(Value::is_boolean) {
-            let same = schemas
-                .iter()
-                .all(|s| s.get(key).is_none() || s.get(key) == merged.get(key));
-            if !same {
-                merged.remove(key);
-            }
+            merged.insert(key.into(), combined);
         }
     }
     Value::Object(merged)
 }
+
+const BOUNDS: [(&str, &str); 2] = [
+    ("minimum", "exclusiveMinimum"),
+    ("maximum", "exclusiveMaximum"),
+];
 
 fn combine(key: &str, a: &Value, b: &Value) -> Value {
     let pick = |larger: bool| match (a.as_f64(), b.as_f64()) {
@@ -84,6 +84,16 @@ mod tests {
         assert_eq!(
             merge(&[&a, &b]),
             json!({"type": ["integer"], "minimum": 3, "maximum": 9, "enum": [2, 3]})
+        );
+    }
+
+    #[test]
+    fn boolean_exclusive_bounds_stay_with_their_bound() {
+        let a = json!({"minimum": 0, "exclusiveMinimum": true});
+        let b = json!({"minimum": 5, "exclusiveMinimum": false});
+        assert_eq!(
+            merge(&[&a, &b]),
+            json!({"exclusiveMinimum": 0, "minimum": 5})
         );
     }
 }

@@ -66,7 +66,18 @@ and give them back unchanged. This holds for the APIs of GitHub, Stripe, OpenAI 
 
 ## Speed
 
-@@BENCH@@
+Time for the whole command, against datamodel-code-generator 0.116 with its fastest own formatter (`--formatters builtin`;
+its default, black and isort, takes about twice as long):
+
+| Document | Schemas | datamodel-code-generator | oxmodel | |
+|---|---:|---:|---:|---:|
+| OpenAI (1.4 MB YAML) | 477 | 3.3 s | 0.13 s | 25x |
+| Kubernetes (4.4 MB) | 838 | 3.1 s | 0.12 s | 25x |
+| Stripe (8.3 MB) | 1,538 | 9.8 s | 0.33 s | 29x |
+| GitHub (14.7 MB) | 1,027 | 15.5 s | 0.81 s | 19x |
+
+Best runs on a 16-core desktop that was busy with other work, December 2026; both programs use one core. The two don't
+write the same code, so this compares the tools, not two implementations of one.
 
 ## Options
 

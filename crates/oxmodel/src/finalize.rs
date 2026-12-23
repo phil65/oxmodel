@@ -106,11 +106,31 @@ enum Engine {
 fn engine(pattern: &str) -> Engine {
     if regex::Regex::new(pattern).is_ok() {
         Engine::Rust
-    } else if fancy_regex::Regex::new(pattern).is_ok() {
+    } else if fancy_regex::Regex::new(pattern).is_ok() && python_reads(pattern) {
         Engine::Python
     } else {
         Engine::Neither
     }
+}
+
+/// Whether Python's `re` reads a pattern that `fancy_regex` does; `false` if in doubt.
+fn python_reads(pattern: &str) -> bool {
+    let unknown = [
+        r"\p", r"\P", r"\h", r"\H", r"\K", r"\z", r"\Z", r"\X", r"\R", r"\G", r"\e", r"\k", r"\g",
+        r"\x{", r"\u{", r"\U{", "[[", "[^[", "[:", "&&", "--", "~~", "||",
+    ];
+    // Python has flags for the whole pattern at its start only.
+    let flags = pattern.match_indices("(?").any(|(i, _)| {
+        let rest = pattern[i + 2..].trim_start_matches(|c: char| c.is_ascii_alphabetic());
+        i > 0 && rest.starts_with(')')
+    });
+    // Look-behind of variable length, and groups named without a `P`.
+    let behind = pattern.match_indices("(?<").any(|(i, _)| {
+        let rest = &pattern[i + 3..];
+        let inner = rest.split(')').next().unwrap_or_default();
+        !rest.starts_with(['=', '!']) || inner.contains(['*', '+', '?', '{', '|', '('])
+    });
+    !(unknown.iter().any(|syntax| pattern.contains(syntax)) || flags || behind)
 }
 
 /// Leave out patterns no engine reads, and mark those for Python's `re`.
@@ -181,19 +201,28 @@ fn walk_types<'a>(module: &'a Module, id: DefId, mut f: impl FnMut(&str, &'a Ty)
 
 // ---- field names
 
-fn name_fields(module: &mut Module, options: &Options) {
-    // Bases first: an overriding field keeps the name it has there.
-    let mut order: Vec<DefId> = ids(module)
-        .filter(|id| module.def(*id).class().is_some())
-        .collect();
-    order.sort_by_key(|id| module.lineage(*id).count());
-    for id in order {
-        let class = module.def(id).class().expect("filtered");
-        // A field hides a type of the same name from the annotations in its class.
-        let mut read: HashSet<&str> =
-            HashSet::from(["Field", "ConfigDict", "Annotated", "Literal"]);
+/// What the names of a class's fields must not collide with.
+#[derive(Default, Clone)]
+struct Family {
+    /// Names in the annotations of the class and its subclasses. A field hides a type of the
+    /// same name from the annotations in its class, and subclasses may define the field again.
+    read: HashSet<String>,
+    /// Properties of the class, its bases and its subclasses. A field with an alias is also
+    /// filled by its name, so that must not be another property.
+    wires: HashSet<String>,
+}
+
+fn families(module: &Module) -> Vec<Family> {
+    let mut families = vec![Family::default(); module.defs.len()];
+    for id in ids(module) {
+        let Some(class) = module.def(id).class() else {
+            continue;
+        };
+        let mut read: HashSet<String> = ["Field", "ConfigDict", "Annotated", "Literal"]
+            .map(String::from)
+            .into();
         walk_types(module, id, |_, ty| {
-            read.insert(match ty {
+            let name = match ty {
                 Ty::Atom(atom) => atom.root_name(),
                 Ty::List(_) => "list",
                 Ty::Tuple(_) => "tuple",
@@ -207,11 +236,44 @@ fn name_fields(module: &mut Module, options: &Options) {
                     "re"
                 }
                 Ty::Literal(_) | Ty::Constrained(..) | Ty::Nullable(_) | Ty::Union(_) => return,
-            });
+            };
+            read.insert(name.into());
+            if name == "dict" {
+                read.insert("str".into());
+            }
         });
         if matches!(class.extra, Extra::Typed(_)) {
-            read.insert("dict");
+            read.extend(["dict".into(), "str".into()]);
         }
+        let mut above = Some(id);
+        while let Some(ancestor) = above {
+            let family = &mut families[ancestor.0];
+            family.read.extend(read.iter().cloned());
+            family
+                .wires
+                .extend(class.fields.iter().map(|field| field.wire.clone()));
+            above = module.def(ancestor).class().and_then(|class| class.base);
+        }
+    }
+    for id in ids(module) {
+        let inherited = module.lineage(id).skip(1).flat_map(|class| &class.fields);
+        families[id.0]
+            .wires
+            .extend(inherited.map(|field| field.wire.clone()));
+    }
+    families
+}
+
+fn name_fields(module: &mut Module, options: &Options) {
+    let families = families(module);
+    // Bases first: an overriding field keeps the name it has there.
+    let mut order: Vec<DefId> = ids(module)
+        .filter(|id| module.def(*id).class().is_some())
+        .collect();
+    order.sort_by_key(|id| module.lineage(*id).count());
+    for id in order {
+        let class = module.def(id).class().expect("filtered");
+        let Family { read, wires } = &families[id.0];
         let inherited: HashMap<&str, &str> = module
             .lineage(id)
             .skip(1)
@@ -235,7 +297,9 @@ fn name_fields(module: &mut Module, options: &Options) {
                     continue;
                 }
                 let name = field_name(&field.wire, options.snake_case, |name| {
-                    taken.contains(name) || read.contains(name)
+                    taken.contains(name)
+                        || read.contains(name)
+                        || (name != field.wire && wires.contains(name))
                 });
                 if (name == field.wire) == keeps {
                     taken.insert(name.clone());
@@ -393,7 +457,16 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             }),
         },
         Ty::Literal(values) => plain(values.contains(value)),
-        Ty::Constrained(inner, _) => fit(inner, value),
+        Ty::Constrained(inner, constraints) => {
+            if constraints
+                .iter()
+                .all(|constraint| satisfies(constraint, value))
+            {
+                fit(inner, value)
+            } else {
+                Fit::No
+            }
+        }
         Ty::Nullable(inner) => {
             if value.is_null() {
                 Fit::Plain
@@ -435,12 +508,20 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             (Body::Alias(ty), _) => fit(ty, value),
             (Body::Class(_), Value::Object(map)) => {
                 let fields = module.lineage(*id).flat_map(|class| &class.fields);
+                let mut extra = module.lineage(*id).map(|class| &class.extra);
+                let extra = extra.find(|extra| **extra != Extra::Unspecified);
+                let extras_fit = map.iter().all(|(key, value)| match extra {
+                    _ if module.field(*id, key).is_some() => true,
+                    Some(Extra::Forbid) => false,
+                    Some(Extra::Typed(ty)) => fit(ty, value) != Fit::No,
+                    _ => true,
+                });
                 let mut fits = fields.map(|field| match map.get(&field.wire) {
                     Some(value) => fit(&field.ty, value),
                     None if field.default == Default::Required => Fit::No,
                     None => Fit::Plain,
                 });
-                if fits.any(|fit| fit == Fit::No) {
+                if fits.any(|fit| fit == Fit::No) || !extras_fit {
                     Fit::No
                 } else {
                     Fit::Validated
@@ -451,25 +532,107 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
     }
 }
 
+fn satisfies(constraint: &Constraint, value: &Value) -> bool {
+    match constraint {
+        Constraint::Number(name, limit) => {
+            let (Some(value), Some(limit)) = (value.as_f64(), limit.as_f64()) else {
+                return true;
+            };
+            match *name {
+                "ge" => value >= limit,
+                "gt" => value > limit,
+                "le" => value <= limit,
+                "lt" => value < limit,
+                _ => (value / limit).fract() == 0.0,
+            }
+        }
+        Constraint::Length(name, limit) => {
+            let length = match value {
+                Value::String(text) => text.chars().count(),
+                Value::Array(items) => items.len(),
+                Value::Object(map) => map.len(),
+                _ => return true,
+            } as u64;
+            if *name == "min_length" {
+                length >= *limit
+            } else {
+                length <= *limit
+            }
+        }
+        Constraint::Pattern(pattern) | Constraint::PythonPattern(pattern) => {
+            let Some(text) = value.as_str() else {
+                return true;
+            };
+            fancy_regex::Regex::new(pattern).is_ok_and(|p| p.is_match(text).unwrap_or(false))
+        }
+    }
+}
+
 /// A rough check, strict enough that Pydantic accepts what passes.
 fn looks_valid(atom: Atom, text: &str) -> bool {
+    const DATE: &str = concat!(
+        r"[1-9]\d{3}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])",
+        r"|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|1\d|2[0-8]))",
+    );
+    const TIME: &str = r"([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,6})?";
+    const LABEL: &str = "[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?";
     let pattern = match atom {
-        Atom::Url => r"^https?://[A-Za-z0-9.-]+(:\d{1,4})?(/[\x21-\x7e]*)?$",
-        Atom::Decimal => r"^-?\d+(\.\d+)?$",
-        Atom::Date => r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|1\d|2[0-8])$",
-        Atom::DateTime => {
-            r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|1\d|2[0-8])T([01]\d|2[0-3]):[0-5]\d:[0-5]\d(\.\d{1,6})?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$"
-        }
-        Atom::Time => r"^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$",
-        Atom::Duration => r"^P(\d{1,3}D)?(T(\d{1,3}H)?(\d{1,3}M)?\d{1,3}S)?$",
-        Atom::Uuid => r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$",
-        Atom::Ipv4 => r"^((1?\d?\d|2[0-4]\d)\.){3}(1?\d?\d|2[0-4]\d)$",
-        Atom::Ipv6 => r"^::1?$",
+        Atom::Ipv4 => return text.parse::<std::net::Ipv4Addr>().is_ok(),
+        Atom::Ipv6 => return text.parse::<std::net::Ipv6Addr>().is_ok(),
         Atom::Bytes => return true,
+        Atom::Url if text.contains("xn--") => return false,
+        // The last part of the host starts with a letter, so it is no IP address.
+        Atom::Url => format!(
+            r"https?://({LABEL}\.)*[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?(:\d{{1,4}})?(/[\x21-\x7e]*)?"
+        ),
+        Atom::Decimal => r"-?\d+(\.\d+)?".into(),
+        Atom::Date => DATE.into(),
+        Atom::Time => TIME.into(),
+        Atom::DateTime => format!(r"{DATE}T{TIME}(Z|[+-]([01]\d|2[0-3]):[0-5]\d)"),
+        Atom::Duration => r"P(\d{1,3}D(T(\d{1,3}H)?(\d{1,3}M)?\d{1,3}S)?|T\d{1,3}[HMS])".into(),
+        Atom::Uuid => "[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}".into(),
         _ => return false,
     };
-    text != "P"
-        && regex::Regex::new(pattern)
-            .expect("a valid pattern")
-            .is_match(text)
+    let pattern = regex::Regex::new(&format!("^({pattern})$"));
+    pattern.expect("a valid pattern").is_match(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engines() {
+        for (pattern, expected) in [
+            ("^a$", Engine::Rust),
+            (r"^\p{L}+$", Engine::Rust),
+            ("^(?!a)b", Engine::Python),
+            ("(?<=a)b", Engine::Python),
+            (r"(a)\1", Engine::Python),
+            (r"^(?!foo)\p{L}+$", Engine::Neither),
+            ("(?<=a+)b", Engine::Neither),
+            ("(", Engine::Neither),
+        ] {
+            assert!(engine(pattern) == expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn texts_pydantic_accepts() {
+        for (atom, text, valid) in [
+            (Atom::Date, "2024-01-31", true),
+            (Atom::Date, "2024-04-31", false),
+            (Atom::Date, "0000-01-01", false),
+            (Atom::DateTime, "2024-01-31T10:00:00Z", true),
+            (Atom::Ipv4, "192.168.1.254", true),
+            (Atom::Ipv4, "01.02.03.04", false),
+            (Atom::Url, "https://api.example.com/v1?x=1", true),
+            (Atom::Url, "http://localhost:8080", true),
+            (Atom::Url, "http://1.2.3.999", false),
+            (Atom::Duration, "PT1H", true),
+            (Atom::Duration, "P1DT", false),
+        ] {
+            assert_eq!(looks_valid(atom, text), valid, "{text}");
+        }
+    }
 }

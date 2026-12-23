@@ -79,6 +79,7 @@ pub fn lower<'a>(
         slots: Vec::new(),
         by_ref: HashMap::new(),
         memo: HashMap::new(),
+        bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
         path: Vec::new(),
         depth: 0,
@@ -116,8 +117,6 @@ struct Slot<'a> {
     schema: Option<&'a Value>,
     state: State,
     def: Def,
-    /// Memo of [`Lowerer::class_of`].
-    class: Option<Option<DefId>>,
 }
 
 /// Something a value has to satisfy.
@@ -202,6 +201,8 @@ struct Lowerer<'a> {
     by_ref: HashMap<String, DefId>,
     /// Types of inline schemas, so that a property reached twice gives one class.
     memo: HashMap<Vec<PartKey>, Ty>,
+    /// The references of schemas where they have siblings, as schemas of their own.
+    bare_refs: HashMap<*const Value, &'a Value>,
     warnings: IndexSet<Warning>,
     path: Vec<String>,
     depth: usize,
@@ -241,12 +242,7 @@ impl<'a> Lowerer<'a> {
             nullable: false,
             body: Body::Alias(Ty::ANY),
         };
-        self.slots.push(Slot {
-            schema,
-            state,
-            def,
-            class: None,
-        });
+        self.slots.push(Slot { schema, state, def });
         DefId(self.slots.len() - 1)
     }
 
@@ -333,17 +329,17 @@ impl<'a> Lowerer<'a> {
         self.path = outer;
     }
 
-    /// The class a definition is going to be, without lowering it.
-    fn class_of(&mut self, id: DefId) -> Option<DefId> {
-        let slot = &mut self.slots[id.0];
-        if let Some(known) = slot.class {
-            return known;
+    /// The class a definition has become, through aliases. `None` for other types, and for
+    /// definitions that are still being lowered (circular `allOf`).
+    fn class_of(&self, mut id: DefId) -> Option<DefId> {
+        for _ in 0..self.slots.len() {
+            match &self.slots[id.0].def.body {
+                Body::Class(_) => return Some(id),
+                Body::Alias(Ty::Named(target)) => id = *target,
+                Body::Alias(_) => return None,
+            }
         }
-        let schema = slot.schema?;
-        slot.class = Some(None); // the answer while this runs: circular definitions are no class
-        let class = self.class_of_schema(schema, id);
-        self.slots[id.0].class = Some(class);
-        class
+        None
     }
 
     /// Leave out `allOf` members that refer to the definition they are in: they add nothing.
@@ -361,35 +357,6 @@ impl<'a> Lowerer<'a> {
             .collect()
     }
 
-    fn class_of_schema(&mut self, schema: &'a Value, id: DefId) -> Option<DefId> {
-        let parts = self.parts(schema);
-        let parts = self.without_self(parts, id);
-        match parts[..] {
-            [] => None,
-            [Part::Full(part)] => match reference(part) {
-                Some(target) if self.plain_ref(part) => {
-                    let target = self.resolve(target)?;
-                    self.class_of(target)
-                }
-                _ => self.class_of_schema(part, id),
-            },
-            _ => {
-                let expanded: Vec<_> = parts.iter().map(|part| self.expand(*part)).collect();
-                if expanded.iter().any(|e| !e.unions.is_empty())
-                    || !expanded.iter().flat_map(|e| &e.own).any(|v| is_object(v))
-                    || expanded.iter().flat_map(|e| &e.own).any(|v| is_scalar(v))
-                {
-                    return None;
-                }
-                match self.plan_object(&parts, &expanded) {
-                    ObjectPlan::Same(base) => Some(base),
-                    ObjectPlan::Dict(_) => None,
-                    ObjectPlan::Class { .. } => Some(id),
-                }
-            }
-        }
-    }
-
     /// Whether only the reference of a schema counts: always so in OpenAPI 3.0.
     fn plain_ref(&self, schema: &Value) -> bool {
         !self.document.json_schema_dialect || !(is_substantive(schema) || has_combinators(schema))
@@ -404,10 +371,11 @@ impl<'a> Lowerer<'a> {
             if self.plain_ref(schema) {
                 return vec![Part::Full(schema)];
             }
-            parts.push(Part::Full(
-                self.arena
-                    .alloc(serde_json::json!({"$ref": schema["$ref"]})),
-            ));
+            let arena = self.arena;
+            let bare = self.bare_refs.entry(schema);
+            let bare =
+                bare.or_insert_with(|| arena.alloc(serde_json::json!({"$ref": schema["$ref"]})));
+            parts.push(Part::Full(bare));
         }
         for member in array(schema, "allOf") {
             if is_substantive(member) || has_combinators(member) || reference(member).is_some() {

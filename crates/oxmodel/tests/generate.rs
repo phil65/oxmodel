@@ -644,3 +644,52 @@ fn deep_nesting_ends() {
     }
     let _ = body(&json!({"Deep": schema}));
 }
+
+#[test]
+fn circular_all_of_is_flattened() {
+    let code = body(&json!({
+        "A": {"allOf": [{"$ref": "#/components/schemas/B"}], "properties": {"a": {"type": "string"}}},
+        "B": {"allOf": [{"$ref": "#/components/schemas/A"}], "properties": {"b": {"type": "string"}},
+              "additionalProperties": {"type": "integer"}},
+        "C": {"allOf": [{"$ref": "#/components/schemas/B"}], "properties": {"c": {"type": "string"}}},
+    }));
+    assert!(
+        code.contains("class B(BaseModel):") && code.contains("class C(B):"),
+        "{code}"
+    );
+}
+
+#[test]
+fn a_base_can_be_an_inline_schema_elsewhere() {
+    let inline = json!({"type": "object", "properties": {"q": {"type": "string"}}});
+    let code = body(&json!({
+        "A": {"type": "object", "properties": {"p": inline}},
+        "B": {"allOf": [{"$ref": "#/components/schemas/A/properties/p"},
+                        {"properties": {"r": {"type": "integer"}}}]},
+    }));
+    assert!(code.contains("class B(AP):"), "{code}");
+}
+
+#[test]
+fn references_with_siblings_are_the_same_every_time() {
+    let code = body(&json!({
+        "B": {"type": "object", "properties": {"b": {"type": "string"}}},
+        "A": {"type": "object", "properties": {"child": {
+            "$ref": "#/components/schemas/A",
+            "allOf": [{"$ref": "#/components/schemas/B"}],
+            "properties": {"z": {"type": "string"}},
+        }}},
+    }));
+    assert_eq!(code.matches("class ").count(), 3, "{code}");
+}
+
+#[test]
+fn boolean_exclusive_bounds_in_all_of() {
+    check(
+        &body_30(&json!({"A": {"allOf": [
+            {"type": "number", "minimum": 0, "exclusiveMinimum": true},
+            {"type": "number", "minimum": 5},
+        ]}})),
+        "type A = Annotated[float, Field(ge=5, gt=0)]\n",
+    );
+}

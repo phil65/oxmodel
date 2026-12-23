@@ -128,6 +128,67 @@ def test_discriminated_recursive_union():
         adapter.validate_python({"op": "and"})
 
 
+def test_names_in_a_family_of_classes() -> None:
+    base = {"int": {"type": "string", "default": "x"}, "_foo": {"type": "integer"}}
+    child = {
+        "int": {"type": "string", "default": "y"},
+        "count": {"type": "integer"},
+        "foo": {"type": "string"},
+    }
+    models = load(
+        {
+            "Base": {"properties": base},
+            "Child": {"allOf": [ref("Base"), {"properties": child}]},
+        }
+    )
+    data = {"count": 1, "foo": "hello"}
+    assert models.Child.model_validate(data).model_dump(exclude_unset=True) == data
+
+
+def test_extra_property_named_like_a_field() -> None:
+    schema = {
+        "properties": {"_foo": {"type": "integer"}},
+        "additionalProperties": {"type": "string"},
+    }
+    data = {"_foo": 1, "foo": "extra"}
+    assert load({"A": schema}).A.model_validate(data).model_dump() == data
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [{"type": ["string", "null"]}, {"maxLength": 10}],
+        [{"enum": ["a", "b", None]}, {"enum": ["a", None]}],
+        [{"oneOf": [{"type": "string"}, {"type": "null"}]}, {"minLength": 1}],
+        [{"oneOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]}, {"minLength": 1}],
+    ],
+)
+def test_null_in_all_members(parts: list[dict[str, Any]]) -> None:
+    adapter = TypeAdapter(load({"A": {"allOf": parts}}).A)
+    assert adapter.validate_python(None) is None
+    assert adapter.validate_python("a") == "a"
+
+
+@pytest.mark.parametrize("text", ['"""', 'x"', '\\"', '""""', '"\n"""\n"', "\\"])
+def test_docstrings(text: str) -> None:
+    models = load({"A": {"description": text, "properties": {"x": {}}}})
+    assert models.A.__doc__.replace("\n    ", "\n") == text
+
+
+@pytest.mark.parametrize("default", [{"max": 0}, {"min": 1}])
+def test_default_that_would_fail(default: dict[str, int]) -> None:
+    models = load(
+        {
+            "Limits": {
+                "properties": {"max": {"type": "integer", "minimum": 1}},
+                "additionalProperties": False,
+            },
+            "A": {"properties": {"limits": ref("Limits") | {"default": default}}},
+        }
+    )
+    assert models.A().limits is None
+
+
 def test_inheritance():
     models = load(
         {
