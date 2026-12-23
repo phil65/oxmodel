@@ -31,7 +31,7 @@ cargo test -p oxmodel -p oxmodel-cli
 cd crates/oxmodel-py && uv sync && uv run pytest -q
 uv sync --reinstall-package oxmodel            # after Rust changes (a dev build: quick, slow code)
 uvx ruff format . && uvx ruff check .          # in the root
-cd crates/oxmodel-py && uvx ty check python tests ../../scripts --python .venv
+cd crates/oxmodel-py && uvx ty check python tests ../../scripts --python .venv --extra-search-path ../../scripts
 
 # random payloads from the schemas, judged by jsonschema, against the generated models
 uv run --project crates/oxmodel-py python scripts/conformance.py openapi.yaml --seconds 40

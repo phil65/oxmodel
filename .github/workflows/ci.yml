@@ -34,7 +34,7 @@ jobs:
         working-directory: crates/oxmodel-py
         run: |
           uv sync
-          uvx ty check python tests ../../scripts --python .venv
+          uvx ty check python tests ../../scripts --python .venv --extra-search-path ../../scripts
 
   rust:
     name: Rust (${{ matrix.os }})

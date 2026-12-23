@@ -1,6 +1,8 @@
 # The same rules as the owner's other Python projects (agentpool).
 line-length = 100
 target-version = "py314"
+# Its examples are the output of oxmodel, with its line length.
+extend-exclude = ["README.md"]
 
 [lint]
 select = [

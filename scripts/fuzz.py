@@ -121,7 +121,7 @@ def build(code: str) -> None:
         if isinstance(value, TypeAliasType):
             TypeAdapter(value)
         elif isinstance(value, type) and value.__module__ == module.__name__:
-            value.model_rebuild()  # ty: ignore[missing-attribute]
+            value.model_rebuild()
 
 
 def main() -> None:

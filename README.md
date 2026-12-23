@@ -41,7 +41,9 @@ class Pet(BaseModel):
     id: UUID
     kind: Literal["cat", "dog"]
     born: dt.date | None = None
-    weight: Annotated[float, Field(gt=0)] | None = Field(default=None, description="In kg.")
+    weight: Annotated[float, Field(gt=0)] | None = Field(
+        default=None, description="In kg."
+    )
     links: Links | None = Field(default=None, alias="_links")
 ```
 
@@ -54,14 +56,16 @@ class Pet(BaseModel):
   discriminated, whether the document declares it or not.
 - **Enums are `Literal`s.**
 - **Names** that Python or Pydantic can't use (`_links`, `+1`, `class`, `schema`, or `Config: Config`) get an
-  alias, which is also used for serialization.
+  alias, which is also used for serialization. `Pet(links=...)` works too, except in classes that allow
+  additional properties: there, `links` would be another property.
 - **Nothing is dropped silently.** What the models don't check is a warning; `--strict` makes it an error.
 
 ## Is it right?
 
 `scripts/conformance.py` makes random payloads from the schemas of a document and has
 [`jsonschema`](https://python-jsonschema.readthedocs.io) decide which are valid. The models have to accept those
-and give them back unchanged. This holds for the APIs of GitHub, Stripe, OpenAI and Kubernetes
+and give them back unchanged. `scripts/fuzz.py` damages documents at random and checks that the models still
+work. Both hold for the APIs of GitHub, Stripe, OpenAI and Kubernetes
 (about 3,900 schemas).
 
 ## Speed

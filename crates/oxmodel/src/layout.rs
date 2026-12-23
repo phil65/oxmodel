@@ -150,8 +150,13 @@ impl Writer {
         };
         // A plain name is never put in parentheses, however long it is.
         let name = matches!(left, Expr::Atom(_));
+        let fits = column + left.width() + start <= self.limit;
+        // After one, the right side gets them if it then fits in a line.
+        let wrap = matches!(right, Some(right @ Expr::Group { .. })
+            if indent + INDENT + right.width() <= self.limit)
+            && column + left.width() + 4 <= self.limit;
         if let Some(right) = right
-            && (name || column + left.width() + start <= self.limit)
+            && (fits || (name && !wrap))
         {
             left.flat(&mut self.out);
             self.out.push_str(" = ");
