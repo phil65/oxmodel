@@ -4,7 +4,7 @@ use std::ffi::OsString;
 
 use oxmodel::Options;
 use pyo3::create_exception;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
 
 create_exception!(
@@ -18,7 +18,7 @@ create_exception!(
 type Parts = (String, Vec<(String, String)>, Vec<(String, String)>);
 
 #[pyfunction]
-#[pyo3(signature = (source, *, class_name, base_class, operations, merge_classes, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, source_name))]
+#[pyo3(signature = (source, *, class_name, base_class, operations, fetch, base, merge_classes, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, source_name))]
 #[expect(clippy::too_many_arguments, reason = "keyword arguments in Python")]
 fn generate(
     py: Python<'_>,
@@ -26,6 +26,8 @@ fn generate(
     class_name: Option<String>,
     base_class: Option<String>,
     operations: bool,
+    fetch: bool,
+    base: Option<OsString>,
     merge_classes: bool,
     constant_defaults: bool,
     descriptions: bool,
@@ -36,6 +38,10 @@ fn generate(
     line_length: usize,
     source_name: Option<String>,
 ) -> PyResult<Parts> {
+    let location = base.map(|base| {
+        let failed = |error| PyOSError::new_err(format!("{}: {error}", base.display()));
+        oxmodel_cli::location(&base).map_err(failed)
+    });
     let options = Options {
         class_name,
         base_class,
@@ -49,9 +55,10 @@ fn generate(
         formats,
         line_length,
         source_name,
+        location: location.transpose()?,
     };
     let generated = py
-        .detach(|| oxmodel::generate(source, &options))
+        .detach(|| oxmodel_cli::generate(source, &options, fetch))
         .map_err(|error| OxmodelError::new_err(error.to_string()))?;
     let warnings = generated
         .warnings

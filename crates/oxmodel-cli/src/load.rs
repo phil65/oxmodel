@@ -1,0 +1,182 @@
+//! Gets the documents that others refer to: files, and URLs if that is wanted.
+
+use std::ffi::OsStr;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use std::{fs, io, path};
+
+use oxmodel::{Error, Generated, LoadError, Loaded, Options};
+use ureq::tls::TlsConfig;
+use ureq::{Agent, ResponseExt};
+
+/// For a whole request, redirects included.
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_BYTES: u64 = 64 << 20;
+/// Documents could go on referring to new ones for ever.
+const MAX_FETCHED: usize = 1000;
+
+/// Generate models for a document that may refer to others. Files are read if `options.location`
+/// is a file, URLs are fetched if `fetch` is set.
+///
+/// # Errors
+/// As for [`oxmodel::generate`].
+pub fn generate(source: &[u8], options: &Options, fetch: bool) -> Result<Generated, Error> {
+    let mut web = Web {
+        allowed: fetch,
+        agent: None,
+        fetched: 0,
+    };
+    oxmodel::generate_with(source, options, &mut |uri| match file_path(uri) {
+        Some(path) => read(&path?),
+        None => web.fetch(uri),
+    })
+}
+
+/// The URI for [`Options::location`] from a URL or the path of a file or folder.
+///
+/// # Errors
+/// If there is no such folder.
+pub fn location(base: &OsStr) -> io::Result<String> {
+    let text = base.to_string_lossy();
+    let scheme = text.split_once("://").map(|(scheme, _)| scheme);
+    if scheme.is_some_and(|s| {
+        ["http", "https", "file"]
+            .iter()
+            .any(|k| s.eq_ignore_ascii_case(k))
+    }) {
+        return Ok(text.into_owned());
+    }
+    let path = Path::new(base);
+    let (folder, file) = match path.file_name() {
+        Some(file) if !path.is_dir() => (path.parent().unwrap_or(path), Some(file)),
+        _ => (path, None),
+    };
+    let folder = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    // Windows takes `..` as text, others look at where links lead.
+    let folder = if cfg!(windows) {
+        path::absolute(folder)?
+    } else {
+        folder.canonicalize()?
+    };
+    let path = folder.join(file.unwrap_or_default());
+    let path = path.to_string_lossy();
+    let path = path
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    };
+    let slash = if file.is_none() && !path.ends_with('/') {
+        "/"
+    } else {
+        ""
+    };
+    let start = if path.starts_with("//") {
+        "file:"
+    } else if path.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    };
+    Ok(format!("{start}{path}{slash}"))
+}
+
+/// The path of a `file:` URI; `None` for others.
+fn file_path(uri: &str) -> Option<Result<PathBuf, LoadError>> {
+    let path = uri.strip_prefix("file://")?;
+    // What `Loader` promises to be escaped.
+    let path = path
+        .replace("%3F", "?")
+        .replace("%23", "#")
+        .replace("%25", "%");
+    Some(if cfg!(windows) {
+        let drive = path.strip_prefix('/').filter(|p| p.get(1..2) == Some(":"));
+        Ok(match drive {
+            Some(path) => path.into(),
+            None if path.starts_with('/') => path.into(),
+            None => format!("//{path}").into(),
+        })
+    } else if path.starts_with('/') {
+        Ok(path.into())
+    } else {
+        Err(LoadError::Failed("on another computer".into()))
+    })
+}
+
+fn read(path: &Path) -> Result<Loaded, LoadError> {
+    let failed = |error: io::Error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => LoadError::Missing,
+        ErrorKind::PermissionDenied => LoadError::Failed("no permission to read it".into()),
+        _ => LoadError::Failed(error.to_string()),
+    };
+    let kind = fs::metadata(path).map_err(failed)?;
+    // Reading a device may never end.
+    if !kind.is_file() {
+        let kind = if kind.is_dir() {
+            "a folder"
+        } else {
+            "not a file"
+        };
+        return Err(LoadError::Failed(kind.into()));
+    }
+    Ok(Loaded {
+        content: fs::read(path).map_err(failed)?,
+        location: None,
+    })
+}
+
+struct Web {
+    allowed: bool,
+    agent: Option<Agent>,
+    fetched: usize,
+}
+
+impl Web {
+    fn fetch(&mut self, url: &str) -> Result<Loaded, LoadError> {
+        if !self.allowed {
+            let reason = "URLs are only fetched with `--fetch` or `fetch=True`";
+            return Err(LoadError::Failed(reason.into()));
+        }
+        if self.fetched == MAX_FETCHED {
+            let reason = format!("not more than {MAX_FETCHED} URLs are fetched");
+            return Err(LoadError::Failed(reason));
+        }
+        self.fetched += 1;
+        let agent = self.agent.get_or_insert_with(agent);
+        let failed = |error: ureq::Error| match error {
+            ureq::Error::StatusCode(404 | 410) => LoadError::Missing,
+            error => LoadError::Failed(error.to_string()),
+        };
+        let mut response = agent.get(url).call().map_err(failed)?;
+        let location = response.get_uri().to_string();
+        let body = response.body_mut().with_config().limit(MAX_BYTES);
+        Ok(Loaded {
+            content: body.read_to_vec().map_err(failed)?,
+            location: Some(location),
+        })
+    }
+}
+
+#[expect(
+    deprecated,
+    reason = "without post-quantum algorithms: enough to read public documents"
+)]
+fn agent() -> Agent {
+    let crypto = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = TlsConfig::builder().unversioned_rustls_crypto_provider(crypto);
+    let config = Agent::config_builder()
+        .tls_config(tls.build())
+        .timeout_global(Some(TIMEOUT))
+        .max_redirects(5)
+        .user_agent(concat!("oxmodel/", env!("CARGO_PKG_VERSION")));
+    config.build().new_agent()
+}

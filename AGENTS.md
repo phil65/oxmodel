@@ -11,6 +11,9 @@ what is missing, benchmarks); keep it in step with behavior changes.
 
 - `crates/oxmodel/`: the library, a pipeline:
   - `document`: JSON / YAML → `serde_json::Value`, references, named schemas.
+  - `external`: only if references lead out of the document: loads the other ones (through a callback, there is no I/O
+    in this crate) and rewrites the references to `#/pointer` or `label#/pointer`, see its module comment.
+    `uri`: the one spelling of a place, and Windows paths.
   - `json_schema`: only for JSON Schema documents: rewrites references by `$id` and anchor to pointers, drafts.
   - `operations`: only with the option: inline schemas of request bodies and responses, and their names.
   - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
@@ -21,7 +24,7 @@ what is missing, benchmarks); keep it in step with behavior changes.
     discriminators, defaults (in this order: each step reads the ones before).
   - `order`: definitions after those they use; bases always first.
   - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings.
-- `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel).
+- `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel). `load`: reads files and fetches URLs.
 - `crates/oxmodel-py/`: PyO3 bindings, PyPI `oxmodel`; the wheel has the command as well.
 - `scripts/conformance.py`: the check that matters most, see below.
 
@@ -56,11 +59,14 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
   looks at the result. In a circular `allOf` there is none yet, and the schema is flattened.
 - **A field's name can't hide a type** that its class or a subclass reads, nor be another property of
   the family (`finalize::families`).
+- **A document from the web never makes oxmodel read a file**, and neither does one without a location
+  (`Source::is_local` in `external`; tests `the_web_never_leads_to_a_file`).
+- **No path of this computer in the output**: a label is what the references say (`Linker::label`).
 - **Text from the document is data.** It gets into the code through `python::string`, `python::docstring` and
   `names` only; the test `text_from_the_document_stays_text` covers it.
 - The same property schema gives the same class (`memo`), however it is reached.
 - Names don't depend on what refers to a component: components take their names first, those that are
-  class names already before the others.
+  class names already before the others. Schemas of other documents come next, before all inline ones.
 - The output needs no formatter: `test_code_is_formatted_like_ruff`.
 
 ## Specs

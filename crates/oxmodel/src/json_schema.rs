@@ -6,9 +6,10 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::document::percent_decode;
+use crate::uri::join;
 
 /// Keywords with a map of names to schemas: its keys are not keywords.
-const NAMED: &[&str] = &[
+pub const NAMED: &[&str] = &[
     "properties",
     "patternProperties",
     "$defs",
@@ -17,7 +18,7 @@ const NAMED: &[&str] = &[
     "dependencies",
 ];
 /// Keywords with data that may look like a schema.
-const DATA: &[&str] = &[
+pub const DATA: &[&str] = &[
     "enum", "const", "default", "example", "examples", "required",
 ];
 
@@ -46,10 +47,18 @@ pub fn is_schema(root: &Map<String, Value>) -> bool {
     .any(|key| root.contains_key(*key))
 }
 
-/// Rewrite all references to `#/...`, wherever `$id` and anchors allow it. Returns whether
-/// `$ref` can have siblings (since draft 2019-09).
-pub fn prepare(root: &mut Value) -> Result<bool, Error> {
-    let draft = root
+/// What differs between drafts, and between the versions of OpenAPI.
+#[derive(Clone, Copy)]
+pub struct Dialect {
+    /// The keyword with the URI of a schema; `None` in OpenAPI before 3.1.
+    pub id_key: Option<&'static str>,
+    /// Whether `$ref` can have siblings: since draft 2019-09.
+    pub siblings: bool,
+}
+
+/// The dialect that a `$schema` names, or the newest.
+pub fn dialect(schema: &Value) -> Result<Dialect, Error> {
+    let draft = schema
         .get("$schema")
         .and_then(Value::as_str)
         .unwrap_or_default();
@@ -57,31 +66,43 @@ pub fn prepare(root: &mut Value) -> Result<bool, Error> {
     if ["01", "02", "03"].into_iter().any(is) {
         return Err(Error::Unsupported("JSON Schema before draft 4"));
     }
-    let id_key = if is("04") { "id" } else { "$id" };
-    let siblings = !["04", "05", "06", "07"].into_iter().any(is);
-    let mut ids = Ids {
-        id_key,
-        siblings,
-        places: HashMap::from([(String::new(), String::new())]),
-    };
-    ids.collect(root, "", "");
-    ids.rewrite(root, "");
-    Ok(siblings)
+    Ok(Dialect {
+        id_key: Some(if is("04") { "id" } else { "$id" }),
+        siblings: !["04", "05", "06", "07"].into_iter().any(is),
+    })
 }
 
-struct Ids {
-    id_key: &'static str,
-    siblings: bool,
+/// Rewrite all references to `#/...`, wherever `$id` and anchors allow it.
+pub fn prepare(root: &mut Value) -> Result<Dialect, Error> {
+    let dialect = dialect(root)?;
+    Ids::new(root, dialect, "").rewrite(root, "");
+    Ok(dialect)
+}
+
+/// The places in a document that have a URI.
+pub struct Ids {
+    dialect: Dialect,
     /// Pointers of schemas by URI, and by URI and anchor (`https://a.example/b#anchor`).
-    places: HashMap<String, String>,
+    pub places: HashMap<String, String>,
 }
 
 impl Ids {
+    /// `location`: where the document is, if that is known.
+    pub fn new(root: &Value, dialect: Dialect, location: &str) -> Self {
+        let mut ids = Self {
+            dialect,
+            places: HashMap::from([(location.into(), String::new())]),
+        };
+        ids.collect(root, location, "");
+        ids
+    }
+
     /// The base URI inside of a schema, and the anchor its `$id` may contain (until draft 7).
-    fn base<'v>(&self, schema: &'v Map<String, Value>, outer: &str) -> (String, &'v str) {
-        let id = schema.get(self.id_key).and_then(Value::as_str);
+    pub fn base<'v>(&self, schema: &'v Map<String, Value>, outer: &str) -> (String, &'v str) {
+        let id = self.dialect.id_key.and_then(|key| schema.get(key));
+        let id = id.and_then(Value::as_str);
         match id {
-            Some(id) if self.siblings || !schema.contains_key("$ref") => {
+            Some(id) if self.dialect.siblings || !schema.contains_key("$ref") => {
                 let (uri, anchor) = id.split_once('#').unwrap_or((id, ""));
                 (join(outer, uri), anchor)
             }
@@ -173,7 +194,7 @@ impl Ids {
     }
 }
 
-fn escape(token: &str) -> String {
+pub fn escape(token: &str) -> String {
     // `%` as well: pointers in references are percent-decoded.
     token
         .replace('%', "%25")
@@ -181,99 +202,10 @@ fn escape(token: &str) -> String {
         .replace('/', "~1")
 }
 
-/// Resolve a URI reference (without a fragment) against a base.
-fn join(base: &str, reference: &str) -> String {
-    let scheme = reference.split_once(':').map_or("", |(scheme, _)| scheme);
-    let absolute = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
-    if reference.is_empty() {
-        return base.into();
-    }
-    if absolute || base.is_empty() {
-        return reference.into();
-    }
-    if reference.starts_with("//") {
-        let scheme = base.split_once("//").map_or("", |(scheme, _)| scheme);
-        return format!("{scheme}{reference}");
-    }
-    let path = base.find("://").map_or(0, |i| {
-        let host = i + 3;
-        base[host..].find('/').map_or(base.len(), |len| host + len)
-    });
-    let (origin, path) = base.split_at(path);
-    let whole = match path.rsplit_once('/') {
-        _ if reference.starts_with('/') => reference.into(),
-        Some((folder, _)) => format!("{folder}/{reference}"),
-        None if origin.is_empty() => reference.into(),
-        None => format!("/{reference}"),
-    };
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in whole.split('/') {
-        match segment {
-            "." => {}
-            ".." => {
-                // The first segment of an absolute path is empty.
-                if segments.last().is_some_and(|s| !s.is_empty()) {
-                    segments.pop();
-                }
-            }
-            _ => segments.push(segment),
-        }
-    }
-    if whole.ends_with("/.") || whole.ends_with("/..") {
-        segments.push("");
-    }
-    format!("{origin}{}", segments.join("/"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn uris() {
-        for (base, reference, expected) in [
-            ("", "a.json", "a.json"),
-            ("a.json", "b.json", "b.json"),
-            ("x/a.json", "b.json", "x/b.json"),
-            (
-                "https://a.example/x/y.json",
-                "z.json",
-                "https://a.example/x/z.json",
-            ),
-            (
-                "https://a.example/x/y.json",
-                "../z.json",
-                "https://a.example/z.json",
-            ),
-            (
-                "https://a.example/x/y.json",
-                "/z.json",
-                "https://a.example/z.json",
-            ),
-            ("https://a.example", "z.json", "https://a.example/z.json"),
-            (
-                "https://a.example/x.json",
-                "../z.json",
-                "https://a.example/z.json",
-            ),
-            ("x/a.json", "../b.json", "b.json"),
-            ("https://a.example/x/y.json", ".", "https://a.example/x/"),
-            ("https://a.example/x/y/z.json", "..", "https://a.example/x/"),
-            (
-                "https://a.example/x",
-                "//b.example/y",
-                "https://b.example/y",
-            ),
-            ("https://a.example/x", "urn:uuid:1", "urn:uuid:1"),
-            ("https://a.example/x", "", "https://a.example/x"),
-        ] {
-            assert_eq!(join(base, reference), expected, "{base} + {reference}");
-        }
-    }
 
     #[test]
     fn references_become_pointers() {
@@ -292,7 +224,7 @@ mod tests {
                 "50% a/b": {"$id": "other.json", "$ref": "#/$defs/x", "$defs": {"x": {}}},
             },
         });
-        assert!(prepare(&mut schema).unwrap());
+        assert!(prepare(&mut schema).unwrap().siblings);
         let refs = schema["properties"].as_object().unwrap();
         let refs: Vec<_> = refs.values().map(|v| v["$ref"].as_str().unwrap()).collect();
         assert_eq!(
@@ -315,7 +247,7 @@ mod tests {
 
     #[test]
     fn drafts() {
-        let draft = |uri: &str| prepare(&mut json!({"$schema": uri}));
+        let draft = |uri: &str| dialect(&json!({"$schema": uri})).map(|dialect| dialect.siblings);
         assert!(!draft("http://json-schema.org/draft-07/schema#").unwrap());
         assert!(draft("https://json-schema.org/draft/2019-09/schema").unwrap());
         assert!(draft("http://json-schema.org/draft-03/schema#").is_err());

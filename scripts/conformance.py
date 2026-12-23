@@ -278,6 +278,47 @@ def load(path: Path) -> dict[str, Any]:
     return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 
 
+def bundle(path: Path) -> dict[str, Any]:
+    """Load a document with the files it refers to, which are put into `x-files`."""
+    folder = path.resolve().parent
+    files: dict[str, Any] = {}
+
+    def local(value: Any, at: Path) -> Any:
+        if isinstance(value, list):
+            return [local(item, at) for item in value]
+        if not isinstance(value, dict):
+            return value
+        value = {key: local(item, at) for key, item in value.items()}
+        match value:
+            case {"$ref": str(ref)} if at != path or not ref.startswith("#"):
+                name, _, pointer = ref.partition("#")
+                target = (at.parent / unquote(name)).resolve() if name else at
+                if target != path.resolve():
+                    value["$ref"] = f"#/x-files/{quote(add(target), safe='~')}{pointer}"
+                else:
+                    value["$ref"] = f"#{pointer}"
+        return value
+
+    def add(target: Path) -> str:
+        name = target.relative_to(folder, walk_up=True).as_posix()
+        if name not in files:
+            files[name] = None
+            files[name] = local(load(target), target)
+        return name.replace("~", "~0").replace("/", "~1")
+
+    document = local(load(path), path)
+    return {**document, "x-files": files} if files else document
+
+
+def pointer_of(name: str) -> str:
+    """Return the pointer in a bundle for a name of `Generated.names`."""
+    file, mark, pointer = name.partition("#")
+    if not file:
+        return name
+    file = file.replace("~", "~0").replace("/", "~1") if mark else name.replace("/", "~1")
+    return f"#/x-files/{quote(file, safe='~')}{pointer}"
+
+
 def nesting(value: Any) -> int:
     items = value.values() if isinstance(value, dict) else value
     return 1 + max(map(nesting, items), default=0) if isinstance(value, dict | list) else 0
@@ -299,7 +340,7 @@ def schema_validator(document: dict[str, Any], pointer: str, checker: Any) -> An
 def check(
     path: Path, seconds: float, seed: int, limit: int, levels: int = 99, **options: Any
 ) -> int:
-    document = load(path)
+    document = bundle(path)
     generated = oxmodel.generate(path, **options)
     module = ModuleType("generated_models")
     sys.modules[module.__name__] = module
@@ -320,16 +361,17 @@ def check(
     else:
         schemas = root.get("schemas") or document.get("definitions", {})
     old = not plain and str(document.get("openapi", "2")).startswith(("2", "3.0"))
-    # The schemas of operations have their pointer as name.
-    places = [name for name in generated.names if name.startswith("#/") and name not in schemas]
-    schemas = {
-        **schemas,
-        **{name: Maker(document, random.Random()).resolve(name) for name in places},
-    }
+    # The schemas of operations and of other files have their pointer as name.
+    places = [name for name in generated.names if name not in schemas]
+    whole = Maker(document, random.Random())
+    schemas = {**schemas, **{name: whole.resolve(pointer_of(name)) for name in places}}
+    pointers |= {name: pointer_of(name) for name in places}
     changed = {name: modern(schema) if old else schema for name, schema in schemas.items()}
     checker = formats()
     components = {name: schema for name, schema in changed.items() if name not in places}
     referee = {"components": {"schemas": components}} if root else {"definitions": components}
+    files = document.get("x-files", {})
+    referee["x-files"] = modern(files) if old else files
     rng = random.Random(seed)
     maker = Maker(document if plain else referee, rng)
     formatted = [text for name in FORMATS for text in TEXTS.get(name, [])]

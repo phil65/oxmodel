@@ -77,13 +77,34 @@ With `--operations`, schemas written inline in request bodies and responses get 
 `CreatePetBody`, `CreatePetResponse` (the first 2xx) and `CreatePetResponse404`. This covers JSON and form contents.
 In `generated.names` they have their JSON pointer (`#/paths/~1pets/post/requestBody/content/application~1json/schema`).
 
+## Several files
+
+If the input is a file, references may lead to other files, JSON or YAML: `./schemas/pet.yaml`,
+`../common.yaml#/components/schemas/Money`, `defs.json#anchor`. They are relative to the file they are in, and may lead
+back to the input. In OpenAPI documents they can also stand in for paths, parameters, bodies, responses and lists of
+components.
+
+- **One schema is one class**, however many files refer to it. It is generated as if it was in `components.schemas`,
+  even if only a path uses it.
+- **Names**: `common.yaml#/components/schemas/Money` is `Money`. A file that is a schema is called like a JSON Schema:
+  by its title, else by its name (`credit-card.yaml` → `CreditCard`). If the input has `Pet: {$ref: ./animal.yaml}`, the
+  class is `Pet`. When two want the same name, the schemas of the input come first.
+- **`generated.names`** has the reference as seen from the input: `schemas/pet.yaml`, or
+  `common.yaml#/components/schemas/Money`.
+- **URLs are not fetched**, unless you ask for it with `--fetch`: then all that the documents refer to, `http` and
+  `https`, up to 64 MB and 30 seconds each. A document from the web can't refer to files.
+- Text, standard input and `dict`s have no place of their own. Say what they are relative to:
+  `--base specs/openapi.yaml`, a folder, or a URL.
+- **What can't be read** is `Any`, with a warning that has the reason. `--strict` makes it an error.
+
 ## JSON Schema
 
 A document without `openapi` or `swagger` is read as JSON Schema, draft 4 to 2020-12. The schema itself becomes a
 class (or alias), and so does each of its `$defs` / `definitions`. The class is called like `--class-name`, else the
 `title`, else the file (`linked-list.schema.json` → `LinkedList`). `generated.names["#"]` is its name. References by
-`$id` and `$anchor` work inside of the document. Until draft 7, keywords next to a `$ref` are ignored, as these
-drafts say.
+`$id` and `$anchor` work inside of the document and between files: what one of them has under its `$id` is not looked
+for elsewhere. If the `$id` of a file is a URL, its relative references are looked for next to the file, then at the URL
+(with `--fetch`). Until draft 7, keywords next to a `$ref` are ignored, as these drafts say.
 
 ## Is it right?
 
@@ -118,6 +139,8 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--class-name Settings` | `class_name=` | the name for a JSON Schema itself |
 | `--base-class my.pkg.Base` | `base_class=` | derive the models from this class |
 | `--operations` | `operations=True` | also generate the schemas written inline in request bodies and responses |
+| `--fetch` | `fetch=True` | fetch the URLs that are referred to |
+| `--base specs/` | `base=` | file, folder or URL that references are relative to, instead of the input file |
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
@@ -137,7 +160,8 @@ oxmodel is young and does one thing. If you need more,
 **Input**
 
 - No models for query, path and header parameters, nor for contents other than JSON and forms.
-- No references to other files or URLs: they become `Any`, with a warning. Bundle the document first.
+- In OpenAPI documents, `$id` and `$anchor` are only used for references between files.
+- No authentication for `--fetch`, and only the certificates of the usual authorities.
 - JSON Schema: no draft 3, and no `$dynamicRef` / `$recursiveRef` (with a warning).
 - No GraphQL, Avro, Protobuf or example data.
 

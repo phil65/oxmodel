@@ -6,6 +6,7 @@
 
 mod document;
 mod emit;
+mod external;
 mod finalize;
 mod ir;
 mod json_schema;
@@ -16,10 +17,12 @@ mod names;
 mod operations;
 mod order;
 mod python;
+mod uri;
 
 use std::fmt;
 
 pub use document::Error;
+pub use external::{LoadError, Loaded, Loader};
 
 /// What the generated code looks like.
 #[derive(Debug, Clone)]
@@ -52,6 +55,9 @@ pub struct Options {
     /// File name of the input, for the header comment (and the class of a JSON Schema without
     /// a title).
     pub source_name: Option<String>,
+    /// Where the input is from, as a URI (`file:///...` or a URL): references to other documents
+    /// are relative to it. Only an input that is a file itself can refer to files.
+    pub location: Option<String>,
 }
 
 impl Default for Options {
@@ -69,6 +75,7 @@ impl Default for Options {
             formats: true,
             line_length: 88,
             source_name: None,
+            location: None,
         }
     }
 }
@@ -95,7 +102,8 @@ pub struct Generated {
     /// Where the models accept more than the document says, in document order.
     pub warnings: Vec<Warning>,
     /// The class or type alias of each named schema: (schema name, Python name). A JSON Schema
-    /// itself has the name `#`, schemas of operations have their pointer.
+    /// itself has the name `#`, schemas of operations have their pointer. Those of other documents
+    /// have the reference that leads to them from the input (`common.yaml#/$defs/Money`).
     pub names: Vec<(String, String)>,
 }
 
@@ -106,7 +114,30 @@ pub struct Generated {
 /// If the source is neither valid JSON nor YAML, has no component schemas and is no schema
 /// itself, or if a name in the options is not a valid one.
 pub fn generate(source: &[u8], options: &Options) -> Result<Generated, Error> {
-    let document = document::Document::parse(source)?;
+    generate_from(source, options, None)
+}
+
+/// The same as [`generate`] for a document in several files: `loader` gets those it refers to.
+/// What it can't get is `Any`, with a warning.
+///
+/// A document from the web never leads to a call of `loader` with a `file:` URI.
+///
+/// # Errors
+/// As for [`generate`].
+pub fn generate_with<'l>(
+    source: &[u8],
+    options: &Options,
+    loader: &'l mut Loader<'l>,
+) -> Result<Generated, Error> {
+    generate_from(source, options, Some(loader))
+}
+
+fn generate_from<'l>(
+    source: &[u8],
+    options: &Options,
+    loader: Option<&'l mut Loader<'l>>,
+) -> Result<Generated, Error> {
+    let document = document::Document::parse(source, options.location.as_deref(), loader)?;
     let arena = typed_arena::Arena::new();
     let mut module = lower::lower(&document, &arena, options)?;
     finalize::finalize(&mut module, options);

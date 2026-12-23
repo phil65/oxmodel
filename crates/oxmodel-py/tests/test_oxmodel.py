@@ -383,3 +383,43 @@ def test_camel_aliases():
         assert sorted(field.alias for field in model.model_fields.values()) == sorted(names)
     with pytest.raises(oxmodel.OxmodelError, match="base class"):
         oxmodel.generate(document({"A": schema}), camel_aliases=True)
+
+
+def test_several_files(tmp_path: Path):
+    schemas = {
+        "Pet": {"$ref": "./schemas/pet.yaml"},
+        "Shop": {"properties": {"best": {"$ref": "schemas/pet.yaml"}}},
+    }
+    (tmp_path / "schemas").mkdir()
+    (tmp_path / "schemas" / "pet.yaml").write_text(
+        "required: [id]\n"
+        "properties:\n"
+        "  id: {type: integer}\n"
+        "  friends: {type: array, items: {$ref: '../api.json#/components/schemas/Pet'}}\n"
+        "  web: {$ref: 'http://localhost:1/x.json'}\n"
+    )
+    path = tmp_path / "api.json"
+    path.write_text(json.dumps(document(schemas)))
+    generated = oxmodel.generate(path)
+    assert generated.names == {"Pet": "Pet", "Shop": "Shop", "schemas/pet.yaml": "Pet"}
+    [warning] = generated.warnings
+    assert warning.location == "Pet.web"
+    assert "fetch=True" in warning.message
+    module = ModuleType("models_of_several_files")
+    sys.modules[module.__name__] = module
+    exec(generated.code, module.__dict__)
+    data = {"best": {"id": 1, "friends": [{"id": 2}]}}
+    assert module.Shop.model_validate(data).model_dump(exclude_unset=True) == data
+    with pytest.raises(ValidationError):
+        module.Shop.model_validate({"best": {"friends": []}})
+
+    # A parsed document has no place, unless it is given one.
+    assert len(oxmodel.generate(document(schemas)).warnings) == 2
+    for base in (tmp_path, str(path)):
+        again = oxmodel.generate(document(schemas), base=base)
+        assert again.names.items() >= generated.names.items()
+        assert again.code.partition("\n")[2] == generated.code.partition("\n")[2]
+    [warning] = oxmodel.generate(path, fetch=True).warnings
+    assert "fetch=True" not in warning.message
+    with pytest.raises(OSError, match="missing"):
+        oxmodel.generate(document(schemas), base=tmp_path / "missing" / "api.json")

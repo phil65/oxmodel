@@ -10,7 +10,8 @@ use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value};
 use typed_arena::Arena;
 
-use crate::document::{Document, Named, normalize_ref, unescape};
+use crate::document::{Document, Named, document_name, is_inside_schema, normalize_ref, unescape};
+use crate::external::SIBLINGS;
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
 use crate::merge::{merge, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
@@ -113,6 +114,7 @@ pub fn lower<'a>(
         memo: HashMap::new(),
         bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
+        reported: HashSet::new(),
         path: Vec::new(),
         depth: 0,
     };
@@ -123,6 +125,7 @@ pub fn lower<'a>(
         lowerer.ensure(DefId(next));
         next += 1;
     }
+    lowerer.report_unresolved();
 
     let defs = lowerer.slots.into_iter().map(|slot| slot.def).collect();
     Ok(Module {
@@ -234,6 +237,13 @@ enum ObjectPlan<'a> {
     },
 }
 
+/// The schemas of other documents that are one definition: each is only a reference to the next.
+struct Chain<'a> {
+    references: Vec<String>,
+    schema: &'a Value,
+    description: Option<String>,
+}
+
 /// Where a class goes and what it is called.
 #[derive(Clone)]
 enum Target {
@@ -253,6 +263,8 @@ struct Lowerer<'a> {
     /// The references of schemas where they have siblings, as schemas of their own.
     bare_refs: HashMap<*const Value, &'a Value>,
     warnings: IndexSet<Warning>,
+    /// The references there is a warning for.
+    reported: HashSet<String>,
     path: Vec<String>,
     depth: usize,
 }
@@ -266,7 +278,9 @@ impl<'a> Lowerer<'a> {
             Vec::new()
         };
         let mut schemas = match self.document.schemas() {
-            Err(_) if !operations.is_empty() => Vec::new(),
+            Err(_) if !(operations.is_empty() && self.document.external_schemas().is_empty()) => {
+                Vec::new()
+            }
             schemas => schemas?,
         };
         let (inline, references): (Vec<_>, Vec<_>) = operations
@@ -300,11 +314,21 @@ impl<'a> Lowerer<'a> {
             }
         }
         let mut ids = Vec::new();
-        for (named, name) in schemas.into_iter().zip(names) {
-            let id = self.add_slot(Some(named.schema), name.expect("named above"));
+        let mut chains = self.adopt(&schemas);
+        for (i, (named, name)) in schemas.into_iter().zip(names).enumerate() {
+            let chain = chains.remove(&i);
+            let schema = chain.as_ref().map_or(named.schema, |chain| chain.schema);
+            let id = self.add_slot(Some(schema), name.expect("named above"));
+            for reference in chain.iter().flat_map(|chain| &chain.references) {
+                self.by_ref.insert(reference.clone(), id);
+            }
+            if let Some(chain) = chain {
+                self.slots[id.0].def.description = chain.description;
+            }
             self.by_ref.insert(named.pointer, id);
             ids.push((named.key, id));
         }
+        self.register_external(&mut ids);
         // What operations only refer to is usually there already.
         for named in references {
             self.path = vec![TypeNames::candidate(&named.name)];
@@ -319,6 +343,138 @@ impl<'a> Lowerer<'a> {
             ids.push((ROOT.into(), id));
         }
         Ok(ids)
+    }
+
+    /// Follow a schema that is only a reference to another document, up to one that is more, or
+    /// that is `known` already.
+    fn chain(&self, schema: &'a Value, known: impl Fn(&str) -> bool) -> Chain<'a> {
+        let mut chain = Chain {
+            references: Vec::new(),
+            schema,
+            description: self.description(schema),
+        };
+        while let Some(target) = reference(chain.schema)
+            && !target.starts_with('#')
+            && self.plain_ref(chain.schema)
+            && !allows_null(chain.schema)
+            && let Some(schema) = self.document.resolve(target)
+        {
+            let target = normalize_ref(target);
+            if known(&target) || chain.references.contains(&target) {
+                break;
+            }
+            chain.references.push(target);
+            chain.schema = schema;
+            chain.description = chain.description.or_else(|| self.description(schema));
+        }
+        chain
+    }
+
+    /// A named schema that is only a reference to another document is that schema, not an alias.
+    /// If there are several, it is the one with the name the schema has there, else the first.
+    fn adopt(&self, schemas: &[Named<'a>]) -> HashMap<usize, Chain<'a>> {
+        let mut taken: HashSet<String> = HashSet::new();
+        let mut chains = HashMap::new();
+        for same_name in [true, false] {
+            for (i, named) in schemas.iter().enumerate() {
+                if chains.contains_key(&i) {
+                    continue;
+                }
+                let chain = self.chain(named.schema, |target| taken.contains(target));
+                let candidate = TypeNames::candidate(&named.name);
+                let same = |reference: &String| self.external_name(reference) == candidate;
+                if chain.references.is_empty() || (same_name && !chain.references.iter().any(same))
+                {
+                    continue;
+                }
+                taken.extend(chain.references.iter().cloned());
+                chains.insert(i, chain);
+            }
+        }
+        chains
+    }
+
+    fn external_name(&self, reference: &str) -> String {
+        TypeNames::candidate(&self.document.words(reference))
+    }
+
+    /// Add what is used as a schema in other documents, as if it was one of the named schemas.
+    fn register_external(&mut self, ids: &mut Vec<(String, DefId)>) {
+        let document = self.document;
+        let mut chains: Vec<Chain> = Vec::new();
+        // The chain each reference is part of.
+        let mut parts: HashMap<String, usize> = HashMap::new();
+        for target in document.external_schemas() {
+            let start = &*self.arena.alloc(serde_json::json!({"$ref": target}));
+            let known =
+                |target: &str| self.by_ref.contains_key(target) || parts.contains_key(target);
+            let mut chain = self.chain(start, known);
+            // It may end at a schema that has a name already.
+            let end = reference(chain.schema)
+                .filter(|_| self.plain_ref(chain.schema) && !allows_null(chain.schema))
+                .map(normalize_ref);
+            let references = std::mem::take(&mut chain.references);
+            if references.is_empty() {
+                continue;
+            }
+            if let Some(id) = end.as_ref().and_then(|end| self.by_ref.get(end)).copied() {
+                self.by_ref.extend(references.into_iter().map(|r| (r, id)));
+            } else if let Some(index) = end.as_ref().and_then(|end| parts.get(end)).copied() {
+                parts.extend(references.iter().map(|r| (r.clone(), index)));
+                chains[index].references.extend(references);
+            } else {
+                parts.extend(references.iter().map(|r| (r.clone(), chains.len())));
+                chains.push(Chain {
+                    references,
+                    ..chain
+                });
+            }
+        }
+        // An entry in a list of schemas has a name; a file that is a schema may just have a title.
+        let texts = chains.iter().map(|chain| {
+            let mut references = chain.references.iter();
+            let named = references.find(|r| r.contains('#') && !is_inside_schema(r));
+            let mut references = chain.references.iter();
+            let named = named.or_else(|| references.find(|r| !r.contains('#')));
+            document.words(named.unwrap_or(&chain.references[0]))
+        });
+        let texts: Vec<String> = texts.collect();
+        let mut names = vec![None; chains.len()];
+        for exact in [true, false] {
+            for (text, name) in texts.iter().zip(&mut names) {
+                let candidate = TypeNames::candidate(text);
+                if name.is_none() && (candidate == *text) == exact {
+                    *name = Some(self.names.take(&candidate));
+                }
+            }
+        }
+        for (chain, name) in chains.into_iter().zip(names) {
+            let id = self.add_slot(Some(chain.schema), name.expect("named above"));
+            self.slots[id.0].def.description = chain.description;
+            for reference in chain.references {
+                self.by_ref.insert(reference, id);
+            }
+        }
+        let known: HashSet<String> = ids.iter().map(|(key, _)| key.clone()).collect();
+        for target in document.external_schemas() {
+            if let Some(id) = self.by_ref.get(&normalize_ref(target))
+                && !known.contains(target)
+            {
+                ids.push((target.clone(), *id));
+            }
+        }
+    }
+
+    /// Warn about the references to other documents that no type is made from.
+    fn report_unresolved(&mut self) {
+        for (reference, unresolved) in self.document.unresolved() {
+            if !self.reported.contains(reference) {
+                self.warnings.insert(Warning {
+                    location: unresolved.place.clone(),
+                    message: format!("{}: left out", unresolved.message(reference)),
+                });
+            }
+        }
     }
 
     fn check_class_name(&self, name: &str) -> Result<(), Error> {
@@ -342,8 +498,8 @@ impl<'a> Lowerer<'a> {
             map.iter()
                 .all(|(k, v)| CONTAINER.contains(&k.as_str()) || (k == "type" && v == "object"))
         });
-        let local =
-            reference(root).is_some_and(|r| r != ROOT && self.document.resolve(r).is_some());
+        let local = reference(root)
+            .is_some_and(|r| r != ROOT && r.starts_with('#') && self.document.resolve(r).is_some());
         let alias = local && self.plain_ref(root);
         // Asking for the name the definition has anyway is no reason for a second one.
         let named = self.options.class_name.as_ref().is_some_and(|name| {
@@ -361,15 +517,8 @@ impl<'a> Lowerer<'a> {
 
     /// What to call the document's own schema.
     fn root_name(&self) -> String {
-        let title = self.document.root().get("title").and_then(Value::as_str);
-        let title = title.map(pascal_case).filter(|name| name.len() <= 60);
-        let file = self.options.source_name.as_deref().map(|file| {
-            let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-            pascal_case(stem.strip_suffix(".schema").unwrap_or(stem))
-        });
-        let mut names = [title, file].into_iter().flatten();
-        let name = names.find(|name| !name.is_empty());
-        TypeNames::candidate(&name.unwrap_or_default())
+        let file = self.options.source_name.as_deref();
+        TypeNames::candidate(&document_name(self.document.root(), file))
     }
 
     fn add_slot(&mut self, schema: Option<&'a Value>, name: String) -> DefId {
@@ -420,44 +569,19 @@ impl<'a> Lowerer<'a> {
         if let Some(id) = self.by_ref.get(&normalized) {
             return Some(*id);
         }
-        let Some(schema) = self.document.resolve(&normalized) else {
-            let problem = if reference.starts_with('#') {
-                "unresolvable"
-            } else {
-                "external"
-            };
+        let Some(schema) = self.document.resolve(reference) else {
             self.warn(format!(
-                "{problem} reference {reference:?}: accepts anything"
+                "{}: accepts anything",
+                self.document.problem(reference)
             ));
+            self.reported.insert(reference.into());
             return None;
         };
-        // `#/components/schemas/Pet/properties/tag` → `PetTag`, `#/paths/...` likewise.
-        let words: Vec<String> = normalized
-            .split('/')
-            .skip(1)
-            .map(|token| unescape(token).into_owned())
-            .filter(|t| {
-                !matches!(
-                    t.as_str(),
-                    "components"
-                        | "schemas"
-                        | "$defs"
-                        | "definitions"
-                        | "properties"
-                        | "paths"
-                        | "content"
-                        | "application/json"
-                        | "schema"
-                        | "allOf"
-                        | "anyOf"
-                        | "oneOf"
-                )
-            })
-            .collect();
         let name = if normalized == ROOT && self.document.is_schema {
             self.root_name()
         } else {
-            TypeNames::candidate(&words.join(" "))
+            // `#/components/schemas/Pet/properties/tag` → `PetTag`, `#/paths/...` likewise.
+            TypeNames::candidate(&self.document.words(reference))
         };
         let name = self.names.take(&name);
         let id = self.add_slot(Some(schema), name);
@@ -517,7 +641,12 @@ impl<'a> Lowerer<'a> {
 
     /// Whether only the reference of a schema counts: always so in OpenAPI 3.0 and until draft 7.
     fn plain_ref(&self, schema: &Value) -> bool {
-        !self.document.json_schema_dialect || !(is_substantive(schema) || has_combinators(schema))
+        // A schema of another document may be written in another dialect.
+        let siblings = match schema.get(SIBLINGS) {
+            Some(Value::Bool(siblings)) => *siblings,
+            _ => self.document.json_schema_dialect,
+        };
+        !siblings || !(is_substantive(schema) || has_combinators(schema))
     }
 
     // ---- taking schemas apart
@@ -923,6 +1052,10 @@ impl<'a> Lowerer<'a> {
     fn combination_name(&self, branches: &[&Value], index: usize, target: &Target) -> String {
         if let [branch] = branches {
             if let Some(reference) = reference(branch) {
+                if !reference.contains('#') {
+                    let name = self.document.words(reference);
+                    return format!("{}{}", self.target_name(target), pascal_case(&name));
+                }
                 let last = reference.rsplit('/').next().unwrap_or_default();
                 return format!(
                     "{}{}",

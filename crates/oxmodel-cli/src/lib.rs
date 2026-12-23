@@ -1,5 +1,7 @@
 //! The command line, as a library: the Python wheel has the same command.
 
+mod load;
+
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,6 +9,8 @@ use std::{error, fs};
 
 use clap::Parser;
 use oxmodel::Options;
+
+pub use load::{generate, location};
 
 /// Generate Pydantic v2 models from an OpenAPI document or a JSON Schema.
 #[derive(Parser)]
@@ -29,6 +33,12 @@ struct Args {
     /// Generate the schemas written inline in request bodies and responses too
     #[arg(long)]
     operations: bool,
+    /// Fetch the URLs that the input or its files refer to
+    #[arg(long)]
+    fetch: bool,
+    /// File, folder or URL that references are relative to, instead of the input file
+    #[arg(long, value_name = "PATH|URL")]
+    base: Option<PathBuf>,
     /// Use one class for inline objects that are the same
     #[arg(long)]
     merge_classes: bool,
@@ -86,6 +96,10 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         fs::read(&args.input).map_err(|e| format!("{}: {e}", args.input.display()))?
     };
     let name = args.input.file_name().filter(|_| !stdin);
+    let base = args.base.as_ref().or((!stdin).then_some(&args.input));
+    let base = base.map(|base| {
+        location(base.as_os_str()).map_err(|error| format!("{}: {error}", base.display()))
+    });
     let options = Options {
         class_name: args.class_name.clone(),
         base_class: args.base_class.clone(),
@@ -99,8 +113,9 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         formats: !args.no_formats,
         line_length: args.line_length,
         source_name: name.map(|name| name.to_string_lossy().into_owned()),
+        location: base.transpose()?,
     };
-    let generated = oxmodel::generate(&source, &options)?;
+    let generated = generate(&source, &options, args.fetch)?;
     if !args.quiet {
         for warning in &generated.warnings {
             eprintln!("warning: {warning}");

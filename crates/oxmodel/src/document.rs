@@ -1,12 +1,15 @@
 //! Reading a document and resolving pointers into it.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::json_schema;
+use crate::external::{self, Links, Loader, Unresolved};
+use crate::json_schema::{self, Dialect};
+use crate::names::pascal_case;
 
 /// Why a document can't be turned into models.
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +23,8 @@ pub enum Error {
     Yaml(String),
     #[error("not an OpenAPI document or JSON Schema: {0}")]
     UnknownDocument(&'static str),
+    #[error("nothing to generate, as other documents are missing: {0}")]
+    MissingDocuments(String),
     #[error("{0} is not supported")]
     Unsupported(&'static str),
     #[error("invalid class name {0:?}: {1}")]
@@ -34,17 +39,28 @@ pub enum Error {
 pub struct Named<'a> {
     /// What the document calls it; for a schema without a name, its pointer.
     pub key: String,
+    /// Empty if the schema itself is not in the document.
     pub pointer: String,
     /// Text to make the class name from.
     pub name: String,
     pub schema: &'a Value,
 }
 
-/// A parsed OpenAPI document or JSON Schema.
+/// Something in the document, or in one it refers to.
+#[derive(Clone)]
+pub struct Entry<'a> {
+    /// Its key in the map it is from.
+    pub key: &'a str,
+    pub pointer: String,
+    pub value: &'a Value,
+}
+
+/// A parsed OpenAPI document or JSON Schema, with the documents it refers to.
 pub struct Document {
     root: Value,
-    /// Pointers of the maps with the named schemas.
-    prefixes: &'static [&'static str],
+    links: Links,
+    /// Where the maps with the named schemas are.
+    prefixes: &'static [&'static [&'static str]],
     /// Whether the document itself is a schema.
     pub is_schema: bool,
     /// `$ref` can have siblings: in OpenAPI 3.1 and JSON Schema 2019-09 and later.
@@ -52,41 +68,39 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn parse(source: &[u8]) -> Result<Self, Error> {
-        let text = std::str::from_utf8(source)?;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut root: Value = if text.trim_start().starts_with('{') {
-            serde_json::from_str(text)?
-        } else {
-            parse_yaml(text)?
-        };
+    /// `location`: the URI that references are relative to; `loader` gets what they lead to.
+    pub fn parse<'l>(
+        source: &[u8],
+        location: Option<&str>,
+        loader: Option<&'l mut Loader<'l>>,
+    ) -> Result<Self, Error> {
+        let mut root = parse_value(source)?;
         let Some(object) = root.as_object() else {
             return Err(Error::UnknownDocument("the top level is not an object"));
         };
-        let version = object.get("openapi").map(|v| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        });
-        let (prefixes, is_schema): (&[&str], bool) = if version.is_some() {
-            (&["#/components/schemas"], false)
+        let (prefixes, is_schema): (&[&[&str]], bool) = if object.contains_key("openapi") {
+            (&[&["components", "schemas"]], false)
         } else if object.contains_key("swagger") {
-            (&["#/definitions"], false)
+            (&[&["definitions"]], false)
         } else if json_schema::is_schema(object) {
-            (&["#/$defs", "#/definitions"], true)
+            (&[&["$defs"], &["definitions"]], true)
         } else {
             let problem = "no `openapi` version and no schema keywords";
             return Err(Error::UnknownDocument(problem));
         };
-        let json_schema_dialect = if is_schema {
+        let dialect = if is_schema {
             json_schema::prepare(&mut root)?
         } else {
-            version.is_some_and(|v| !v.starts_with("3.0"))
+            openapi_dialect(object)
         };
+        let location = location.unwrap_or_default();
+        let links = external::link(&mut root, is_schema, dialect, location, loader);
         Ok(Self {
             root,
+            links,
             prefixes,
             is_schema,
-            json_schema_dialect,
+            json_schema_dialect: dialect.siblings,
         })
     }
 
@@ -99,36 +113,161 @@ impl Document {
         let mut schemas = Vec::new();
         let mut found = self.is_schema;
         for prefix in self.prefixes {
-            let Some(named) = self.resolve(prefix).and_then(Value::as_object) else {
+            let Some(named) = self.map(prefix) else {
                 continue;
             };
             found = true;
-            schemas.extend(named.iter().map(|(name, schema)| {
-                let token = name.replace('~', "~0").replace('/', "~1");
-                Named {
-                    key: name.clone(),
-                    pointer: format!("{prefix}/{token}"),
-                    name: name.clone(),
-                    schema,
-                }
+            schemas.extend(named.into_iter().map(|entry| Named {
+                key: entry.key.into(),
+                pointer: entry.pointer,
+                name: entry.key.into(),
+                schema: entry.value,
             }));
         }
-        let problem = "no component schemas (`components.schemas`)";
-        found
-            .then_some(schemas)
-            .ok_or(Error::UnknownDocument(problem))
+        if found {
+            return Ok(schemas);
+        }
+        let missing = self.links.unresolved.iter();
+        let missing = missing.filter(|(_, unresolved)| unresolved.reason.is_some());
+        let missing: Vec<_> = missing.take(3).map(|(r, u)| u.message(r)).collect();
+        Err(if missing.is_empty() {
+            Error::UnknownDocument("no component schemas (`components.schemas`)")
+        } else {
+            Error::MissingDocuments(missing.join(", "))
+        })
     }
 
-    /// Follow a local reference (`#/a/b~1c/0`).
+    /// What is used as a schema in the documents this one refers to, as references.
+    pub fn external_schemas(&self) -> &[String] {
+        &self.links.schemas
+    }
+
+    /// The references to other documents that lead nowhere.
+    pub fn unresolved(&self) -> impl Iterator<Item = (&str, &Unresolved)> {
+        self.links.unresolved.iter().map(|(r, u)| (r.as_str(), u))
+    }
+
+    /// What to say about a reference that leads nowhere.
+    pub fn problem(&self, reference: &str) -> String {
+        match self.links.unresolved.get(reference) {
+            Some(unresolved) => unresolved.message(reference),
+            None if reference.starts_with('#') => format!("unresolvable reference {reference:?}"),
+            None => format!("external reference {reference:?}"),
+        }
+    }
+
+    /// The map at some keys of the document. The `$ref` of what is in the way is followed.
+    pub fn map(&self, keys: &[&'static str]) -> Option<Vec<Entry<'_>>> {
+        let root = Entry {
+            key: "",
+            pointer: "#".into(),
+            value: &self.root,
+        };
+        let entry = keys.iter().try_fold(root, |at, key| self.get(&at, key))?;
+        let is_map = |entry: &Entry| entry.value.is_object();
+        self.follow(&entry)
+            .iter()
+            .any(is_map)
+            .then(|| self.entries(&entry))
+    }
+
+    /// The members of an object, or of what it refers to.
+    pub fn entries<'a>(&'a self, entry: &Entry<'a>) -> Vec<Entry<'a>> {
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for layer in self.follow(entry) {
+            for (key, value) in layer.value.as_object().into_iter().flatten() {
+                let reference = key == "$ref" && value.is_string();
+                if !reference && seen.insert(key) {
+                    entries.push(Entry {
+                        key,
+                        pointer: child(&layer.pointer, key),
+                        value,
+                    });
+                }
+            }
+        }
+        entries
+    }
+
+    /// A member of an object, or of what it refers to.
+    pub fn get<'a>(&'a self, entry: &Entry<'a>, key: &'a str) -> Option<Entry<'a>> {
+        self.follow(entry).into_iter().find_map(|layer| {
+            Some(Entry {
+                key,
+                pointer: child(&layer.pointer, key),
+                value: layer.value.get(key)?,
+            })
+        })
+    }
+
+    /// Something and what it refers to: the last one is it.
+    pub fn follow<'a>(&'a self, entry: &Entry<'a>) -> Vec<Entry<'a>> {
+        let mut layers = vec![entry.clone()];
+        let mut last = entry.value;
+        while let Some(reference) = last.get("$ref").and_then(Value::as_str)
+            && let Some(value) = self.resolve(reference)
+            && !layers.iter().any(|layer| std::ptr::eq(layer.value, value))
+        {
+            layers.push(Entry {
+                key: entry.key,
+                pointer: normalize_ref(reference),
+                value,
+            });
+            last = value;
+        }
+        layers
+    }
+
+    /// The words to name something after that has no name of its own: those of the pointer, or
+    /// the title or file name of a document. `#/components/schemas/Pet/properties/tag` → `Pet tag`.
+    pub fn words(&self, reference: &str) -> String {
+        let (label, pointer) = reference.split_once('#').unwrap_or((reference, ""));
+        let mut tokens = pointer.split('/').skip(1).map(unescape).peekable();
+        let whole = !label.is_empty() && tokens.peek().is_none_or(|token| is_part(token));
+        let file = whole.then(|| {
+            let value = self.links.files.get(label).unwrap_or(&Value::Null);
+            Cow::Owned(document_name(value, Some(&file_name(label))))
+        });
+        let words = tokens.filter(|token| {
+            !matches!(
+                token.as_ref(),
+                "components"
+                    | "schemas"
+                    | "$defs"
+                    | "definitions"
+                    | "properties"
+                    | "paths"
+                    | "content"
+                    | "application/json"
+                    | "schema"
+                    | "allOf"
+                    | "anyOf"
+                    | "oneOf"
+            )
+        });
+        file.into_iter().chain(words).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Follow a reference in the document (`#/a/b~1c/0`), or to one of the others
+    /// (`file.yaml#/a`).
     pub fn resolve(&self, reference: &str) -> Option<&Value> {
-        let pointer = reference.strip_prefix('#')?;
+        let (label, pointer) = match reference.split_once('#') {
+            Some(parts) => parts,
+            None => (reference, ""),
+        };
+        let root = if reference.starts_with('#') {
+            &self.root
+        } else {
+            self.links.files.get(label)?
+        };
         if pointer.is_empty() {
-            return Some(&self.root);
+            return Some(root);
         }
         pointer
             .strip_prefix('/')?
             .split('/')
-            .try_fold(&self.root, |value, token| {
+            .try_fold(root, |value, token| {
                 let token = unescape(token);
                 match value {
                     Value::Object(map) => map.get(token.as_ref()),
@@ -139,12 +278,89 @@ impl Document {
     }
 }
 
+/// The dialect a document says it is written in.
+pub fn declared_dialect(document: &Value) -> Result<Option<Dialect>, Error> {
+    let Some(object) = document.as_object() else {
+        return Ok(None);
+    };
+    if object.contains_key("openapi") || object.contains_key("swagger") {
+        return Ok(Some(openapi_dialect(object)));
+    }
+    let named = object.get("$schema").is_some_and(Value::is_string);
+    named.then(|| json_schema::dialect(document)).transpose()
+}
+
+fn openapi_dialect(document: &Map<String, Value>) -> Dialect {
+    let new = document
+        .get("openapi")
+        .is_some_and(|version| match version {
+            Value::String(version) => !version.starts_with("3.0"),
+            other => !other.to_string().starts_with("3.0"),
+        });
+    Dialect {
+        id_key: new.then_some("$id"),
+        siblings: new,
+    }
+}
+
+/// The pointer of a member.
+pub fn child(pointer: &str, key: &str) -> String {
+    let separator = if pointer.contains('#') { "" } else { "#" };
+    let token = key.replace('~', "~0").replace('/', "~1");
+    format!("{pointer}{separator}/{token}")
+}
+
+/// Whether a key leads from a schema to a part of it.
+fn is_part(key: &str) -> bool {
+    matches!(
+        key,
+        "properties"
+            | "items"
+            | "prefixItems"
+            | "additionalProperties"
+            | "allOf"
+            | "anyOf"
+            | "oneOf"
+    )
+}
+
+/// Whether a reference leads to a part of another schema.
+pub fn is_inside_schema(reference: &str) -> bool {
+    let pointer = reference.split_once('#').map_or("", |(_, pointer)| pointer);
+    pointer.split('/').any(is_part)
+}
+
+/// The name of a file or of what is at a URL.
+pub fn file_name(label: &str) -> String {
+    let path = label.split('?').next().unwrap_or_default();
+    let path = path.split_once("://").map_or(path, |(_, rest)| {
+        rest.split_once('/').map_or("", |(_, path)| path)
+    });
+    let last = path.trim_end_matches('/').rsplit('/').next();
+    percent_decode(last.unwrap_or_default()).into_owned()
+}
+
+/// What to call the schema that a document is: by its title, or by its file.
+pub fn document_name(document: &Value, file: Option<&str>) -> String {
+    let title = document.get("title").and_then(Value::as_str);
+    let title = title.map(pascal_case).filter(|name| name.len() <= 60);
+    let file = file.map(|file| {
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        pascal_case(stem.strip_suffix(".schema").unwrap_or(stem))
+    });
+    let mut names = [title, file].into_iter().flatten();
+    names.find(|name| !name.is_empty()).unwrap_or_default()
+}
+
 /// The spelling of a reference that all equivalent ones share.
 pub fn normalize_ref(reference: &str) -> String {
-    let tokens = reference
+    let Some((label, pointer)) = reference.split_once('#') else {
+        return reference.into();
+    };
+    let tokens = pointer
         .split('/')
         .map(|token| unescape(token).replace('~', "~0").replace('/', "~1"));
-    tokens.collect::<Vec<_>>().join("/")
+    format!("{label}#{}", tokens.collect::<Vec<_>>().join("/"))
 }
 
 /// Undo the escaping of a pointer token: percent encoding first (it is a URI fragment), then `~`.
@@ -177,6 +393,17 @@ pub fn percent_decode(token: &str) -> Cow<'_, str> {
         }
     }
     String::from_utf8(out).map_or(Cow::Borrowed(token), Cow::Owned)
+}
+
+/// Read JSON or YAML.
+pub fn parse_value(source: &[u8]) -> Result<Value, Error> {
+    let text = std::str::from_utf8(source)?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim_start().starts_with('{') {
+        Ok(serde_json::from_str(text)?)
+    } else {
+        parse_yaml(text)
+    }
 }
 
 fn parse_yaml(text: &str) -> Result<Value, Error> {
@@ -284,6 +511,8 @@ mod tests {
     fn pointers() {
         let doc = Document::parse(
             br#"{"openapi":"3.1.0","components":{"schemas":{"a/b c":{"x":[1,2]}}}}"#,
+            None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -305,7 +534,7 @@ mod tests {
     #[test]
     fn rejects_other_documents() {
         for source in ["[1]", "{}", "a: 1", "{\"openapi\": \"3.0.0\""] {
-            let doc = Document::parse(source.as_bytes());
+            let doc = Document::parse(source.as_bytes(), None, None);
             assert!(doc.is_err(), "{source}");
         }
     }
@@ -314,6 +543,8 @@ mod tests {
     fn yaml_scalars_keep_their_json_types() {
         let doc = Document::parse(
             b"openapi: 3.0.0\ncomponents:\n  schemas:\n    A:\n      enum: [yes, 'no', 1.0, 2, true, null, 2020-01-01, 0x10, on, -9223372036854776000]\n",
+            None,
+            None,
         )
         .unwrap();
         assert!(!doc.json_schema_dialect);

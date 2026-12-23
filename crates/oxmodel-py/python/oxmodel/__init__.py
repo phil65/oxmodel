@@ -39,7 +39,8 @@ class Generated:
     """Where the models accept more than the document says."""
     names: dict[str, str] = field(default_factory=dict)
     """The class or type alias of each named schema; a JSON Schema itself has the name `#`,
-    schemas of operations have their JSON pointer."""
+    schemas of operations have their JSON pointer, and those of other documents the reference that
+    leads to them (`common.yaml#/$defs/Money`)."""
 
 
 def generate(
@@ -48,6 +49,8 @@ def generate(
     class_name: str | None = None,
     base_class: str | None = None,
     operations: bool = False,
+    fetch: bool = False,
+    base: str | os.PathLike[str] | None = None,
     merge_classes: bool = False,
     constant_defaults: bool = False,
     descriptions: bool = True,
@@ -68,6 +71,10 @@ def generate(
             `pydantic.BaseModel`
         operations: Whether to generate the schemas written inline in request bodies and
             responses too
+        fetch: Whether to fetch the URLs that the document or its files refer to
+        base: File, folder or URL that references to other documents are relative to. Without
+            it, a path object as `source` can refer to files, and text or a parsed document
+            can't
         merge_classes: Whether inline objects that are the same share a class
         constant_defaults: Whether required constants have their value as default, so that code
             doesn't have to pass them
@@ -88,6 +95,7 @@ def generate(
     Raises:
         OxmodelError: If the source is neither an OpenAPI document with component schemas nor a
             JSON Schema, or a name is not valid
+        OSError: If the source can't be read or the folder of `base` doesn't exist
     """
     name = None
     match source:
@@ -101,11 +109,14 @@ def generate(
             path = Path(source)
             name = path.name
             data = path.read_bytes()
+            base = path if base is None else base
     code, warnings, names = _generate(
         data,
         class_name=class_name,
         base_class=base_class,
         operations=operations,
+        fetch=fetch,
+        base=None if base is None else str(base),
         merge_classes=merge_classes,
         constant_defaults=constant_defaults,
         descriptions=descriptions,

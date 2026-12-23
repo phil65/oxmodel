@@ -16,6 +16,8 @@ fancy-regex = "0.22"
 indexmap = "2"
 pyo3 = { version = "0.30", features = ["abi3-py314"] }
 regex = "1"
+# `ring` and not `aws-lc-rs`: smaller, and it needs no more than a C compiler.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = "1"
 serde-saphyr = "3"
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -23,6 +25,11 @@ tempfile = "3"
 thiserror = "2"
 typed-arena = "2"
 unicode-ident = "1"
+ureq = { version = "3.6", default-features = false, features = [
+    "gzip",
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+] }
 
 [profile.release]
 lto = "thin"
