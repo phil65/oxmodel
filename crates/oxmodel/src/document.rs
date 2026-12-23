@@ -31,6 +31,8 @@ pub enum Error {
     ClassName(String, &'static str),
     #[error("invalid base class {0:?}: expected a dotted path like `package.module.Class`")]
     BaseClass(String),
+    #[error("invalid types module {0:?}: expected a dotted path like `package.module`")]
+    TypesModule(String),
     #[error("a base class is needed to leave aliases or their settings to it")]
     NoBaseForAliases,
 }

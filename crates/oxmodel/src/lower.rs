@@ -100,6 +100,9 @@ pub fn lower<'a>(
     if (options.camel_aliases || !options.alias_config) && options.base_class.is_none() {
         return Err(Error::NoBaseForAliases);
     }
+    if let Some(path) = &options.types_module {
+        split_path(path).map_err(|_| Error::TypesModule(path.clone()))?;
+    }
     let base = options
         .base_class
         .as_deref()
@@ -138,7 +141,10 @@ pub fn lower<'a>(
 /// `package.module.Class` → (`package.module`, `Class`).
 pub fn split_path(path: &str) -> Result<(&str, &str), Error> {
     path.rsplit_once('.')
-        .filter(|_| path.split('.').all(crate::names::is_identifier))
+        .filter(|_| {
+            path.split('.')
+                .all(|part| is_identifier(part) && !is_keyword(part))
+        })
         .ok_or_else(|| Error::BaseClass(path.into()))
 }
 

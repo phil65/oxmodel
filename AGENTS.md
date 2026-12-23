@@ -24,7 +24,7 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `finalize`: what needs all definitions: identical classes (option), numbers next to boolean literals, `null` of referenced classes, regex engines, field names,
     discriminators, defaults (in this order: each step reads the ones before).
   - `order`: definitions after those they use; bases always first.
-  - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings.
+  - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings. With `types_module`, two modules.
 - `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel). `load`: reads files and fetches URLs.
 - `crates/oxmodel-py/`: PyO3 bindings, PyPI `oxmodel`; the wheel has the command as well.
 - `scripts/conformance.py`: the check that matters most, see below.

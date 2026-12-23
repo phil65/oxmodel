@@ -70,6 +70,17 @@ class Pet(BaseModel):
   additional properties: there, `links` would be another property.
 - **Nothing is dropped silently.** What the models don't check is a warning; `--strict` makes it an error.
 
+## Models without a file
+
+```python
+Settings = oxmodel.load(Path("settings.schema.json"))  # the class of a JSON Schema
+types = oxmodel.generate(Path("openapi.yaml")).load()  # all classes and aliases by schema name
+types["simple-user"].model_validate(data)
+```
+
+This runs the generated code and needs Pydantic. `load` takes a class as `base_class`. The classes can't be pickled, as
+they are in no module.
+
 ## Requests and responses
 
 By default only the named schemas of an OpenAPI document (`components.schemas`) are generated, and what they refer to.
@@ -188,6 +199,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--no-alias-config` | `alias_config=False` | leave `validate_by_name` and `serialize_by_alias` to the class of `--base-class` |
 | `--no-descriptions` | `descriptions=False` | no docstrings and field descriptions |
 | `--no-formats` | `formats=False` | `str` for `date-time`, `uuid`, `uri`, ... |
+| `--types-module my.pkg.types` | `types_module=` | put the types that need no class (`Literal`s, constrained strings, ...) into `types.py` next to the output (Python: `generated.types`). Code that only needs these doesn't have to load the models |
 | `--line-length 100` | `line_length=` | default: 88 |
 | `--check` | | fail if the output file is not up to date (for CI) |
 | `--strict` | | fail if there are warnings |

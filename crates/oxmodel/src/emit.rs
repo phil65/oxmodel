@@ -8,16 +8,54 @@ use crate::lower::split_path;
 use crate::names::to_camel;
 use crate::{Options, python};
 
-pub fn emit(module: &Module, order: &[DefId], options: &Options) -> String {
+/// The module, and that with the types that need no class if they have one of their own.
+pub fn emit(module: &Module, order: &[DefId], options: &Options) -> (String, Option<String>) {
+    let light = if options.types_module.is_some() {
+        without_classes(module)
+    } else {
+        vec![false; module.defs.len()]
+    };
+    let (types, models): (Vec<_>, Vec<_>) = order.iter().partition(|id| light[id.0]);
+    let types = (options.types_module.is_some())
+        .then(|| emit_part(module, &types, options, &vec![false; module.defs.len()]));
+    (emit_part(module, &models, options, &light), types)
+}
+
+/// Which definitions are aliases that don't lead to a class.
+fn without_classes(module: &Module) -> Vec<bool> {
+    let mut light: Vec<bool> = module.defs.iter().map(|d| d.class().is_none()).collect();
+    loop {
+        let mut changed = false;
+        for (i, def) in module.defs.iter().enumerate() {
+            let Body::Alias(ty) = &def.body else { continue };
+            let mut heavy = false;
+            ty.walk(&mut |ty| heavy |= matches!(ty, Ty::Named(id) if !light[id.0]));
+            if light[i] && heavy {
+                light[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return light;
+        }
+    }
+}
+
+/// One of the modules; `elsewhere` are the definitions it imports from `types_module`.
+fn emit_part(module: &Module, order: &[DefId], options: &Options, elsewhere: &[bool]) -> String {
     let mut emitter = Emitter {
         module,
         options,
+        elsewhere,
         base: "BaseModel",
         imports: BTreeMap::new(),
         modules: BTreeSet::new(),
         out: Writer::new(options.line_length),
     };
-    if let Some(path) = &options.base_class {
+    let classes = order.iter().any(|id| module.def(*id).class().is_some());
+    if let Some(path) = &options.base_class
+        && (classes || options.types_module.is_none())
+    {
         let (package, name) = split_path(path).expect("checked by lower");
         emitter.imports.entry(package).or_default().insert(name);
         emitter.base = name;
@@ -43,6 +81,7 @@ pub fn emit(module: &Module, order: &[DefId], options: &Options) -> String {
 struct Emitter<'a> {
     module: &'a Module,
     options: &'a Options,
+    elsewhere: &'a [bool],
     base: &'a str,
     /// Imported names by module.
     imports: BTreeMap<&'a str, BTreeSet<&'a str>>,
@@ -83,7 +122,12 @@ impl<'a> Emitter<'a> {
                 head.out.push('\n');
             }
             for (module, names) in group {
-                let names: Vec<&str> = names.iter().copied().collect();
+                let mut names: Vec<&str> = names.iter().copied().collect();
+                // The order of isort: constants first, capitals count as small letters.
+                names.sort_by_key(|name| {
+                    let constant = name.len() > 1 && !name.contains(char::is_lowercase);
+                    (!constant, name.to_lowercase())
+                });
                 let line = format!("from {module} import {}", names.join(", "));
                 if line.chars().count() <= self.options.line_length {
                     head.line(0, &line);
@@ -258,7 +302,15 @@ impl<'a> Emitter<'a> {
             Ty::Tuple(items) => {
                 Expr::subscript("tuple", items.iter().map(|item| self.ty(item)).collect())
             }
-            Ty::Named(id) => Expr::atom(&*self.module.def(*id).name),
+            Ty::Named(id) => {
+                let name = &*self.module.def(*id).name;
+                if self.elsewhere[id.0]
+                    && let Some(module) = &self.options.types_module
+                {
+                    self.import(module, name);
+                }
+                Expr::atom(name)
+            }
             Ty::Constrained(inner, constraints) => {
                 let args = constraints.iter().map(|constraint| match constraint {
                     Constraint::Number(name, number) => format!("{name}={number}"),

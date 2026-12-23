@@ -14,11 +14,16 @@ create_exception!(
     "The document can't be turned into models."
 );
 
-/// Code, warnings as (location, message), and (schema name, Python name) pairs.
-type Parts = (String, Vec<(String, String)>, Vec<(String, String)>);
+/// Code, warnings as (location, message), (schema name, Python name) pairs, and the types module.
+type Parts = (
+    String,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    Option<String>,
+);
 
 #[pyfunction]
-#[pyo3(signature = (source, *, class_name, base_class, operations, parameters, fetch, base, merge_classes, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, source_name))]
+#[pyo3(signature = (source, *, class_name, base_class, operations, parameters, fetch, base, merge_classes, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, types_module, source_name))]
 #[expect(clippy::too_many_arguments, reason = "keyword arguments in Python")]
 fn generate(
     py: Python<'_>,
@@ -37,6 +42,7 @@ fn generate(
     alias_config: bool,
     formats: bool,
     line_length: usize,
+    types_module: Option<String>,
     source_name: Option<String>,
 ) -> PyResult<Parts> {
     let location = base.map(|base| {
@@ -56,6 +62,7 @@ fn generate(
         alias_config,
         formats,
         line_length,
+        types_module,
         source_name,
         location: location.transpose()?,
     };
@@ -67,7 +74,7 @@ fn generate(
         .into_iter()
         .map(|w| (w.location, w.message))
         .collect();
-    Ok((generated.code, warnings, generated.names))
+    Ok((generated.code, warnings, generated.names, generated.types))
 }
 
 /// Run the command line and return its exit code.

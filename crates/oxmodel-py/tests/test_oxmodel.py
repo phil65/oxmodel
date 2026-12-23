@@ -447,3 +447,68 @@ def test_parameters():
     assert module.ListPetsHeaders.model_validate({"X-Request-ID": "1"}).x_request_id == "1"
     with pytest.raises(ValidationError):
         module.ListPetsHeaders.model_validate({})
+
+
+def test_types_module():
+    schemas = {
+        "Kind": {"enum": ["cat", "dog"]},
+        "Tree": {"anyOf": [{"type": "string"}, {"type": "array", "items": ref("Tree")}]},
+        "Pet": {"type": "object", "properties": {"kind": ref("Kind")}},
+        "Pets": {"type": "array", "items": ref("Pet")},
+    }
+    generated = oxmodel.generate(document(schemas), types_module="given.types")
+    assert generated.types is not None
+    assert "class " not in generated.types
+    assert "type Tree = str | list[Tree]" in generated.types
+    assert "from given.types import Kind\n" in generated.code  # `Tree` is not used
+    with pytest.raises(ValueError, match="types_module"):
+        generated.load()
+    for path in ("types", "a.b-c", "a.class"):
+        with pytest.raises(oxmodel.OxmodelError, match="types module"):
+            oxmodel.generate(document(schemas), types_module=path)
+    assert oxmodel.generate(document(schemas)).types is None
+
+
+def test_load():
+    class Base(BaseModel):
+        def hello(self) -> str:
+            return "hello"
+
+    schema = {
+        "title": "Node",
+        "type": "object",
+        "required": ["at"],
+        "properties": {
+            "at": {"type": "string", "format": "date"},
+            "children": {"type": "array", "items": {"$ref": "#"}},
+            "owner": {"$ref": "#/$defs/OxmodelBase"},
+        },
+        "$defs": {"OxmodelBase": {"type": "object", "properties": {"x": {"type": "integer"}}}},
+    }
+    model = oxmodel.load(schema, base_class=Base)
+    assert model.__name__ == "Node"
+    data = {"at": "2026-01-01", "children": [{"at": "2026-01-02"}], "owner": {"x": 1}}
+    node = model.model_validate(data)
+    assert node.hello() == "hello"
+    assert node.model_dump(mode="json", exclude_unset=True) == data
+    with pytest.raises(ValidationError):
+        model.model_validate({"at": "2026-01-01", "children": [{}]})
+    assert oxmodel.load(json.dumps(schema), class_name="Tree").__name__ == "Tree"
+    pointer = {"$ref": "#/$defs/A", "$defs": {"A": {"type": "object", "properties": {"x": {}}}}}
+    assert "x" in oxmodel.load(pointer).model_fields
+    for other in ({"type": "array"}, document({"A": {"type": "object"}})):
+        with pytest.raises(oxmodel.OxmodelError, match="there is no class"):
+            oxmodel.load(other)
+
+
+def test_load_all():
+    schemas = {
+        "Pet": {"type": "object", "properties": {"kind": ref("pet-kind")}},
+        "pet-kind": {"enum": ["cat", "dog"]},
+    }
+    types = oxmodel.generate(document(schemas)).load()
+    assert types.keys() == {"Pet", "pet-kind"}
+    assert types["Pet"](kind="cat").kind == "cat"
+    assert TypeAdapter(types["pet-kind"]).validate_python("dog") == "dog"
+    with pytest.raises(ValidationError):
+        types["Pet"](kind="cow")

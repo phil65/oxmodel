@@ -63,6 +63,10 @@ struct Args {
     /// Use `str` for `date-time`, `uuid`, `uri` and other string formats
     #[arg(long)]
     no_formats: bool,
+    /// Put the types that need no class into a module of their own, next to the output file
+    /// (`my.package.types`: `types.py`)
+    #[arg(long, value_name = "PACKAGE.MODULE", requires = "output")]
+    types_module: Option<String>,
     /// Longest line to aim for
     #[arg(long, default_value_t = 88)]
     line_length: usize,
@@ -116,6 +120,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         alias_config: !args.no_alias_config,
         formats: !args.no_formats,
         line_length: args.line_length,
+        types_module: args.types_module.clone(),
         source_name: name.map(|name| name.to_string_lossy().into_owned()),
         location: base.transpose()?,
     };
@@ -133,16 +138,30 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         io::stdout().write_all(generated.code.as_bytes())?;
         return Ok(0);
     };
-    let current = fs::read(output).ok();
-    // Git may have checked the file out with Windows line endings.
-    let current = current.map(|c| String::from_utf8_lossy(&c).replace("\r\n", "\n"));
-    if current.as_deref() == Some(generated.code.as_str()) {
-        return Ok(0);
+    let mut files = vec![(output.clone(), generated.code)];
+    if let (Some(module), Some(types)) = (&args.types_module, generated.types) {
+        let name = module.rsplit('.').next().unwrap_or_default();
+        let path = output.with_file_name(format!("{name}.py"));
+        if path == *output {
+            return Err(format!("{}: both modules would be this file", path.display()).into());
+        }
+        // First, as the other one imports it.
+        files.insert(0, (path, types));
     }
-    if args.check {
-        eprintln!("error: {} is not up to date", output.display());
-        return Ok(1);
+    let mut outdated = false;
+    for (path, code) in files {
+        let current = fs::read(&path).ok();
+        // Git may have checked the file out with Windows line endings.
+        let current = current.map(|c| String::from_utf8_lossy(&c).replace("\r\n", "\n"));
+        if current.as_deref() == Some(code.as_str()) {
+            continue;
+        }
+        if args.check {
+            eprintln!("error: {} is not up to date", path.display());
+            outdated = true;
+        } else {
+            fs::write(&path, code).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
     }
-    fs::write(output, generated.code).map_err(|e| format!("{}: {e}", output.display()))?;
-    Ok(0)
+    Ok(u8::from(outdated))
 }

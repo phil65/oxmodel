@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAliasType, overload
 
 from oxmodel._oxmodel import OxmodelError, __version__
 from oxmodel._oxmodel import generate as _generate
@@ -14,7 +14,13 @@ from oxmodel._oxmodel import generate as _generate
 if TYPE_CHECKING:
     import os
 
-__all__ = ["Generated", "OxmodelError", "Warning", "__version__", "generate"]
+    from pydantic import BaseModel
+
+type Source = str | bytes | os.PathLike[str] | Mapping[str, Any]
+
+__all__ = ["Generated", "OxmodelError", "Warning", "__version__", "generate", "load"]
+
+_BASE_MODULE, _BASE = "oxmodel_given", "OxmodelBase"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,10 +48,39 @@ class Generated:
     schemas of operations have their JSON pointer, parameters that of the operation and their place
     (`#/paths/~1pets/get/parameters/query`), and schemas of other documents the reference that leads
     to them (`common.yaml#/$defs/Money`)."""
+    types: str | None = None
+    """The source of the module `types_module`, if there is one."""
+
+    def load(self) -> dict[str, Any]:
+        """Run the code and return the classes and type aliases by schema name, as in `names`.
+
+        Pydantic has to be installed. The classes are in no module that can be imported, so they
+        can't be pickled.
+        """
+        if self.types is not None:
+            msg = "models with a `types_module` are in two modules: import them instead"
+            raise ValueError(msg)
+        return self._run({})
+
+    def _run(self, given: dict[str, Any]) -> dict[str, Any]:
+        """Run the code; `given` are names it has without importing them."""
+        from pydantic import BaseModel
+
+        namespace: dict[str, Any] = {"__name__": "oxmodel.loaded", **given}
+        exec(compile(self.code, "<oxmodel>", "exec"), namespace)
+        # Pydantic looks for names in the module of a class, and there is none.
+        for value in list(namespace.values()):
+            if (
+                isinstance(value, type)
+                and issubclass(value, BaseModel)
+                and value.__module__ == namespace["__name__"]
+            ):
+                value.model_rebuild(_types_namespace=namespace)
+        return {schema: namespace[name] for schema, name in self.names.items()}
 
 
 def generate(
-    source: str | bytes | os.PathLike[str] | Mapping[str, Any],
+    source: Source,
     *,
     class_name: str | None = None,
     base_class: str | None = None,
@@ -61,6 +96,7 @@ def generate(
     alias_config: bool = True,
     formats: bool = True,
     line_length: int = 88,
+    types_module: str | None = None,
 ) -> Generated:
     """Generate a Python module from an OpenAPI document or a JSON Schema.
 
@@ -92,6 +128,9 @@ def generate(
         formats: Whether string formats (`date-time`, `uuid`, `uri`, ...) become Python types
             instead of `str`
         line_length: The longest line to aim for
+        types_module: Dotted path of a second module for the types that need no class (`Literal`s,
+            constrained strings, ...): it can be imported without the models. Its source is
+            `Generated.types`
 
     Returns:
         The code, with warnings about what it doesn't express
@@ -114,7 +153,7 @@ def generate(
             name = path.name
             data = path.read_bytes()
             base = path if base is None else base
-    code, warnings, names = _generate(
+    code, warnings, names, types = _generate(
         data,
         class_name=class_name,
         base_class=base_class,
@@ -130,6 +169,81 @@ def generate(
         alias_config=alias_config,
         formats=formats,
         line_length=line_length,
+        types_module=types_module,
         source_name=name,
     )
-    return Generated(code, [Warning(*warning) for warning in warnings], dict(names))
+    return Generated(code, [Warning(*warning) for warning in warnings], dict(names), types)
+
+
+@overload
+def load(
+    source: Source,
+    *,
+    class_name: str | None = None,
+    fetch: bool = False,
+    base: str | os.PathLike[str] | None = None,
+    snake_case: bool = False,
+    formats: bool = True,
+) -> type[BaseModel]: ...
+
+
+@overload
+def load[T: BaseModel](
+    source: Source,
+    *,
+    base_class: type[T],
+    class_name: str | None = None,
+    fetch: bool = False,
+    base: str | os.PathLike[str] | None = None,
+    snake_case: bool = False,
+    formats: bool = True,
+) -> type[T]: ...
+
+
+def load(
+    source: Source,
+    *,
+    base_class: type[BaseModel] | None = None,
+    class_name: str | None = None,
+    fetch: bool = False,
+    base: str | os.PathLike[str] | None = None,
+    snake_case: bool = False,
+    formats: bool = True,
+) -> type[BaseModel]:
+    """The Pydantic model of a JSON Schema, at runtime.
+
+    Pydantic has to be installed. For other types than objects, for OpenAPI documents or for the
+    other options, use `generate(...).load()`.
+
+    Args:
+        source: The schema, as for `generate`
+        base_class: Class to derive the models from, instead of `pydantic.BaseModel`
+        class_name: Name of the class, instead of the title of the schema
+        fetch: Whether to fetch the URLs that the schema refers to
+        base: File, folder or URL that references to other documents are relative to
+        snake_case: Whether to name all fields in `snake_case`, with the original name as alias
+        formats: Whether string formats become Python types instead of `str`
+
+    Raises:
+        OxmodelError: If the source is no JSON Schema, or not one of an object with properties
+        OSError: If the source can't be read or the folder of `base` doesn't exist
+    """
+    generated = generate(
+        source,
+        class_name=class_name,
+        base_class=None if base_class is None else f"{_BASE_MODULE}.{_BASE}",
+        fetch=fetch,
+        base=base,
+        snake_case=snake_case,
+        formats=formats,
+    )
+    # The class may be local to a function: it is handed over, not imported.
+    code = generated.code.replace(f"from {_BASE_MODULE} import {_BASE}\n", "", 1)
+    given = {} if base_class is None else {_BASE: base_class}
+    model = replace(generated, code=code)._run(given).get("#")
+    while isinstance(model, TypeAliasType):  # the schema is only a `$ref`
+        model = model.__value__
+    if isinstance(model, type) and hasattr(model, "model_fields"):
+        return model
+    msg = "not the JSON Schema of an object with properties, so there is no class: use `generate`"
+    raise OxmodelError(msg)

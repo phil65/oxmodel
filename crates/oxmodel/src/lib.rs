@@ -55,6 +55,9 @@ pub struct Options {
     pub formats: bool,
     /// The longest line the layout aims for.
     pub line_length: usize,
+    /// Dotted path of a second module for the types that need no class (`Literal`s, constrained
+    /// strings, ...), see [`Generated::types`].
+    pub types_module: Option<String>,
     /// File name of the input, for the header comment (and the class of a JSON Schema without
     /// a title).
     pub source_name: Option<String>,
@@ -78,6 +81,7 @@ impl Default for Options {
             alias_config: true,
             formats: true,
             line_length: 88,
+            types_module: None,
             source_name: None,
             location: None,
         }
@@ -103,6 +107,8 @@ impl fmt::Display for Warning {
 pub struct Generated {
     /// A complete Python module.
     pub code: String,
+    /// The module `types_module`, if that option is set. `code` imports what it uses from there.
+    pub types: Option<String>,
     /// Where the models accept more than the document says, in document order.
     pub warnings: Vec<Warning>,
     /// The class or type alias of each named schema: (schema name, Python name). A JSON Schema
@@ -147,13 +153,14 @@ fn generate_from<'l>(
     let mut module = lower::lower(&document, &arena, options)?;
     finalize::finalize(&mut module, options);
     let order = order::order(&module);
-    let code = emit::emit(&module, &order, options);
+    let (code, types) = emit::emit(&module, &order, options);
     let names = module.names.into_iter();
     let names = names
         .map(|(schema, id)| (schema, module.defs[id.0].name.clone()))
         .collect();
     Ok(Generated {
         code,
+        types,
         warnings: module.warnings,
         names,
     })
