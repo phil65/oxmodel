@@ -17,6 +17,15 @@ generated.warnings  # what the models don't check
 generated.names  # {"simple-user": "SimpleUser", ...}
 ```
 
+## Install
+
+```console
+$ uv tool install oxmodel      # or: pip install oxmodel (the command and the Python module, Python 3.14+)
+$ cargo install oxmodel-cli    # only the command, no Python needed
+```
+
+The Rust library is the crate `oxmodel`. The generated models run on Python 3.12 and later.
+
 ## What you get
 
 ```yaml
