@@ -14,6 +14,7 @@ repository = "https://github.com/phil65/oxmodel"
 clap = { version = "4", features = ["derive"] }
 fancy-regex = "0.22"
 indexmap = "2"
+mimalloc = { version = "3.7", default-features = false }
 pyo3 = { version = "0.30", features = ["abi3-py314"] }
 regex = "1"
 # `ring` and not `aws-lc-rs`: smaller, and it needs no more than a C compiler.

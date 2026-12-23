@@ -14,6 +14,8 @@ name = "_oxmodel"
 crate-type = ["cdylib"]
 
 [dependencies]
+# Python loads the module at runtime: thread-local storage has to allow for that.
+mimalloc = { workspace = true, features = ["local_dynamic_tls"] }
 oxmodel = { path = "../oxmodel" }
 oxmodel-cli = { path = "../oxmodel-cli" }
 pyo3.workspace = true

@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-mimalloc = { version = "3.7.3", default-features = false }
+mimalloc.workspace = true
 oxmodel = { version = "0.4.0", path = "../oxmodel" }
 rustls.workspace = true
 ureq.workspace = true
