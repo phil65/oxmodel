@@ -69,4 +69,10 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 
 Rust edition 2024, MSRV 1.95; Python >= 3.14 with the owner's ruff rules (`ruff.toml`) and ty. All packages
 share the version in `Cargo.toml` (`[workspace.package]`, plus the `oxmodel` dependency in
-`crates/oxmodel-cli/Cargo.toml`). Pushing and releasing need the owner's OK.
+`crates/oxmodel-cli/Cargo.toml`).
+
+## Releasing
+
+Bump both versions, `cargo update -w`, commit, push, tag `vX.Y.Z`, then publish a GitHub release for the tag. It runs
+`release_python.yml` (PyPI), `release_crates.yml` (crates.io), both with Trusted Publishing, and `release_cli.yml`
+(binaries attached to the release). Releasing needs the owner's OK.
