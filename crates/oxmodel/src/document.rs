@@ -134,8 +134,8 @@ impl Document {
             return Ok(schemas);
         }
         let missing = self.links.unresolved.iter();
-        let missing = missing.filter(|(_, unresolved)| unresolved.reason.is_some());
-        let missing: Vec<_> = missing.take(3).map(|(r, u)| u.message(r)).collect();
+        let missing = missing.filter(|unresolved| unresolved.reason.is_some());
+        let missing: Vec<_> = missing.take(3).map(Unresolved::message).collect();
         Err(if missing.is_empty() {
             Error::UnknownDocument("no component schemas (`components.schemas`)")
         } else {
@@ -149,14 +149,20 @@ impl Document {
     }
 
     /// The references to other documents that lead nowhere.
-    pub fn unresolved(&self) -> impl Iterator<Item = (&str, &Unresolved)> {
-        self.links.unresolved.iter().map(|(r, u)| (r.as_str(), u))
+    pub fn unresolved(&self) -> &[Unresolved] {
+        &self.links.unresolved
+    }
+
+    /// Which of the [`unresolved`](Self::unresolved) ones a reference is.
+    pub fn unresolved_index(&self, reference: &str) -> Option<usize> {
+        let index = reference.strip_prefix("#?")?.parse().ok()?;
+        (index < self.links.unresolved.len()).then_some(index)
     }
 
     /// What to say about a reference that leads nowhere.
     pub fn problem(&self, reference: &str) -> String {
-        match self.links.unresolved.get(reference) {
-            Some(unresolved) => unresolved.message(reference),
+        match self.unresolved_index(reference) {
+            Some(index) => self.links.unresolved[index].message(),
             None if reference.starts_with('#') => format!("unresolvable reference {reference:?}"),
             None => format!("external reference {reference:?}"),
         }
@@ -170,11 +176,12 @@ impl Document {
             value: &self.root,
         };
         let entry = keys.iter().try_fold(root, |at, key| self.get(&at, key))?;
-        let is_map = |entry: &Entry| entry.value.is_object();
-        self.follow(&entry)
-            .iter()
-            .any(is_map)
-            .then(|| self.entries(&entry))
+        let layers = self.follow(&entry);
+        let entries = self.entries(&entry);
+        // An empty map is one, a reference that leads nowhere is not.
+        let last = layers.last()?.value.as_object();
+        let is_map = last.is_some_and(|map| !map.get("$ref").is_some_and(Value::is_string));
+        (is_map || !entries.is_empty()).then_some(entries)
     }
 
     /// The members of an object, or of what it refers to.
@@ -306,6 +313,14 @@ fn openapi_dialect(document: &Map<String, Value>) -> Dialect {
     Dialect {
         id_key: new.then_some("$id"),
         siblings: new,
+    }
+}
+
+/// A pointer as a reference, which is percent-decoded after the `#`.
+pub fn reference_to(pointer: &str) -> String {
+    match pointer.split_once('#') {
+        Some((label, path)) => format!("{label}#{}", path.replace('%', "%25")),
+        None => pointer.into(),
     }
 }
 

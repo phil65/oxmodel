@@ -269,8 +269,8 @@ struct Lowerer<'a> {
     /// The references of schemas where they have siblings, as schemas of their own.
     bare_refs: HashMap<*const Value, &'a Value>,
     warnings: IndexSet<Warning>,
-    /// The references there is a warning for.
-    reported: HashSet<String>,
+    /// The references that lead nowhere and have a warning.
+    reported: HashSet<usize>,
     path: Vec<String>,
     depth: usize,
 }
@@ -493,11 +493,11 @@ impl<'a> Lowerer<'a> {
 
     /// Warn about the references to other documents that no type is made from.
     fn report_unresolved(&mut self) {
-        for (reference, unresolved) in self.document.unresolved() {
-            if !self.reported.contains(reference) {
+        for (i, unresolved) in self.document.unresolved().iter().enumerate() {
+            if !self.reported.contains(&i) {
                 self.warnings.insert(Warning {
                     location: unresolved.place.clone(),
-                    message: format!("{}: left out", unresolved.message(reference)),
+                    message: format!("{}: left out", unresolved.message()),
                 });
             }
         }
@@ -600,7 +600,8 @@ impl<'a> Lowerer<'a> {
                 "{}: accepts anything",
                 self.document.problem(reference)
             ));
-            self.reported.insert(reference.into());
+            self.reported
+                .extend(self.document.unresolved_index(reference));
             return None;
         };
         let name = if normalized == ROOT && self.document.is_schema {
@@ -1078,6 +1079,9 @@ impl<'a> Lowerer<'a> {
     fn combination_name(&self, branches: &[&Value], index: usize, target: &Target) -> String {
         if let [branch] = branches {
             if let Some(reference) = reference(branch) {
+                let unresolved = self.document.unresolved_index(reference);
+                let reference =
+                    unresolved.map_or(reference, |i| &self.document.unresolved()[i].text);
                 if !reference.contains('#') {
                     let name = self.document.words(reference);
                     return format!("{}{}", self.target_name(target), pascal_case(&name));

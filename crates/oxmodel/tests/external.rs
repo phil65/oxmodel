@@ -728,3 +728,255 @@ fn pointers_with_odd_characters() {
     assert!(code.contains("x: Model | None"), "{code}");
     assert_eq!(run.loaded.len(), 1);
 }
+
+fn json_schema(root: &Value, files: &[(&str, &str)]) -> Run {
+    let location = Some("file:///work/api/root.json");
+    run_at(location, root, files, &Options::default())
+}
+
+#[test]
+fn a_refused_reference_is_no_label() {
+    let evil = r#"{"$id": "file:///any/", "properties": {
+        "refused": {"$ref": "secret.json"},
+        "part": {"$ref": "secret.json#/properties/s"},
+        "union": {"anyOf": [{"$ref": "secret.json"}, {"type": "integer"}], "properties": {"a": {}}}
+    }}"#;
+    let root = openapi(&json!({
+        "Secret": {"$ref": "secret.json"},
+        "Evil": {"$ref": "https://evil.example/evil.json"},
+    }));
+    let files = [
+        (
+            "secret.json",
+            r#"{"properties": {"s": {"type": "string"}}}"#,
+        ),
+        ("https://evil.example/evil.json", evil),
+    ];
+    let run = run(&root, &files);
+    let code = run.code();
+    assert!(
+        code.contains("refused: Any = None\n    part: Any = None\n"),
+        "{code}"
+    );
+    assert!(
+        !code.contains(": Secret") && !code.contains("[Secret"),
+        "{code}"
+    );
+    let warnings = run.warnings().join("\n");
+    for expected in [
+        r#"Evil.refused: external reference "secret.json" (only files may refer to files): accepts anything"#,
+        r#"Evil.part: external reference "secret.json#/properties/s" (only files may refer to files): accepts anything"#,
+    ] {
+        assert!(warnings.contains(expected), "{warnings}");
+    }
+    // Neither is one from a parameter that is lowered without a `schema`.
+    let root = json!({
+        "swagger": "2.0",
+        "definitions": {"Secret": {"$ref": "secret.json"}},
+        "paths": {"/a": {"get": {"parameters": [{"$ref": "https://evil.example/p.json"}]}}},
+    });
+    let items = r#"{"$id": "file:///any/", "name": "p", "in": "query", "type": "array",
+        "items": {"properties": {"default": {"$ref": "secret.json"}}},
+        "allOf": [{"properties": {"default": {"$ref": "secret.json"}}}]}"#;
+    let files = [files[0], ("https://evil.example/p.json", items)];
+    let options = Options {
+        parameters: true,
+        ..Options::default()
+    };
+    let code = run_at(Some(ROOT), &root, &files, &options).code();
+    assert!(code.contains("class GetAQueryPItem"), "{code}");
+    assert!(
+        !code.contains(": Secret") && !code.contains("[Secret"),
+        "{code}"
+    );
+}
+
+#[test]
+fn escaped_labels_of_shared_parameters() {
+    let parameter = "Filter: {name: filter, in: query, schema: {properties: {'50%': {}}}}";
+    let options = Options {
+        parameters: true,
+        ..Options::default()
+    };
+    for (reference, file) in [
+        (
+            "../100% #/params.yaml#/Filter",
+            "file:///work/100%25 %23/params.yaml",
+        ),
+        (
+            "https://a.example/my%20specs/p.yaml?a=%25#/Filter",
+            "https://a.example/my%20specs/p.yaml?a=%25",
+        ),
+    ] {
+        let reference = reference.replace(" #/p", " %23/p");
+        let root = json!({"openapi": "3.1.0", "paths": {"/a": {"get": {
+            "parameters": [{"$ref": reference}],
+        }}}});
+        let run = run_at(Some(ROOT), &root, &[(file, parameter)], &options);
+        assert_eq!(run.warnings(), [""; 0]);
+        let code = run.code();
+        assert!(code.contains("filter: FilterParameter | None"), "{code}");
+    }
+}
+
+#[test]
+fn mappings_relative_to_another_file() {
+    let animal = "
+oneOf: [{$ref: feline.yaml}, {$ref: ../canine.yaml}]
+discriminator: {propertyName: kind, mapping: {meow: ./feline.yaml, wuff: ../canine.yaml}}
+";
+    let files = |constants: bool| {
+        let member = |kind: &str| {
+            let schema = if constants {
+                format!("const: {kind}")
+            } else {
+                "type: string".into()
+            };
+            format!("required: [kind]\nproperties: {{kind: {{{schema}}}}}")
+        };
+        (member("meow"), member("wuff"))
+    };
+    let root = openapi(&json!({"Animal": {"$ref": "sub/animal.yaml"}}));
+    for constants in [true, false] {
+        let (feline, canine) = files(constants);
+        let files = [
+            ("sub/animal.yaml", animal),
+            ("sub/feline.yaml", feline.as_str()),
+            ("canine.yaml", canine.as_str()),
+        ];
+        let run = run(&root, &files);
+        // The tags are the constants of the members. Without them, the members are tried.
+        let code = run.code();
+        assert_eq!(code.contains("discriminator="), constants, "{code}");
+        assert_eq!(run.warnings().len(), usize::from(!constants));
+        assert_eq!(
+            code.contains(r#"kind: Literal["meow"]"#),
+            constants,
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn neighbours_of_a_file_with_an_id() {
+    let neighbour = [("b.json", r#"{"title": "Near"}"#)];
+    for id in [
+        "https://a.example",
+        "https://A.Example/root.json",
+        "HTTPS://a.example/x/../root.json",
+    ] {
+        let root = json!({"$id": id, "properties": {"b": {"$ref": "https://a.example/b.json"}}});
+        let run = json_schema(&root, &neighbour);
+        assert_eq!(run.loaded, ["file:///work/api/b.json"], "{id}");
+        assert_eq!(run.warnings(), [""; 0]);
+    }
+    let root = json!({
+        "$id": "https://a.example/s/root.json",
+        "properties": {"folder": {"$ref": "https://a.example/s/"}},
+    });
+    let run = json_schema(&root, &[("https://a.example/s/", r#"{"type": "string"}"#)]);
+    assert_eq!(run.loaded, ["https://a.example/s/"]);
+    assert!(!run.code().contains("folder: Openapi"), "{}", run.code());
+}
+
+#[test]
+fn ignored_siblings_are_not_loaded() {
+    let siblings = json!({
+        "$ref": "#/definitions/Base",
+        "properties": {"x": {"$ref": "https://a.example/unused.json"}},
+        "allOf": [{"$ref": "unused.json"}],
+        "discriminator": {"propertyName": "x", "mapping": {"a": "unused.json"}},
+    });
+    let object = json!({"properties": {"a": {"$ref": "used.json"}}});
+    let files = [("used.json", r#"{"type": "string"}"#)];
+    let mut root = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {"a": siblings},
+        "definitions": {"Base": object},
+    });
+    let run = json_schema(&root, &files);
+    assert_eq!(run.loaded, ["file:///work/api/used.json"]);
+    assert_eq!(run.warnings(), [""; 0]);
+    // The definitions of a document that is a reference itself are used.
+    root["$ref"] = json!("#/definitions/Base");
+    let run = json_schema(&root, &files);
+    assert_eq!(run.loaded, ["file:///work/api/used.json"]);
+    // Newer drafts use them.
+    root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    assert_eq!(
+        json_schema(&root, &files).loaded,
+        [
+            "file:///work/api/unused.json",
+            "file:///work/api/used.json",
+            "https://a.example/unused.json"
+        ]
+    );
+    // In OpenAPI, bodies and parameters have the same rule in all versions.
+    let unused = response(&json!({"$ref": "unused.json"}));
+    let mut body = unused.clone();
+    body["$ref"] = json!("#/components/responses/Ok");
+    let media = json!({"$ref": "media.yaml", "schema": {"$ref": "unused.json"}});
+    let root = json!({
+        "openapi": "3.1.0",
+        "paths": {"/a": {"get": {"responses": {
+            "200": body,
+            "400": {"content": {"application/json": media}},
+        }}}},
+        "components": {"responses": {"Ok": response(&object)}},
+    });
+    let files = [files[0], ("media.yaml", "schema: {type: integer}")];
+    let options = Options {
+        operations: true,
+        ..Options::default()
+    };
+    let run = run_at(Some(ROOT), &root, &files, &options);
+    assert_eq!(run.warnings(), [""; 0]);
+    let code = run.code();
+    assert!(code.contains("Response400 = int"), "{code}");
+}
+
+#[test]
+fn a_missing_list_of_schemas() {
+    for root in [
+        json!({"openapi": "3.1.0", "components": {"schemas": {"$ref": "gone.yaml"}}}),
+        json!({"openapi": "3.1.0", "components": {"$ref": "gone.yaml"}}),
+    ] {
+        let error = run(&root, &[]).result.map(|g| g.code).unwrap_err();
+        assert!(error.to_string().contains("gone.yaml"), "{error}");
+    }
+}
+
+#[test]
+fn pointers_through_references_in_a_file() {
+    let other = "
+components: {schemas: {$ref: '#/defs'}}
+defs: {Pet: {properties: {a: {type: string}}}, Loop: {$ref: '#/defs/Loop/x'}}
+";
+    let root = openapi(&json!({
+        "A": {"$ref": "other.yaml#/components/schemas/Pet"},
+        "B": {"$ref": "other.yaml#/defs/Pet"},
+        "C": {"$ref": "other.yaml#/defs/Loop"},
+    }));
+    let run = run(&root, &[("other.yaml", other)]);
+    let code = run.code();
+    assert!(code.contains("class A(BaseModel)"), "{code}");
+    assert!(code.contains("type B = A"), "{code}");
+    assert_eq!(run.warnings().len(), 1, "{:?}", run.warnings());
+}
+
+#[test]
+fn labels_of_another_drive() {
+    let root = openapi(&json!({"A": {"$ref": r"C:\shared\a.json"}}));
+    let files = [
+        (
+            "file:///C:/shared/a.json",
+            r#"{"properties": {"b": {"$ref": "./sub/../100% b.yaml"}}}"#,
+        ),
+        ("file:///C:/shared/100%25 b.yaml", "type: string"),
+    ];
+    let location = Some("file:///D:/api/openapi.yaml");
+    let run = run_at(location, &root, &files, &Options::default());
+    let names = run.names();
+    assert_eq!(names[1].0, "C:/shared/a.json");
+    assert_eq!(names[2].0, "C:/shared/100%25 b.yaml");
+}

@@ -140,7 +140,7 @@ impl<'a> Found<'a> {
         let content = document.get(&target, "content");
         for media in content.map(|c| document.entries(&c)).unwrap_or_default() {
             if is_structured(media.key)
-                && let Some(schema) = document.get(&media, "schema")
+                && let Some(schema) = document.get(&last(document, &media), "schema")
             {
                 schemas.push((media.key, schema));
             }

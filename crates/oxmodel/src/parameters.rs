@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use typed_arena::Arena;
 
 use crate::Warning;
-use crate::document::{Document, Entry, Named, child};
+use crate::document::{Document, Entry, Named, child, reference_to};
 use crate::names::TypeNames;
 use crate::operations::{PATHS, items, last, name_there, operations, with_suffix};
 
@@ -24,15 +24,25 @@ const PLACES: [(&str, &str); 5] = [
 /// OpenAPI 3 describes these elsewhere, and says that parameters for them have no effect.
 const IGNORED_HEADERS: [&str; 3] = ["accept", "authorization", "content-type"];
 
-/// What a parameter of Swagger 2.0 has next to the keywords of its schema.
-const NOT_SCHEMA: &[&str] = &[
-    "$ref",
-    "allowEmptyValue",
-    "collectionFormat",
-    "description",
-    "in",
-    "name",
-    "required",
+/// The keywords of a schema that a parameter of Swagger 2.0 can have.
+const KEYWORDS: &[&str] = &[
+    "default",
+    "enum",
+    "exclusiveMaximum",
+    "exclusiveMinimum",
+    "format",
+    "items",
+    "maxItems",
+    "maxLength",
+    "maximum",
+    "minItems",
+    "minLength",
+    "minimum",
+    "multipleOf",
+    "nullable",
+    "pattern",
+    "type",
+    "uniqueItems",
 ];
 
 pub struct Parameters<'a> {
@@ -139,7 +149,7 @@ impl Parameters<'_> {
                 let text = |key: &str| entry.value.get(key).and_then(Value::as_str);
                 if let Some(reference) = text("$ref") {
                     // There are warnings for all references to other documents.
-                    if reference.starts_with('#') {
+                    if document.unresolved_index(reference).is_none() {
                         let problem = document.problem(reference);
                         warn(format!("{problem}: the parameter is left out"));
                     }
@@ -203,12 +213,12 @@ fn property<'a>(
     let schema = document.get(entry, "schema").or_else(|| {
         let content = document.get(entry, "content")?;
         let media = document.entries(&content).into_iter().next()?;
-        document.get(&media, "schema")
+        document.get(&last(document, &media), "schema")
     });
     let mut property = match (schema, &parameter.shared) {
         (Some(schema), Some(name)) if has_properties(schema.value) => {
             // One class for all operations.
-            let reference = schema.pointer.replace('%', "%25");
+            let reference = reference_to(&schema.pointer);
             if seen.insert(schema.pointer.clone()) {
                 schemas.push(Named {
                     key: schema.pointer.clone(),
@@ -250,7 +260,7 @@ fn has_properties(schema: &Value) -> bool {
 /// Swagger 2.0 has the keywords of the schema in the parameter.
 fn own_schema(parameter: &Value) -> Value {
     let keywords = parameter.as_object().into_iter().flatten();
-    let keywords = keywords.filter(|(key, _)| !NOT_SCHEMA.contains(&key.as_str()));
+    let keywords = keywords.filter(|(key, _)| KEYWORDS.contains(&key.as_str()));
     let mut schema: Map<String, Value> = keywords
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();

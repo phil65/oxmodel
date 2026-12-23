@@ -104,7 +104,7 @@ components:
     let generated = run_file(&path, false);
     assert_eq!(
         messages(&generated),
-        [r#"Folder: external reference ".." (a folder): accepts anything"#]
+        [r#"Folder: external reference ".." (no such file): accepts anything"#]
     );
     assert_eq!(
         names(&generated),
@@ -316,4 +316,26 @@ type Pets = list[Pet]
     fs::write(at("kinds.py"), "").unwrap();
     assert_eq!(run("models.py", &["--check"]), 1);
     assert_eq!(run("kinds.py", &[]), 2);
+}
+
+#[test]
+fn a_base_that_does_not_exist() {
+    let folder = folder(&[("a.json", "{}")]);
+    for base in ["missing/", "missing/a.json", "a.json/", "a.json/b.json"] {
+        let base = folder.path().join(base);
+        assert!(location(base.as_os_str()).is_err(), "{}", base.display());
+    }
+    // A file that is still to be written is fine.
+    assert!(location(folder.path().join("new.json").as_os_str()).is_ok());
+}
+
+#[test]
+fn a_folder_is_not_the_neighbour() {
+    let (address, asked) = serve(vec![("/v1/pet", ok(r#"{"type": "integer"}"#))]);
+    let folder = folder(&[("pet/other.json", "{}")]);
+    let source =
+        format!(r#"{{"$id": "{address}/v1/root.json", "$defs": {{"Pet": {{"$ref": "pet"}}}}}}"#);
+    let generated = run(&source, Some(&folder.path().join("root.json")), true);
+    assert_eq!(messages(&generated), [""; 0]);
+    assert_eq!(*asked.lock().unwrap(), ["/v1/pet"]);
 }

@@ -49,8 +49,11 @@ pub fn location(base: &OsStr) -> io::Result<String> {
         return Ok(text.into_owned());
     }
     let path = Path::new(base);
+    let names_folder = text.ends_with(path::is_separator);
     let (folder, file) = match path.file_name() {
-        Some(file) if !path.is_dir() => (path.parent().unwrap_or(path), Some(file)),
+        Some(file) if !names_folder && !path.is_dir() => {
+            (path.parent().unwrap_or(path), Some(file))
+        }
         _ => (path, None),
     };
     let folder = if folder.as_os_str().is_empty() {
@@ -127,13 +130,11 @@ fn read(path: &Path) -> Result<Loaded, LoadError> {
     };
     let kind = fs::metadata(path).map_err(failed)?;
     // Reading a device may never end.
+    if kind.is_dir() {
+        return Err(LoadError::Missing);
+    }
     if !kind.is_file() {
-        let kind = if kind.is_dir() {
-            "a folder"
-        } else {
-            "not a file"
-        };
-        return Err(LoadError::Failed(kind.into()));
+        return Err(LoadError::Failed("not a file".into()));
     }
     Ok(Loaded {
         content: fs::read(path).map_err(failed)?,

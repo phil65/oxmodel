@@ -44,8 +44,11 @@ pub enum LoadError {
 /// Gets a document by its URI: `file:///...`, with nothing escaped but `%`, `#` and `?`, or a URL.
 pub type Loader<'l> = dyn FnMut(&str) -> Result<Loaded, LoadError> + 'l;
 
-/// A reference that leads nowhere.
+/// A reference that leads nowhere. In the document, `#?` and its number stand for it: that is no
+/// pointer, and so it can't be taken for a document that is there.
 pub struct Unresolved {
+    /// The reference as a warning has it.
+    pub text: String,
     /// The object it is in.
     pub place: String,
     /// Whether the document is not there, rather than the place in it.
@@ -54,7 +57,8 @@ pub struct Unresolved {
 }
 
 impl Unresolved {
-    pub fn message(&self, reference: &str) -> String {
+    pub fn message(&self) -> String {
+        let reference = &self.text;
         match &self.reason {
             Some(reason) => format!("external reference {reference:?} ({reason})"),
             None if self.external => format!("external reference {reference:?}"),
@@ -69,7 +73,7 @@ pub struct Links {
     pub files: HashMap<String, Value>,
     /// What is used as a schema in them, as references.
     pub schemas: Vec<String>,
-    pub unresolved: IndexMap<String, Unresolved>,
+    pub unresolved: Vec<Unresolved>,
 }
 
 /// What a value is: which of its keys are names, and what is in them.
@@ -92,7 +96,8 @@ impl Kind {
             Self::Schema if NAMED.contains(&key) => Some(Self::Schemas),
             Self::Schema => (!DATA.contains(&key) && key != "discriminator").then_some(self),
             Self::Object => match key {
-                "schema" | "itemSchema" => Some(Self::Schema),
+                // `items`: parameters of Swagger 2.0.
+                "schema" | "itemSchema" | "items" => Some(Self::Schema),
                 "schemas" | "definitions" => Some(Self::Schemas),
                 "example"
                 | "examples"
@@ -109,6 +114,21 @@ impl Kind {
                 _ => Some(self),
             },
         }
+    }
+
+    /// The same next to a `$ref`: what the reference replaces is not used.
+    fn inside_reference(self, key: &str, siblings: bool, outermost: bool) -> Option<Self> {
+        let used = match self {
+            // A document can be a reference to one of its own definitions.
+            Self::Schema => siblings || (outermost && matches!(key, "$defs" | "definitions")),
+            // Bodies, responses and parameters have these. For paths, both sides count.
+            Self::Object => !matches!(
+                key,
+                "content" | "headers" | "items" | "itemSchema" | "schema"
+            ),
+            _ => true,
+        };
+        used.then(|| self.inside(key)).flatten()
     }
 
     fn item(self) -> Self {
@@ -162,7 +182,7 @@ struct Place {
     base: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Failure {
     external: bool,
     reason: Option<String>,
@@ -196,7 +216,7 @@ struct Linker<'l> {
     later: VecDeque<Job>,
     links: Vec<(usize, String, String)>,
     schemas: IndexSet<String>,
-    unresolved: IndexMap<String, Unresolved>,
+    unresolved: IndexMap<(String, Failure), Unresolved>,
 }
 
 /// Load what a document refers to, and rewrite the references.
@@ -312,15 +332,23 @@ impl Linker<'_> {
                     base: base.clone(),
                     kind,
                 };
+                let is_reference = map.get("$ref").is_some_and(Value::is_string);
                 if let Some(Value::String(reference)) = map.get("$ref") {
                     self.queue.push_back(job(reference, false));
                 }
-                if kind == Kind::Schema {
+                let siblings = self.sources[source].dialect.siblings;
+                if kind == Kind::Schema && (siblings || !is_reference) {
                     let mapped = self.mapped(source, map);
                     self.queue.extend(mapped.iter().map(|r| job(r, true)));
                 }
+                let outermost = at.is_empty();
                 for (key, value) in map {
-                    if let Some(kind) = kind.inside(key) {
+                    let inside = if is_reference {
+                        kind.inside_reference(key, siblings, outermost)
+                    } else {
+                        kind.inside(key)
+                    };
+                    if let Some(kind) = inside {
                         let length = at.len();
                         *at = child(at, key);
                         self.walk(source, value, kind, &base, at);
@@ -392,15 +420,19 @@ impl Linker<'_> {
             }
             Outcome::Failed(text, failure) => {
                 // Those inside of the main document are not about other ones.
-                if job.source != 0 || !job.reference.starts_with('#') {
-                    let place = self.text(job.source, &job.place);
-                    self.unresolved.entry(text.clone()).or_insert(Unresolved {
-                        place,
-                        external: failure.external,
-                        reason: failure.reason,
-                    });
+                if job.source == 0 && text == job.reference && text.starts_with("#/") {
+                    return;
                 }
-                text
+                let place = self.text(job.source, &job.place);
+                let entry = self.unresolved.entry((text.clone(), failure.clone()));
+                let index = entry.index();
+                entry.or_insert(Unresolved {
+                    text,
+                    place,
+                    external: failure.external,
+                    reason: failure.reason,
+                });
+                format!("#?{index}")
             }
         };
         if !job.mapping && (job.source != 0 || text != job.reference) {
@@ -491,7 +523,8 @@ impl Linker<'_> {
                 continue;
             }
             if let Some(Value::String(reference)) = value.get("$ref")
-                && !reference.starts_with('#')
+                // In the main document it is as without other ones.
+                && (source != 0 || !reference.starts_with('#'))
                 && hops < MAX_HOPS
             {
                 let rest = tokens.fold(child("", &token).replace('%', "%25"), |rest, token| {
@@ -579,7 +612,8 @@ impl Linker<'_> {
         // Where a file says it has a URL, those next to it have one too.
         if own.is_local()
             && let Value::Object(map) = &own.value
-            && let Some(neighbour) = uri::relative(&own.ids.base(map, &own.location).0, &target)
+            && let address = uri::canonical(&own.ids.base(map, &own.location).0)
+            && let Some(neighbour) = uri::relative(&address, &target)
         {
             let file = uri::resolve(&own.location, &neighbour);
             let label = self.label(&own, &neighbour, &file);
@@ -625,7 +659,7 @@ impl Linker<'_> {
                 .filter(|p| p.get(1..2) == Some(":"));
             return drive.or(local).unwrap_or(path).into();
         }
-        uri::canonical(&format!("{}{address}", uri::folder(&from.label)))
+        uri::normal_path(&format!("{}{address}", uri::folder(&from.label)))
     }
 
     fn load(&mut self, from: &Source, target: &str, label: &str) -> Result<usize, Absent> {
@@ -710,7 +744,7 @@ impl Linker<'_> {
         Links {
             files: sources.map(|source| (source.label, source.value)).collect(),
             schemas: self.schemas.into_iter().collect(),
-            unresolved: self.unresolved,
+            unresolved: self.unresolved.into_values().collect(),
         }
     }
 }

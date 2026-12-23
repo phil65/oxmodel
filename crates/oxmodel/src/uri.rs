@@ -6,61 +6,41 @@ use crate::document::percent_decode;
 
 /// Resolve a URI reference (without a fragment) against a base.
 pub fn join(base: &str, reference: &str) -> String {
-    let scheme = reference.split_once(':').map_or("", |(scheme, _)| scheme);
-    let absolute = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
     if reference.is_empty() {
         return base.into();
     }
-    if absolute || base.is_empty() {
+    if base.is_empty() || scheme(reference).is_some() {
         return reference.into();
     }
     if reference.starts_with("//") {
         let scheme = base.split_once("//").map_or("", |(scheme, _)| scheme);
         return format!("{scheme}{reference}");
     }
+    // The query is no part of what references are relative to.
+    let base = base.split('?').next().unwrap_or_default();
+    if reference.starts_with('?') {
+        return format!("{base}{reference}");
+    }
     let path = base.find("://").map_or(0, |i| {
         let host = i + 3;
         base[host..].find('/').map_or(base.len(), |len| host + len)
     });
     let (origin, path) = base.split_at(path);
+    let query = reference.find('?').unwrap_or(reference.len());
+    let (reference, query) = reference.split_at(query);
     let whole = match path.rsplit_once('/') {
         _ if reference.starts_with('/') => reference.into(),
         Some((folder, _)) => format!("{folder}/{reference}"),
         None if origin.is_empty() => reference.into(),
         None => format!("/{reference}"),
     };
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in whole.split('/') {
-        match segment {
-            "." => {}
-            ".." => {
-                // The first segment of an absolute path is empty.
-                if segments.last().is_some_and(|s| !s.is_empty()) {
-                    segments.pop();
-                }
-            }
-            _ => segments.push(segment),
-        }
-    }
-    if whole.ends_with("/.") || whole.ends_with("/..") {
-        segments.push("");
-    }
-    format!("{origin}{}", segments.join("/"))
+    format!("{origin}{}{query}", without_dots(&whole))
 }
 
 /// Where a reference (without its fragment) leads, in the one spelling that [`canonical`] gives it.
 pub fn resolve(base: &str, reference: &str) -> String {
     let reference = without_backslashes(reference);
-    // The query is no part of what references are relative to.
-    let folder = if is_url(base) && !reference.is_empty() {
-        base.split('?').next().unwrap_or_default()
-    } else {
-        base
-    };
-    let uri = canonical(&join(folder, &reference));
+    let uri = canonical(&join(base, &reference));
     // `/x.yaml` next to `C:/a/b.yaml` is on the same drive.
     if let (Some(from), Some(path)) = (base.strip_prefix("file:///"), uri.strip_prefix("file:///"))
         && has_drive(from)
@@ -193,7 +173,7 @@ fn without_dots(path: &str) -> String {
     format!("{}{}", if absolute { "/" } else { "" }, segments.join("/"))
 }
 
-fn normal_path(path: &str) -> String {
+pub fn normal_path(path: &str) -> String {
     escape_path(&without_dots(&percent_decode(path)))
 }
 
@@ -214,7 +194,8 @@ pub fn folder(uri: &str) -> &str {
     &path[..path.rfind('/').map_or(0, |i| i + 1)]
 }
 
-/// The reference that leads from one URI to another at the same place (scheme and host).
+/// The reference that leads from one canonical URI to another at the same place (scheme and host),
+/// if it names a file.
 pub fn relative(from: &str, to: &str) -> Option<String> {
     let split = |uri: &str| -> Option<(String, String)> {
         let (scheme, rest) = uri.split_once(':')?;
@@ -222,7 +203,7 @@ pub fn relative(from: &str, to: &str) -> Option<String> {
         Some((format!("{scheme}://{host}"), path.into()))
     };
     let (from, to) = (split(from)?, split(to)?);
-    if from.0 != to.0 {
+    if from.0 != to.0 || to.1.ends_with('/') {
         return None;
     }
     let from: Vec<&str> = folder(&from.1).split('/').collect();
@@ -281,6 +262,33 @@ mod tests {
             ),
             ("https://a.example/x", "urn:uuid:1", "urn:uuid:1"),
             ("https://a.example/x", "", "https://a.example/x"),
+            ("x/a.json", "../../b.json", "../b.json"),
+            ("../a.json", "../b.json", "../../b.json"),
+            (
+                "https://a.example/s/a.json",
+                "?v=2",
+                "https://a.example/s/a.json?v=2",
+            ),
+            (
+                "https://a.example/s/a.json?v=1",
+                "?v=2",
+                "https://a.example/s/a.json?v=2",
+            ),
+            (
+                "https://a.example?v=/1",
+                "b.json",
+                "https://a.example/b.json",
+            ),
+            (
+                "https://a.example/s/a?v=/1",
+                "b.json",
+                "https://a.example/s/b.json",
+            ),
+            (
+                "https://a.example/a",
+                "b?p=/x/../y",
+                "https://a.example/b?p=/x/../y",
+            ),
         ] {
             assert_eq!(join(base, reference), expected, "{base} + {reference}");
         }
