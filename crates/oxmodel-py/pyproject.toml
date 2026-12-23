@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "oxmodel"
-description = "Generate Pydantic v2 models from OpenAPI documents, fast (Rust)"
+description = "Generate Pydantic v2 models from OpenAPI documents and JSON Schemas, fast (Rust)"
 readme = "../../README.md"
 license = "MIT"
 requires-python = ">=3.14"
@@ -30,6 +30,7 @@ oxmodel = "oxmodel.__main__:main"
 Homepage = "https://github.com/phil65/oxmodel"
 Repository = "https://github.com/phil65/oxmodel"
 "Spec: OpenAPI" = "https://spec.openapis.org/oas/latest.html"
+"Spec: JSON Schema" = "https://json-schema.org/specification"
 
 [dependency-groups]
 dev = ["pytest>=9.0", "pydantic>=2.14", "jsonschema>=4.25", "pyyaml>=6.0", "ruff"]

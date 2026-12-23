@@ -6,6 +6,8 @@ use std::fmt;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
+use crate::json_schema;
+
 /// Why a document can't be turned into models.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -15,18 +17,24 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("invalid YAML: {0}")]
     Yaml(String),
-    #[error("not an OpenAPI document: {0}")]
-    NotOpenApi(&'static str),
+    #[error("not an OpenAPI document or JSON Schema: {0}")]
+    UnknownDocument(&'static str),
+    #[error("{0} is not supported")]
+    Unsupported(&'static str),
+    #[error("invalid class name {0:?}: {1}")]
+    ClassName(String, &'static str),
     #[error("invalid base class {0:?}: expected a dotted path like `package.module.Class`")]
     BaseClass(String),
 }
 
-/// A parsed OpenAPI document.
+/// A parsed OpenAPI document or JSON Schema.
 pub struct Document {
     root: Value,
-    /// Pointer prefix of the named schemas.
-    prefix: &'static str,
-    /// OpenAPI 3.1 and later use JSON Schema 2020-12, where `$ref` can have siblings.
+    /// Pointers of the maps with the named schemas.
+    prefixes: &'static [&'static str],
+    /// Whether the document itself is a schema.
+    pub is_schema: bool,
+    /// `$ref` can have siblings: in OpenAPI 3.1 and JSON Schema 2019-09 and later.
     pub json_schema_dialect: bool,
 }
 
@@ -34,44 +42,63 @@ impl Document {
     pub fn parse(source: &[u8]) -> Result<Self, Error> {
         let text = std::str::from_utf8(source)?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let root: Value = if text.trim_start().starts_with('{') {
+        let mut root: Value = if text.trim_start().starts_with('{') {
             serde_json::from_str(text)?
         } else {
             parse_yaml(text)?
         };
         let Some(object) = root.as_object() else {
-            return Err(Error::NotOpenApi("the top level is not an object"));
+            return Err(Error::UnknownDocument("the top level is not an object"));
         };
         let version = object.get("openapi").map(|v| match v {
             Value::String(s) => s.clone(),
             other => other.to_string(),
         });
-        let prefix = match (&version, object.contains_key("swagger")) {
-            (Some(_), _) => "#/components/schemas",
-            (None, true) => "#/definitions",
-            (None, false) => return Err(Error::NotOpenApi("no `openapi` version key")),
+        let (prefixes, is_schema): (&[&str], bool) = if version.is_some() {
+            (&["#/components/schemas"], false)
+        } else if object.contains_key("swagger") {
+            (&["#/definitions"], false)
+        } else if json_schema::is_schema(object) {
+            (&["#/$defs", "#/definitions"], true)
+        } else {
+            let problem = "no `openapi` version and no schema keywords";
+            return Err(Error::UnknownDocument(problem));
         };
-        let json_schema_dialect = version.is_some_and(|v| !v.starts_with("3.0"));
+        let json_schema_dialect = if is_schema {
+            json_schema::prepare(&mut root)?
+        } else {
+            version.is_some_and(|v| !v.starts_with("3.0"))
+        };
         Ok(Self {
             root,
-            prefix,
+            prefixes,
+            is_schema,
             json_schema_dialect,
         })
     }
 
-    /// The named schemas, in document order.
-    pub fn schemas(&self) -> Result<&Map<String, Value>, Error> {
-        self.resolve(self.prefix)
-            .and_then(Value::as_object)
-            .ok_or(Error::NotOpenApi(
-                "no component schemas (`components.schemas`)",
-            ))
+    pub fn root(&self) -> &Value {
+        &self.root
     }
 
-    /// The reference that points to a named schema.
-    pub fn schema_ref(&self, name: &str) -> String {
-        let name = name.replace('~', "~0").replace('/', "~1");
-        format!("{}/{name}", self.prefix)
+    /// The named schemas in document order: name, reference and schema.
+    pub fn schemas(&self) -> Result<Vec<(&str, String, &Value)>, Error> {
+        let mut schemas = Vec::new();
+        let mut found = self.is_schema;
+        for prefix in self.prefixes {
+            let Some(named) = self.resolve(prefix).and_then(Value::as_object) else {
+                continue;
+            };
+            found = true;
+            schemas.extend(named.iter().map(|(name, schema)| {
+                let token = name.replace('~', "~0").replace('/', "~1");
+                (name.as_str(), format!("{prefix}/{token}"), schema)
+            }));
+        }
+        let problem = "no component schemas (`components.schemas`)";
+        found
+            .then_some(schemas)
+            .ok_or(Error::UnknownDocument(problem))
     }
 
     /// Follow a local reference (`#/a/b~1c/0`).
@@ -112,7 +139,7 @@ pub fn unescape(token: &str) -> Cow<'_, str> {
     }
 }
 
-fn percent_decode(token: &str) -> Cow<'_, str> {
+pub fn percent_decode(token: &str) -> Cow<'_, str> {
     if !token.contains('%') {
         return Cow::Borrowed(token);
     }
@@ -241,7 +268,7 @@ mod tests {
             br#"{"openapi":"3.1.0","components":{"schemas":{"a/b c":{"x":[1,2]}}}}"#,
         )
         .unwrap();
-        assert_eq!(doc.schema_ref("a/b c"), "#/components/schemas/a~1b c");
+        assert_eq!(doc.schemas().unwrap()[0].1, "#/components/schemas/a~1b c");
         assert_eq!(
             doc.resolve("#/components/schemas/a~1b%20c/x/1"),
             Some(&Value::from(2))

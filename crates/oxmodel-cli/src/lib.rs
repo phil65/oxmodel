@@ -8,11 +8,11 @@ use std::{error, fs};
 use clap::Parser;
 use oxmodel::Options;
 
-/// Generate Pydantic v2 models from an OpenAPI document.
+/// Generate Pydantic v2 models from an OpenAPI document or a JSON Schema.
 #[derive(Parser)]
 #[command(name = "oxmodel", version)]
 struct Args {
-    /// OpenAPI document, JSON or YAML (`-`: standard input)
+    /// OpenAPI document or JSON Schema, as JSON or YAML (`-`: standard input)
     input: PathBuf,
     /// File to write (default: standard output); left alone if nothing changes
     #[arg(short, long)]
@@ -20,6 +20,9 @@ struct Args {
     /// Don't write; fail if the output file is not up to date
     #[arg(long, requires = "output")]
     check: bool,
+    /// Name for a JSON Schema itself, instead of its title or the file name
+    #[arg(long, value_name = "NAME")]
+    class_name: Option<String>,
     /// Class to derive the models from, instead of `pydantic.BaseModel`
     #[arg(long, value_name = "PACKAGE.CLASS")]
     base_class: Option<String>,
@@ -69,6 +72,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
     };
     let name = args.input.file_name().filter(|_| !stdin);
     let options = Options {
+        class_name: args.class_name.clone(),
         base_class: args.base_class.clone(),
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,

@@ -2,7 +2,7 @@
 
 ## Overview
 
-`oxmodel` generates Pydantic v2 models from OpenAPI documents. It is not a port of
+`oxmodel` generates Pydantic v2 models from OpenAPI documents and JSON Schemas. It is not a port of
 datamodel-code-generator: fewer options, its own output style, and the goal that the models
 accept exactly what the schemas allow, or warn. The README is the user documentation (output, options,
 what is missing, benchmarks); keep it in step with behavior changes.
@@ -10,7 +10,8 @@ what is missing, benchmarks); keep it in step with behavior changes.
 ## Layout
 
 - `crates/oxmodel/`: the library, a pipeline:
-  - `document`: JSON / YAML → `serde_json::Value`, references.
+  - `document`: JSON / YAML → `serde_json::Value`, references, named schemas.
+  - `json_schema`: only for JSON Schema documents: rewrites references by `$id` and anchor to pointers, drafts.
   - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
     members, unions). `plan_object` decides between base class, flattening and `dict`;
     `distribute` multiplies out unions next to other keywords; `merge` combines scalar schemas.
@@ -37,7 +38,11 @@ cd crates/oxmodel-py && uvx ty check python tests ../../scripts --python .venv -
 uv run --project crates/oxmodel-py python scripts/conformance.py openapi.yaml --seconds 40
 # damaged documents: no crash, no hang, and the models still work
 uv run --project crates/oxmodel-py python scripts/fuzz.py openapi.yaml --seconds 30
+# the official JSON Schema suite (a clone of it); `--loose` shows what is accepted without a warning
+uv run --project crates/oxmodel-py python scripts/suite.py JSON-Schema-Test-Suite --draft 2020
 ```
+
+Both of the first two read JSON Schemas too (`--levels 8` for recursive ones, where `jsonschema` is slow).
 
 Run the conformance check on a few large specifications (GitHub, Stripe, OpenAI, Kubernetes) after any
 change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
@@ -62,7 +67,7 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.0, 3.1 (and `definitions` of Swagger 2.0) | `document.rs`, `lower.rs` | new minor versions |
-| JSON Schema | https://json-schema.org/specification | 2020-12 (as far as OpenAPI 3.1 uses it) | `lower.rs`, `merge.rs` | new drafts |
+| JSON Schema | https://json-schema.org/specification | draft 4 to 2020-12 (without `$dynamicRef`) | `json_schema.rs`, `lower.rs`, `merge.rs` | new drafts |
 | Pydantic | https://docs.pydantic.dev/latest/ | 2.11+ (`validate_by_name`, `serialize_by_alias`) | `emit.rs`, `names.rs` (reserved names) | new minor versions |
 
 ## Conventions

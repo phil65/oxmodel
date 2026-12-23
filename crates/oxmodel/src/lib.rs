@@ -1,6 +1,6 @@
-//! Generate Pydantic v2 models from OpenAPI documents.
+//! Generate Pydantic v2 models from OpenAPI documents and JSON Schemas.
 //!
-//! The pipeline: `document` parses JSON or YAML, `lower` turns the schemas into a small typed
+//! The pipeline: `document` parses JSON or YAML (`json_schema`: `$id`, anchors and drafts), `lower` turns the schemas into a small typed
 //! IR (`ir`), `finalize` settles what needs the whole picture (field names, discriminators,
 //! defaults), `order` sorts the definitions and `emit` writes formatted Python.
 
@@ -8,6 +8,7 @@ mod document;
 mod emit;
 mod finalize;
 mod ir;
+mod json_schema;
 mod layout;
 mod lower;
 mod merge;
@@ -22,6 +23,9 @@ pub use document::Error;
 /// What the generated code looks like.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// Name of the class for a JSON Schema itself (not its `$defs`), instead of its title or the
+    /// name of its file.
+    pub class_name: Option<String>,
     /// Dotted path of the class the models derive from, instead of `pydantic.BaseModel`.
     pub base_class: Option<String>,
     /// Write descriptions as docstrings and `Field(description=...)`.
@@ -32,13 +36,15 @@ pub struct Options {
     pub formats: bool,
     /// The longest line the layout aims for.
     pub line_length: usize,
-    /// Name of the input for the header comment.
+    /// File name of the input, for the header comment (and the class of a JSON Schema without
+    /// a title).
     pub source_name: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self {
+            class_name: None,
             base_class: None,
             descriptions: true,
             snake_case: false,
@@ -70,15 +76,17 @@ pub struct Generated {
     pub code: String,
     /// Where the models accept more than the document says, in document order.
     pub warnings: Vec<Warning>,
-    /// The class or type alias of each component schema: (schema name, Python name).
+    /// The class or type alias of each named schema: (schema name, Python name). A JSON Schema
+    /// itself has the name `#`.
     pub names: Vec<(String, String)>,
 }
 
 /// Generate a Python module with one model or type alias per component schema of an OpenAPI
-/// document (JSON or YAML).
+/// document, or for a JSON Schema and its `$defs` (JSON or YAML).
 ///
 /// # Errors
-/// If the source is neither valid JSON nor YAML, or has no component schemas.
+/// If the source is neither valid JSON nor YAML, has no component schemas and is no schema
+/// itself, or if a name in the options is not a valid one.
 pub fn generate(source: &[u8], options: &Options) -> Result<Generated, Error> {
     let document = document::Document::parse(source)?;
     let arena = typed_arena::Arena::new();
@@ -86,10 +94,9 @@ pub fn generate(source: &[u8], options: &Options) -> Result<Generated, Error> {
     finalize::finalize(&mut module, options);
     let order = order::order(&module);
     let code = emit::emit(&module, &order, options);
-    // The definitions of the components come first, in document order.
-    let names = document.schemas()?.keys().zip(&module.defs);
+    let names = module.names.into_iter();
     let names = names
-        .map(|(schema, def)| (schema.clone(), def.name.clone()))
+        .map(|(schema, id)| (schema, module.defs[id.0].name.clone()))
         .collect();
     Ok(Generated {
         code,

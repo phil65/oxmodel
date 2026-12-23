@@ -106,3 +106,9 @@ jobs:
           for spec in stripe github; do
             uv run --project crates/oxmodel-py python scripts/conformance.py $spec.json --seconds 60
           done
+          curl -fsSLo claude-code-settings.json https://json.schemastore.org/claude-code-settings.json
+          uv run --project crates/oxmodel-py python scripts/conformance.py claude-code-settings.json --seconds 20
+          git clone -q --depth 1 https://github.com/json-schema-org/JSON-Schema-Test-Suite suite
+          for draft in 4 6 7 2019 2020; do
+            uv run --project crates/oxmodel-py python scripts/suite.py suite --draft $draft
+          done

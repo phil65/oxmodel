@@ -13,7 +13,7 @@ use typed_arena::Arena;
 use crate::document::{Document, normalize_ref, unescape};
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
 use crate::merge::{merge, type_names};
-use crate::names::{TypeNames, pascal_case};
+use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
 use crate::{Error, Options, Warning};
 
 /// Unions next to other keywords are multiplied out up to this many combinations.
@@ -33,6 +33,36 @@ const UNSUPPORTED: &[&str] = &[
     "$dynamicRef",
     "$recursiveRef",
 ];
+
+/// Keywords of a JSON Schema that don't make it more than a container for its `$defs`.
+const CONTAINER: &[&str] = &[
+    "$schema",
+    "$id",
+    "id",
+    "$comment",
+    "$vocabulary",
+    "$defs",
+    "definitions",
+    "title",
+    "description",
+    "default",
+    "examples",
+];
+
+/// Keywords that may allow further properties, depending on the value.
+const CONDITIONAL: &[&str] = &[
+    "if",
+    "then",
+    "else",
+    "dependentSchemas",
+    "dependencies",
+    "patternProperties",
+    "$dynamicRef",
+    "$recursiveRef",
+];
+
+/// The name of the document's own schema in [`Module::names`].
+const ROOT: &str = "#";
 
 /// Keywords that say something about the values a schema's own part accepts.
 const SUBSTANTIVE: &[&str] = &[
@@ -66,7 +96,6 @@ pub fn lower<'a>(
     arena: &'a Arena<Value>,
     options: &'a Options,
 ) -> Result<Module, Error> {
-    let schemas = document.schemas()?;
     let base = options
         .base_class
         .as_deref()
@@ -84,16 +113,24 @@ pub fn lower<'a>(
         path: Vec::new(),
         depth: 0,
     };
-    lowerer.register(schemas);
+    let mut names = lowerer.register()?;
     let mut next = 0;
     // References to other places in the document add definitions while this runs.
     while next < lowerer.slots.len() {
         lowerer.ensure(DefId(next));
         next += 1;
     }
+    // The schema of the document may be a definition only by reference.
+    if document.is_schema
+        && names.last().is_none_or(|(name, _)| name != ROOT)
+        && let Some(id) = reference(document.root()).and_then(|r| lowerer.by_ref.get(r))
+    {
+        names.push((ROOT.into(), *id));
+    }
     let defs = lowerer.slots.into_iter().map(|slot| slot.def).collect();
     Ok(Module {
         defs,
+        names,
         warnings: lowerer.warnings.into_iter().collect(),
     })
 }
@@ -209,24 +246,77 @@ struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    fn register(&mut self, schemas: &'a Map<String, Value>) {
+    /// Add the named schemas and, last, the document's own.
+    fn register(&mut self) -> Result<Vec<(String, DefId)>, Error> {
+        let mut schemas = self.document.schemas()?;
+        let mut names = vec![None; schemas.len()];
+        if let Some(name) = &self.options.class_name {
+            self.check_class_name(name)?;
+        }
+        if self.document.is_schema && self.root_is_definition(schemas.is_empty()) {
+            schemas.push((ROOT, ROOT.into(), self.document.root()));
+            // A name that was asked for goes first, others after those of the definitions.
+            let name = self.options.class_name.as_deref();
+            names.push(name.map(|name| self.names.take(name)));
+        }
         // Schemas whose name is a class name already keep it, whatever the others are called.
-        let mut names: HashMap<&str, String> = HashMap::new();
         for exact in [true, false] {
-            for key in schemas.keys() {
-                let name = TypeNames::candidate(key);
-                if (name == *key) == exact {
-                    names.insert(key, self.names.take(&name));
+            for ((key, ..), name) in schemas.iter().zip(&mut names) {
+                let candidate = if *key == ROOT && self.document.is_schema {
+                    self.root_name()
+                } else {
+                    TypeNames::candidate(key)
+                };
+                if name.is_none() && (candidate == *key) == exact {
+                    *name = Some(self.names.take(&candidate));
                 }
             }
         }
-        for (key, schema) in schemas {
-            let id = self.add_slot(
-                Some(schema),
-                names.remove(key.as_str()).expect("named above"),
-            );
-            self.by_ref.insert(self.document.schema_ref(key), id);
+        let mut ids = Vec::new();
+        for ((key, reference, schema), name) in schemas.into_iter().zip(names) {
+            let id = self.add_slot(Some(schema), name.expect("named above"));
+            self.by_ref.insert(reference, id);
+            ids.push((key.into(), id));
         }
+        Ok(ids)
+    }
+
+    fn check_class_name(&self, name: &str) -> Result<(), Error> {
+        let problem = if !self.document.is_schema {
+            "only a JSON Schema takes one, OpenAPI components have names"
+        } else if !is_identifier(name) || is_keyword(name) || !name.starts_with(char::is_uppercase)
+        {
+            "expected a name like `Settings`"
+        } else if !self.names.is_free(name) {
+            "the module needs this name itself"
+        } else {
+            return Ok(());
+        };
+        Err(Error::ClassName(name.into(), problem))
+    }
+
+    /// Whether the document's own schema is more than a container or a reference.
+    fn root_is_definition(&self, only: bool) -> bool {
+        let root = self.document.root();
+        let container = root.as_object().is_some_and(|map| {
+            map.iter()
+                .all(|(k, v)| CONTAINER.contains(&k.as_str()) || (k == "type" && v == "object"))
+        });
+        let local = reference(root).is_some_and(|r| self.document.resolve(r).is_some());
+        only || self.options.class_name.is_some() || !(container || (local && self.plain_ref(root)))
+    }
+
+    /// What to call the document's own schema.
+    fn root_name(&self) -> String {
+        let title = self.document.root().get("title").and_then(Value::as_str);
+        let title = title.map(pascal_case).filter(|name| name.len() <= 60);
+        let file = self.options.source_name.as_deref().map(|file| {
+            let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+            pascal_case(stem.strip_suffix(".schema").unwrap_or(stem))
+        });
+        let mut names = [title, file].into_iter().flatten();
+        let name = names.find(|name| !name.is_empty());
+        TypeNames::candidate(&name.unwrap_or_default())
     }
 
     fn add_slot(&mut self, schema: Option<&'a Value>, name: String) -> DefId {
@@ -289,6 +379,7 @@ impl<'a> Lowerer<'a> {
                     t.as_str(),
                     "components"
                         | "schemas"
+                        | "$defs"
                         | "definitions"
                         | "properties"
                         | "paths"
@@ -301,7 +392,12 @@ impl<'a> Lowerer<'a> {
                 )
             })
             .collect();
-        let name = self.names.take(&TypeNames::candidate(&words.join(" ")));
+        let name = if normalized == ROOT && self.document.is_schema {
+            self.root_name()
+        } else {
+            TypeNames::candidate(&words.join(" "))
+        };
+        let name = self.names.take(&name);
         let id = self.add_slot(Some(schema), name);
         self.by_ref.insert(normalized, id);
         Some(id)
@@ -357,7 +453,7 @@ impl<'a> Lowerer<'a> {
             .collect()
     }
 
-    /// Whether only the reference of a schema counts: always so in OpenAPI 3.0.
+    /// Whether only the reference of a schema counts: always so in OpenAPI 3.0 and until draft 7.
     fn plain_ref(&self, schema: &Value) -> bool {
         !self.document.json_schema_dialect || !(is_substantive(schema) || has_combinators(schema))
     }
@@ -715,9 +811,10 @@ impl<'a> Lowerer<'a> {
             .iter()
             .map(|u| u.len())
             .try_fold(1usize, usize::checked_mul);
-        if count.is_none_or(|count| count > MAX_COMBINATIONS) {
-            self.warn("too many combinations of unions: only the other keywords are checked");
-            return self.lower_parts(fixed, whole, target);
+        // A single union, however large, isn't multiplied.
+        if unions.len() > 1 && count.is_none_or(|count| count > MAX_COMBINATIONS) {
+            self.warn("too many combinations of unions: accepts anything");
+            return Ty::ANY;
         }
         let mut combinations: Vec<Vec<&'a Value>> = vec![Vec::new()];
         for union in unions {
@@ -769,7 +866,7 @@ impl<'a> Lowerer<'a> {
 
     // ---- objects
 
-    fn shape(schemas: &[&'a Value]) -> Shape<'a> {
+    fn shape(&self, schemas: &[&'a Value]) -> Shape<'a> {
         let mut props: IndexMap<&str, Vec<&Value>> = IndexMap::new();
         let mut required = IndexSet::new();
         let mut extra = ExtraSchema::Unspecified;
@@ -784,7 +881,11 @@ impl<'a> Lowerer<'a> {
             }
             required.extend(array(schema, "required").iter().filter_map(Value::as_str));
             let own = schema.get("additionalProperties");
-            let own = own.or_else(|| schema.get("unevaluatedProperties"));
+            let own = own.or_else(|| {
+                schema
+                    .get("unevaluatedProperties")
+                    .filter(|_| !self.evaluates_unknown(schema, true, &mut Vec::new()))
+            });
             extra = match (extra, own) {
                 (ExtraSchema::Forbid, _) | (_, Some(Value::Bool(false))) => ExtraSchema::Forbid,
                 (known, None) => known,
@@ -809,6 +910,34 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether other keywords of a schema may allow properties that can't be told from it alone:
+    /// then nothing is known about its `unevaluatedProperties`.
+    fn evaluates_unknown<'s>(
+        &'s self,
+        schema: &'s Value,
+        outermost: bool,
+        seen: &mut Vec<*const Value>,
+    ) -> bool {
+        if seen.contains(&std::ptr::from_ref(schema)) {
+            return false;
+        }
+        seen.push(schema);
+        let has = |key: &str| schema.get(key).is_some();
+        let open = |key: &str| schema.get(key).is_some_and(|v| v != &Value::Bool(false));
+        let nested = ["allOf", "oneOf", "anyOf"]
+            .iter()
+            .flat_map(|key| array(schema, key));
+        let target = reference(schema).and_then(|r| self.document.resolve(&normalize_ref(r)));
+        CONDITIONAL.iter().any(|key| has(key))
+            || open("additionalProperties")
+            || (open("unevaluatedProperties") && !outermost)
+            // Several members may match, each with its own properties.
+            || array(schema, "anyOf").iter().filter(|v| !is_null(v)).count() > 1
+            || nested
+                .chain(target)
+                .any(|schema| self.evaluates_unknown(schema, false, seen))
+    }
+
     fn plan_object(&mut self, parts: &[Part<'a>], expanded: &[Expanded<'a>]) -> ObjectPlan<'a> {
         let classes: Vec<Option<DefId>> = parts
             .iter()
@@ -826,12 +955,12 @@ impl<'a> Lowerer<'a> {
                 .enumerate()
                 .filter(|(i, _)| Some(*i) != skip);
             let own: Vec<&Value> = own.flat_map(|(_, e)| e.own.iter().copied()).collect();
-            Self::shape(&own)
+            self.shape(&own)
         };
         if classes.iter().flatten().count() == 1 {
             let index = classes.iter().position(Option::is_some).expect("counted");
             let base = classes[index].expect("found");
-            let base_shape = Self::shape(&expanded[index].own);
+            let base_shape = self.shape(&expanded[index].own);
             let mut shape = all(Some(index));
             shape.props.retain(|name, own| {
                 let known = base_shape.props.get(name);
@@ -1016,6 +1145,23 @@ impl<'a> Lowerer<'a> {
         {
             self.warn(format!("`{keyword}` is not checked"));
         }
+        if map
+            .get("unevaluatedProperties")
+            .is_some_and(|v| v != &Value::Bool(true))
+            && !map.contains_key("additionalProperties")
+            && self.evaluates_unknown(schema, true, &mut Vec::new())
+        {
+            self.warn("`unevaluatedProperties` next to conditions is not checked");
+        }
+        if map
+            .get("unevaluatedItems")
+            .is_some_and(|v| v != &Value::Bool(true))
+        {
+            self.warn("`unevaluatedItems` is not checked");
+        }
+        if array(schema, "allOf").contains(&Value::Bool(false)) {
+            self.warn("`allOf` with `false` is not checked");
+        }
         if map.get("uniqueItems") == Some(&Value::Bool(true)) {
             self.warn("`uniqueItems` is not checked");
         }
@@ -1042,11 +1188,16 @@ impl<'a> Lowerer<'a> {
             // Without a type, the keywords of one type don't exclude values of others. Arrays are
             // an exception: `items` without `type: array` is an oversight in practice.
             let array = schema.get("items").is_some() || schema.get("prefixItems").is_some();
-            return if array {
-                self.lower_array(schema, target)
-            } else {
-                Ty::ANY
-            };
+            if array {
+                return self.lower_array(schema, target);
+            }
+            let ignored = SUBSTANTIVE.iter().filter(|key| {
+                !matches!(**key, "type" | "enum" | "const") && schema.get(**key).is_some()
+            });
+            for key in ignored {
+                self.warn(format!("`{key}` without a `type` is not checked"));
+            }
+            return Ty::ANY;
         }
         let types = types.iter().map(|name| match *name {
             "string" => self.lower_string(schema),
@@ -1105,6 +1256,9 @@ impl<'a> Lowerer<'a> {
         }
         if literals.is_empty() {
             let null = values.contains(&Value::Null);
+            if !null {
+                self.warn("an empty `enum` is not checked");
+            }
             return null.then_some(Ty::Atom(Atom::None));
         }
         Some(Ty::Literal(literals))
@@ -1148,9 +1302,9 @@ impl<'a> Lowerer<'a> {
 
     fn lower_array(&mut self, schema: &'a Value, target: &Target) -> Ty {
         let constraints = length(schema, "minItems", "maxItems");
-        let prefix = array(schema, "prefixItems");
+        let (prefix, rest) = items(schema);
         if !prefix.is_empty() {
-            let exact = schema.get("items") == Some(&Value::Bool(false))
+            let exact = rest == Some(&Value::Bool(false))
                 || schema.get("maxItems").and_then(Value::as_u64) == Some(prefix.len() as u64);
             let complete =
                 schema.get("minItems").and_then(Value::as_u64) == Some(prefix.len() as u64);
@@ -1163,7 +1317,7 @@ impl<'a> Lowerer<'a> {
             self.warn("`prefixItems` of arrays without a fixed length is not checked");
             return Ty::ANY.list().constrained(constraints);
         }
-        let items = match schema.get("items") {
+        let items = match rest {
             Some(items) => self.lower_inner(items, target, "Item", "[]"),
             None => Ty::ANY,
         };
@@ -1178,6 +1332,15 @@ fn array<'a>(schema: &'a Value, key: &str) -> &'a [Value] {
         .get(key)
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// The schemas of the first items and of the rest. Until draft 2019-09, a list in `items` is
+/// what `prefixItems` is now, and `additionalItems` is for the rest.
+fn items(schema: &Value) -> (&[Value], Option<&Value>) {
+    match schema.get("items") {
+        Some(Value::Array(prefix)) => (prefix, schema.get("additionalItems")),
+        rest => (array(schema, "prefixItems"), rest),
+    }
 }
 
 fn reference(schema: &Value) -> Option<&str> {

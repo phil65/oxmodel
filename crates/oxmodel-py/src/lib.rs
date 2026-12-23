@@ -18,11 +18,12 @@ create_exception!(
 type Parts = (String, Vec<(String, String)>, Vec<(String, String)>);
 
 #[pyfunction]
-#[pyo3(signature = (source, *, base_class, descriptions, snake_case, formats, line_length, source_name))]
+#[pyo3(signature = (source, *, class_name, base_class, descriptions, snake_case, formats, line_length, source_name))]
 #[expect(clippy::too_many_arguments, reason = "keyword arguments in Python")]
 fn generate(
     py: Python<'_>,
     source: &[u8],
+    class_name: Option<String>,
     base_class: Option<String>,
     descriptions: bool,
     snake_case: bool,
@@ -31,6 +32,7 @@ fn generate(
     source_name: Option<String>,
 ) -> PyResult<Parts> {
     let options = Options {
+        class_name,
         base_class,
         descriptions,
         snake_case,

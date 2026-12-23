@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import oxmodel
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -48,6 +48,44 @@ def test_sources(tmp_path: Path):
 def test_errors(source: str | bytes):
     with pytest.raises(oxmodel.OxmodelError):
         oxmodel.generate(source)
+
+
+def test_json_schema(tmp_path: Path):
+    schema = {
+        "properties": {"next": {"$ref": "#"}, "size": {"$ref": "#/$defs/Size"}},
+        "$defs": {"Size": {"type": "integer", "minimum": 1}},
+    }
+    path = tmp_path / "linked-list.schema.json"
+    path.write_text(json.dumps(schema))
+    assert oxmodel.generate(path).names == {"Size": "Size", "#": "LinkedList"}
+    generated = oxmodel.generate(schema, class_name="Node")
+    module = ModuleType("json_schema_models")
+    sys.modules[module.__name__] = module
+    exec(generated.code, module.__dict__)
+    data = {"next": {"next": {"size": 3}}}
+    assert module.Node.model_validate(data).model_dump(exclude_unset=True) == data
+    with pytest.raises(ValidationError):
+        module.Node.model_validate({"next": {"size": 0}})
+    with pytest.raises(oxmodel.OxmodelError, match="class name"):
+        oxmodel.generate(schema, class_name="not a name")
+
+
+def test_pydantic_reads_back_its_own_schema():
+    class Item(BaseModel):
+        price: float
+        tags: list[str] = []
+
+    class Order(BaseModel):
+        items: list[Item]
+        note: str | None = None
+
+    schema = Order.model_json_schema()
+    module = ModuleType("round_trip_models")
+    sys.modules[module.__name__] = module
+    exec(oxmodel.generate(schema).code, module.__dict__)
+    assert module.Order.model_json_schema()["required"] == schema["required"]
+    order = {"items": [{"price": 1.5, "tags": ["a"]}], "note": None}
+    assert module.Order.model_validate(order).model_dump() == order
 
 
 def test_warnings():

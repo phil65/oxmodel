@@ -279,6 +279,8 @@ impl Def {
 
 pub struct Module {
     pub defs: Vec<Def>,
+    /// The schemas that have a name in the document.
+    pub names: Vec<(String, DefId)>,
     pub warnings: Vec<Warning>,
 }
 

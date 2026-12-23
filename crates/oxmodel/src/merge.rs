@@ -8,6 +8,14 @@ pub fn merge(schemas: &[&Value]) -> Value {
     for schema in schemas.iter().filter_map(|s| s.as_object()) {
         for (key, value) in schema {
             let mut key = key.as_str();
+            // The two spellings of tuples, see `lower::items`.
+            let tuple = schema.get("items").is_some_and(Value::is_array);
+            key = match key {
+                "items" if tuple => "prefixItems",
+                "additionalItems" if tuple => "items",
+                "additionalItems" => "",
+                key => key,
+            };
             // The boolean `exclusiveMinimum` of OpenAPI 3.0 belongs to the `minimum` next to it:
             // written as a bound of its own, it can be combined with those of other schemas.
             for (bound, exclusive) in BOUNDS {

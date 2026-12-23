@@ -43,6 +43,7 @@ KEYS += [
     "maxLength",
     "discriminator",
 ]
+KEYS += ["$id", "$anchor", "$defs", "additionalItems", "unevaluatedProperties", "if", "not"]
 KEYS += ["prefixItems", "description", "title", "patternProperties", "deprecated", "multipleOf"]
 ODD: list[Any] = [
     None,
@@ -71,6 +72,10 @@ ODD += [
     "import os",
     "class",
 ]
+
+
+DRAFTS = ["http://json-schema.org/draft-04/schema#", "http://json-schema.org/draft-07/schema#"]
+DRAFTS += ["https://json-schema.org/draft/2020-12/schema"]
 
 
 def nodes(value: Any) -> list[Any]:
@@ -132,7 +137,11 @@ def main() -> None:
     args = parser.parse_args()
     warnings.simplefilter("ignore")
     document = load(args.document)
-    schemas = (document.get("components") or {}).get("schemas") or document["definitions"]
+    schemas = (document.get("components") or {}).get("schemas")
+    if not schemas:  # refer to all of them in the same way
+        kind = "definitions" if "definitions" in document else "$defs"
+        text = json.dumps(document[kind])
+        schemas = json.loads(text.replace(f"#/{kind}/", "#/components/schemas/"))
     rng = random.Random(args.seed)
     start = time.monotonic()
     runs = 0
@@ -144,9 +153,14 @@ def main() -> None:
         for name in names:
             refs += pointers(some[name], f"#/components/schemas/{name}")[:20]
         damage(some, rng, refs)
-        version = rng.choice(["3.0.0", "3.1.0"])
+        version = rng.choice(["3.0.0", "3.1.0", *DRAFTS])
         try:
-            text = json.dumps({"openapi": version, "components": {"schemas": some}})
+            if version in DRAFTS:
+                own = some[names[0]] if isinstance(some.get(names[0]), dict) else {}
+                text = json.dumps({**own, "$schema": version, "$defs": some})
+                text = text.replace("#/components/schemas", "#/$defs")
+            else:
+                text = json.dumps({"openapi": version, "components": {"schemas": some}})
         except ValueError:
             continue  # it contains itself now
         runs += 1

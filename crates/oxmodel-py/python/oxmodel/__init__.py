@@ -1,4 +1,4 @@
-"""Generate Pydantic v2 models from OpenAPI documents."""
+"""Generate Pydantic v2 models from OpenAPI documents and JSON Schemas."""
 
 from __future__ import annotations
 
@@ -38,23 +38,26 @@ class Generated:
     warnings: list[Warning] = field(default_factory=list)
     """Where the models accept more than the document says."""
     names: dict[str, str] = field(default_factory=dict)
-    """The class or type alias of each component schema."""
+    """The class or type alias of each named schema; a JSON Schema itself has the name `#`."""
 
 
 def generate(
     source: str | bytes | os.PathLike[str] | Mapping[str, Any],
     *,
+    class_name: str | None = None,
     base_class: str | None = None,
     descriptions: bool = True,
     snake_case: bool = False,
     formats: bool = True,
     line_length: int = 88,
 ) -> Generated:
-    """Generate a Python module from an OpenAPI document.
+    """Generate a Python module from an OpenAPI document or a JSON Schema.
 
     Args:
         source: The document: a path object, JSON or YAML text, or the parsed document. A `str`
             is always the text, never a path.
+        class_name: Name for a JSON Schema itself (not its `$defs`), instead of its title or the
+            name of its file
         base_class: Dotted path of a class to derive the models from, instead of
             `pydantic.BaseModel`
         descriptions: Whether to write docstrings and field descriptions
@@ -67,7 +70,8 @@ def generate(
         The code, with warnings about what it doesn't express
 
     Raises:
-        OxmodelError: If the source is not an OpenAPI document with component schemas
+        OxmodelError: If the source is neither an OpenAPI document with component schemas nor a
+            JSON Schema, or a name is not valid
     """
     name = None
     match source:
@@ -83,6 +87,7 @@ def generate(
             data = path.read_bytes()
     code, warnings, names = _generate(
         data,
+        class_name=class_name,
         base_class=base_class,
         descriptions=descriptions,
         snake_case=snake_case,

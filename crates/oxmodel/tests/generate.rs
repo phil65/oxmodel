@@ -693,3 +693,202 @@ fn boolean_exclusive_bounds_in_all_of() {
         "type A = Annotated[float, Field(ge=5, gt=0)]\n",
     );
 }
+
+// ---- JSON Schema
+
+fn schema(schema: &Value, options: &Options) -> Generated {
+    generate(schema.to_string().as_bytes(), options).expect("a valid schema")
+}
+
+#[test]
+fn a_json_schema() {
+    let document = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://a.example/tree.json",
+        "title": "Tree",
+        "description": "A tree.",
+        "type": "object",
+        "required": ["root"],
+        "properties": {
+            "root": {"$ref": "#/$defs/tree-node"},
+            "parent": {"$ref": "#"},
+            "label": {"$ref": "https://a.example/tree.json#label"},
+        },
+        "$defs": {
+            "tree-node": {
+                "type": "object",
+                "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/tree-node"}}},
+            },
+            "label": {"$anchor": "label", "type": "string", "maxLength": 9},
+        },
+    });
+    let generated = schema(&document, &Options::default());
+    check(
+        &definitions(&generated.code),
+        r#"
+class TreeNode(BaseModel):
+    children: list[TreeNode] | None = None
+
+
+type Label = Annotated[str, Field(max_length=9)]
+
+
+class Tree(BaseModel):
+    """A tree."""
+
+    root: TreeNode
+    parent: Tree | None = None
+    label: Label | None = None
+"#,
+    );
+    assert_eq!(
+        generated.names,
+        [("tree-node", "TreeNode"), ("label", "Label"), ("#", "Tree")]
+            .map(|(schema, name)| (schema.into(), name.into()))
+    );
+}
+
+#[test]
+fn the_name_of_a_json_schema() {
+    let name = |schema_: &Value, class_name: Option<&str>, file: Option<&str>| {
+        let options = Options {
+            class_name: class_name.map(String::from),
+            source_name: file.map(String::from),
+            ..Options::default()
+        };
+        let names = schema(schema_, &options).names;
+        let root = names.into_iter().find(|(schema, _)| schema == "#");
+        root.map(|(_, name)| name)
+    };
+    let object = json!({"type": "object", "title": "App settings", "properties": {"a": {}}});
+    let untitled = json!({"properties": {"a": {}}});
+    assert_eq!(name(&object, None, None).unwrap(), "AppSettings");
+    assert_eq!(name(&object, Some("Conf"), Some("x.json")).unwrap(), "Conf");
+    assert_eq!(
+        name(&untitled, None, Some("my-app.schema.json")).unwrap(),
+        "MyApp"
+    );
+    assert_eq!(name(&untitled, None, None).unwrap(), "Model");
+    // The name that was asked for is taken from a definition, a title is not.
+    let mut both =
+        json!({"title": "Pet", "properties": {"a": {}}, "$defs": {"Pet": {"type": "string"}}});
+    assert_eq!(name(&both, None, None).unwrap(), "Pet2");
+    assert_eq!(name(&both, Some("Pet"), None).unwrap(), "Pet");
+    // Only a container, and only a reference to a definition.
+    both.as_object_mut().unwrap().remove("properties");
+    assert_eq!(name(&both, None, None), None);
+    both["$ref"] = "#/$defs/Pet".into();
+    assert_eq!(name(&both, None, None).unwrap(), "Pet");
+}
+
+#[test]
+fn invalid_class_names() {
+    let options = |name: &str| Options {
+        class_name: Some(name.into()),
+        ..Options::default()
+    };
+    for name in ["", "a b", "settings", "None", "BaseModel"] {
+        let result = generate(br#"{"type": "object"}"#, &options(name));
+        assert!(matches!(result, Err(Error::ClassName(..))), "{name}");
+    }
+    let openapi = br#"{"openapi": "3.1.0", "components": {"schemas": {}}}"#;
+    let result = generate(openapi, &options("Settings"));
+    assert!(matches!(result, Err(Error::ClassName(..))));
+}
+
+#[test]
+fn drafts_differ() {
+    let document = |draft: &str| {
+        json!({
+            "$schema": draft,
+            "title": "Root",
+            "properties": {
+                "both": {"$ref": "#/definitions/Name", "maxLength": 5},
+                "pair": {"items": [{"type": "string"}, {"type": "integer"}],
+                         "additionalItems": false, "minItems": 2, "type": "array"},
+                "positive": {"type": "number", "minimum": 0, "exclusiveMinimum": true},
+            },
+            "definitions": {"Name": {"type": "string"}},
+        })
+    };
+    let code = |draft: &str| schema(&document(draft), &Options::default()).code;
+    let old = code("http://json-schema.org/draft-04/schema#");
+    assert!(old.contains("both: Name | None = None"), "{old}");
+    assert!(old.contains("pair: tuple[str, int] | None = None"), "{old}");
+    assert!(
+        old.contains("positive: Annotated[float, Field(gt=0)] | None = None"),
+        "{old}"
+    );
+    let new = code("https://json-schema.org/draft/2020-12/schema");
+    assert!(
+        new.contains("both: Annotated[str, Field(max_length=5)] | None = None"),
+        "{new}"
+    );
+}
+
+#[test]
+fn what_json_schemas_do_not_check_is_a_warning() {
+    let messages = |document: &Value| {
+        let warnings = schema(document, &Options::default()).warnings;
+        warnings.into_iter().map(|w| w.message).collect::<Vec<_>>()
+    };
+    for (document, message) in [
+        (
+            json!({"$defs": {"A": {"minimum": 3}}}),
+            "`minimum` without a `type` is not checked",
+        ),
+        (
+            json!({"$defs": {"A": {"enum": []}}}),
+            "an empty `enum` is not checked",
+        ),
+        (
+            json!({"allOf": [false]}),
+            "`allOf` with `false` is not checked",
+        ),
+        (
+            json!({"type": "array", "unevaluatedItems": false}),
+            "`unevaluatedItems` is not checked",
+        ),
+    ] {
+        assert_eq!(messages(&document), [message]);
+    }
+}
+
+#[test]
+fn unevaluated_properties() {
+    let class = |extra: Value| {
+        let mut document = json!({
+            "title": "Root", "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "unevaluatedProperties": false,
+        });
+        document
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        schema(&document, &Options::default())
+    };
+    let closed = class(json!({"allOf": [{"properties": {"b": {"type": "string"}}}]}));
+    assert!(closed.code.contains(r#"extra="forbid""#), "{}", closed.code);
+    assert_eq!(closed.warnings, []);
+    // Whether `b` may be there depends on the value.
+    let open = class(json!({"if": {"required": ["a"]}, "then": {"properties": {"b": {}}}}));
+    assert!(!open.code.contains("forbid"), "{}", open.code);
+    let messages: Vec<_> = open.warnings.iter().map(|w| w.message.as_str()).collect();
+    assert!(messages.contains(&"`unevaluatedProperties` next to conditions is not checked"));
+}
+
+#[test]
+fn a_large_union_next_to_properties() {
+    let variants: Vec<Value> = (0..100)
+        .map(|i| json!({"properties": {"kind": {"const": format!("k{i}")}}, "required": ["kind"]}))
+        .collect();
+    let document =
+        json!({"title": "Event", "properties": {"at": {"type": "integer"}}, "oneOf": variants});
+    let generated = schema(&document, &Options::default());
+    assert_eq!(generated.warnings, []);
+    assert_eq!(
+        generated.code.matches("    at: int | None = None").count(),
+        100
+    );
+}

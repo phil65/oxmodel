@@ -1,6 +1,6 @@
 [package]
 name = "oxmodel"
-description = "Generate Pydantic v2 models from OpenAPI documents, fast"
+description = "Generate Pydantic v2 models from OpenAPI documents and JSON Schemas, fast"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

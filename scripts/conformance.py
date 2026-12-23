@@ -1,6 +1,6 @@
 """Check that generated models agree with the schemas they come from.
 
-For every component of an OpenAPI document this makes random payloads from the schema, lets
+For every named schema of an OpenAPI document or a JSON Schema this makes random payloads, lets
 `jsonschema` (which knows nothing of oxmodel) decide which are valid, and compares:
 
 - a valid payload must be accepted by the generated model ("rejected" if not),
@@ -25,11 +25,14 @@ from collections import Counter
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from urllib.parse import unquote
 
 import jsonschema
 import oxmodel
 import yaml
 from pydantic import TypeAdapter, ValidationError
+from referencing import Registry, Resource
+from referencing.jsonschema import specification_with
 
 TEXTS = {
     "date-time": ["2024-02-03T04:05:06Z", "2020-12-31T23:59:59+02:00"],
@@ -94,8 +97,9 @@ class Maker:
 
     def resolve(self, ref: str) -> Any:
         node: Any = self.document
-        for token in ref.removeprefix("#/").split("/"):
-            node = node[token.replace("~1", "/").replace("~0", "~")]
+        for token in unquote(ref).removeprefix("#").split("/")[1:]:
+            token = token.replace("~1", "/").replace("~0", "~")  # noqa: PLW2901
+            node = node[int(token)] if isinstance(node, list) else node[token]
         return node
 
     def flatten(self, schema: dict[str, Any], depth: int = 0) -> dict[str, Any]:
@@ -149,8 +153,11 @@ class Maker:
                 low = schema.get("minItems", 0)
                 high = min(schema.get("maxItems", low + 2), low + 2)
                 count = rng.randint(low, max(low, high)) if depth < 7 else low
-                prefix = [self.make(item, depth + 1) for item in schema.get("prefixItems", [])]
                 items = schema.get("items", {})
+                first = schema.get("prefixItems", [])
+                if isinstance(items, list):  # until draft 2019-09
+                    first, items = items, schema.get("additionalItems", {})
+                prefix = [self.make(item, depth + 1) for item in first]
                 rest = range(len(prefix), count)
                 return prefix + [self.make(items, depth + 1) for _ in rest]
             case "object":
@@ -271,7 +278,27 @@ def load(path: Path) -> dict[str, Any]:
     return yaml.load(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 
 
-def check(path: Path, seconds: float, seed: int, limit: int, **options: Any) -> int:
+def nesting(value: Any) -> int:
+    items = value.values() if isinstance(value, dict) else value
+    return 1 + max(map(nesting, items), default=0) if isinstance(value, dict | list) else 0
+
+
+def is_json_schema(document: dict[str, Any]) -> bool:
+    return not document.keys() & {"openapi", "swagger"}
+
+
+def schema_validator(document: dict[str, Any], pointer: str, checker: Any) -> Any:
+    """Make a validator for a place in a JSON Schema, in the draft it is written in."""
+    draft = jsonschema.validators.validator_for(document, jsonschema.Draft202012Validator)
+    uri = document.get("$schema", "https://json-schema.org/draft/2020-12/schema")
+    resource = Resource(document, specification_with(uri))
+    registry = Registry().with_resource("urn:document", resource)
+    return draft({"$ref": f"urn:document{pointer}"}, registry=registry, format_checker=checker)
+
+
+def check(
+    path: Path, seconds: float, seed: int, limit: int, levels: int = 99, **options: Any
+) -> int:
     document = load(path)
     generated = oxmodel.generate(path, **options)
     module = ModuleType("generated_models")
@@ -280,13 +307,23 @@ def check(path: Path, seconds: float, seed: int, limit: int, **options: Any) -> 
 
     root = document.get("components") or {}
     prefix = "components/schemas" if root else "definitions"
-    schemas = root.get("schemas") or document["definitions"]
-    old = str(document.get("openapi", "2")).startswith(("2", "3.0"))
+    plain = is_json_schema(document)
+    pointers: dict[str, str] = {}
+    if plain:
+        schemas = {}
+        for key in ("definitions", "$defs"):
+            schemas |= document.get(key, {})
+            pointers |= {n: f"#/{key}/{n}" for n in document.get(key, {})}
+        if "#" in generated.names:
+            schemas["#"], pointers["#"] = document, "#"
+    else:
+        schemas = root.get("schemas") or document["definitions"]
+    old = not plain and str(document.get("openapi", "2")).startswith(("2", "3.0"))
     changed = {name: modern(schema) if old else schema for name, schema in schemas.items()}
     checker = formats()
     referee = {"components": {"schemas": changed}} if root else {"definitions": changed}
     rng = random.Random(seed)
-    maker = Maker(referee, rng)
+    maker = Maker(document if plain else referee, rng)
     formatted = [text for name in FORMATS for text in TEXTS.get(name, [])]
 
     counts: Counter[str] = Counter()
@@ -312,13 +349,17 @@ def check(path: Path, seconds: float, seed: int, limit: int, **options: Any) -> 
                     names = [n for n in names if n != name]
                     continue
                 validators[name] = (
-                    jsonschema.Draft202012Validator(schema, format_checker=checker),
+                    schema_validator(document, pointers[name], checker)
+                    if plain
+                    else jsonschema.Draft202012Validator(schema, format_checker=checker),
                     adapter,
                 )
             validator, adapter = validators[name]
             payload = maker.make(changed[name])
             if payload is None and isinstance(getattr(module, generated.names[name]), type):
                 continue  # a class is never None; the annotations that use it allow it
+            if nesting(payload) > levels:
+                continue
             if not validator.is_valid(payload):
                 counts["unusable"] += 1
                 continue
@@ -365,9 +406,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--show", type=int, default=12, help="examples per kind of problem")
     parser.add_argument("--snake-case", action="store_true")
+    parser.add_argument(
+        "--levels", type=int, default=99, help="skip deeper payloads (jsonschema can be slow)"
+    )
     args = parser.parse_args()
     warnings.simplefilter("ignore")
-    bad = check(args.document, args.seconds, args.seed, args.show, snake_case=args.snake_case)
+    options = {"levels": args.levels, "snake_case": args.snake_case}
+    bad = check(args.document, args.seconds, args.seed, args.show, **options)
     sys.exit(1 if bad else 0)
 
 

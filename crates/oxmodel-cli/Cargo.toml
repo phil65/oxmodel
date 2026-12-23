@@ -1,6 +1,6 @@
 [package]
 name = "oxmodel-cli"
-description = "Command line for oxmodel: Pydantic v2 models from OpenAPI documents"
+description = "Command line for oxmodel: Pydantic v2 models from OpenAPI documents and JSON Schemas"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
