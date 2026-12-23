@@ -30,6 +30,9 @@ pub fn finalize(module: &mut Module, options: &Options) {
     name_fields(module, options);
     set_discriminators(module);
     settle_defaults(module);
+    if options.constant_defaults {
+        constant_defaults(module);
+    }
 }
 
 fn ids(module: &Module) -> impl Iterator<Item = DefId> + use<> {
@@ -496,6 +499,39 @@ enum Fit {
     No,
     Validated,
     Plain,
+}
+
+/// `kind: Literal["cat"]` → `kind: Literal["cat"] = "cat"`
+fn constant_defaults(module: &mut Module) {
+    fn constant(module: &Module, ty: &Ty, depth: usize) -> Option<Value> {
+        match ty {
+            Ty::Literal(values) if values.len() == 1 => Some(values[0].clone()),
+            Ty::Named(id) if depth < module.defs.len() => match &module.def(*id).body {
+                Body::Alias(target) => constant(module, target, depth + 1),
+                Body::Class(_) => None,
+            },
+            _ => None,
+        }
+    }
+    let mut values = Vec::new();
+    for (i, def) in module.defs.iter().enumerate() {
+        for (j, field) in def
+            .class()
+            .into_iter()
+            .flat_map(|c| c.fields.iter().enumerate())
+        {
+            if field.default == Default::Required
+                && let Some(value) = constant(module, &field.ty, 0)
+            {
+                values.push((i, j, value));
+            }
+        }
+    }
+    for (i, j, value) in values {
+        if let Body::Class(class) = &mut module.defs[i].body {
+            class.fields[j].default = Default::Value(value);
+        }
+    }
 }
 
 fn settle_defaults(module: &mut Module) {

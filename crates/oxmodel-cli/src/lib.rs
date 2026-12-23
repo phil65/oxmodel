@@ -32,6 +32,9 @@ struct Args {
     /// Use one class for inline objects that are the same
     #[arg(long)]
     merge_classes: bool,
+    /// Give required constants their value as default, so that code doesn't have to pass them
+    #[arg(long)]
+    constant_defaults: bool,
     /// Name all fields in `snake_case`, with the original name as alias
     #[arg(long)]
     snake_case: bool,
@@ -82,6 +85,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         base_class: args.base_class.clone(),
         operations: args.operations,
         merge_classes: args.merge_classes,
+        constant_defaults: args.constant_defaults,
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,
         formats: !args.no_formats,

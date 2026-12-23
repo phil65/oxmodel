@@ -119,6 +119,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--base-class my.pkg.Base` | `base_class=` | derive the models from this class |
 | `--operations` | `operations=True` | also generate the schemas written inline in request bodies and responses |
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
+| `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--no-descriptions` | `descriptions=False` | no docstrings and field descriptions |
 | `--no-formats` | `formats=False` | `str` for `date-time`, `uuid`, `uri`, ... |

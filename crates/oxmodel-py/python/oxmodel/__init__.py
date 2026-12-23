@@ -49,6 +49,7 @@ def generate(
     base_class: str | None = None,
     operations: bool = False,
     merge_classes: bool = False,
+    constant_defaults: bool = False,
     descriptions: bool = True,
     snake_case: bool = False,
     formats: bool = True,
@@ -66,6 +67,8 @@ def generate(
         operations: Whether to generate the schemas written inline in request bodies and
             responses too
         merge_classes: Whether inline objects that are the same share a class
+        constant_defaults: Whether required constants have their value as default, so that code
+            doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
         formats: Whether string formats (`date-time`, `uuid`, `uri`, ...) become Python types
@@ -97,6 +100,7 @@ def generate(
         base_class=base_class,
         operations=operations,
         merge_classes=merge_classes,
+        constant_defaults=constant_defaults,
         descriptions=descriptions,
         snake_case=snake_case,
         formats=formats,

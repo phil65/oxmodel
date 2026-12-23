@@ -33,6 +33,8 @@ pub struct Options {
     pub operations: bool,
     /// Use one class for inline objects that are the same.
     pub merge_classes: bool,
+    /// Give required constants (`const`, an `enum` of one value) their value as default.
+    pub constant_defaults: bool,
     /// Write descriptions as docstrings and `Field(description=...)`.
     pub descriptions: bool,
     /// Rename all fields to `snake_case` (with an alias for the name in the document).
@@ -53,6 +55,7 @@ impl Default for Options {
             base_class: None,
             operations: false,
             merge_classes: false,
+            constant_defaults: false,
             descriptions: true,
             snake_case: false,
             formats: true,

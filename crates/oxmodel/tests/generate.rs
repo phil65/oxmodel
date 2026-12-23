@@ -1109,3 +1109,31 @@ type D = Literal["auto"] | float
 "#,
     );
 }
+
+#[test]
+fn constants_with_defaults() {
+    let schemas = json!({
+        "Kind": {"const": "dog"},
+        "Cat": {"type": "object", "required": ["kind", "age"], "properties": {
+            "kind": {"const": "cat"}, "age": {"type": "integer"}, "note": {"const": "x"}}},
+        "Dog": {"type": "object", "required": ["kind"], "properties": {
+            "kind": {"$ref": "#/components/schemas/Kind"}}},
+        "Cow": {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "cow"}}},
+        "Pet": {"anyOf": [{"$ref": "#/components/schemas/Cat"}, {"$ref": "#/components/schemas/Cow"}]},
+    });
+    let options = Options {
+        constant_defaults: true,
+        ..Options::default()
+    };
+    let generated = run("3.1.0", &schemas, &options);
+    let code = definitions(&generated.code);
+    for line in [
+        r#"    kind: Literal["cat"] = "cat""#,
+        "    age: int\n",
+        r#"    note: Literal["x"] | None = None"#,
+        r#"    kind: Kind = "dog""#,
+        r#"type Pet = Annotated[Cat | Cow, Field(discriminator="kind")]"#,
+    ] {
+        assert!(code.contains(line), "{line}\n{code}");
+    }
+}

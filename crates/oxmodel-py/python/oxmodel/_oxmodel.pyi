@@ -9,6 +9,7 @@ def generate(
     base_class: str | None,
     operations: bool,
     merge_classes: bool,
+    constant_defaults: bool,
     descriptions: bool,
     snake_case: bool,
     formats: bool,
