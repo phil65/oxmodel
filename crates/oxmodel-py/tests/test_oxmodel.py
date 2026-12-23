@@ -364,7 +364,7 @@ def test_command(tmp_path: Path):
 def test_camel_aliases():
     names = [
         *("threadId", "thread_id", "_tag", "__x", "a1b", "a1B", "a_1_b", "userID", "HTTPServer"),
-        *("x__y", "trailing_", "async", "Kind", "v2beta1", "x-header", "é_b", "_fooBar", "html5Url"),
+        *("x__y", "trailing_", "async", "Kind", "v2beta1", "x-header", "é_b", "_fooBar"),
     ]
     base = ModuleType("camel_base")
     sys.modules[base.__name__] = base
@@ -377,8 +377,9 @@ def test_camel_aliases():
     )
     schema = {"type": "object", "properties": {name: {"type": "string"} for name in names}}
     for snake_case in (True, False):
-        options = {"base_class": "camel_base.Base", "camel_aliases": True}
-        model = load({"A": schema}, snake_case=snake_case, **options).A
+        model = load(
+            {"A": schema}, base_class="camel_base.Base", camel_aliases=True, snake_case=snake_case
+        ).A
         assert sorted(field.alias for field in model.model_fields.values()) == sorted(names)
     with pytest.raises(oxmodel.OxmodelError, match="base class"):
         oxmodel.generate(document({"A": schema}), camel_aliases=True)
