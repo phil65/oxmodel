@@ -1091,6 +1091,9 @@ fn numbers_next_to_boolean_literals() {
         "B": {"anyOf": [{"type": "number", "minimum": 0.5}, off]},
         "C": {"anyOf": [off, {"type": "integer"}]},
         "D": {"anyOf": [{"enum": ["auto"]}, {"type": "number"}]},
+        "Off": {"enum": [false]},
+        "E": {"anyOf": [{"$ref": "#/components/schemas/Off"}, {"type": "integer", "minimum": 9},
+                        {"type": "number", "maximum": 5}]},
     }));
     check(
         &code,
@@ -1106,6 +1109,15 @@ type B = (
 type C = int | Literal[False, "auto"]
 
 type D = Literal["auto"] | float
+
+type Off = Literal[False]
+
+type E = (
+    Annotated[int, Field(ge=9)]
+    | Annotated[int, Field(le=5)]
+    | Annotated[float, Field(le=5)]
+    | Off
+)
 "#,
     );
 }
@@ -1136,4 +1148,47 @@ fn constants_with_defaults() {
     ] {
         assert!(code.contains(line), "{line}\n{code}");
     }
+}
+
+#[test]
+fn operations_without_components() {
+    let json = |schema: Value| json!({"content": {"application/json": {"schema": schema}}});
+    let document = json!({
+        "openapi": "3.1.0",
+        "x-types": {"Pong": {"type": "object", "properties": {"ok": {"type": "boolean"}}}},
+        "paths": {
+            "/ping": {"get": {"operationId": "ping", "responses": {
+                "200": json(json!({"$ref": "#/x-types/Pong"})),
+                "400": json(json!({"$ref": "errors.yaml#/Bad"})),
+            }}},
+            "/now": {"get": {"operationId": "now", "responses": {"200": json(json!({"type": "integer"}))}}},
+        },
+    });
+    let options = Options {
+        operations: true,
+        ..Options::default()
+    };
+    let generated = schema(&document, &options);
+    assert!(
+        generated.code.contains("type NowResponse = int"),
+        "{}",
+        generated.code
+    );
+    assert!(
+        generated.code.contains("class XTypesPong(BaseModel)"),
+        "{}",
+        generated.code
+    );
+    let warnings: Vec<_> = generated.warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        warnings,
+        [r#"PingResponse400: external reference "errors.yaml#/Bad": accepts anything"#]
+    );
+    let swagger = json!({
+        "swagger": "2.0",
+        "parameters": {"Pet": {"in": "body", "name": "pet", "schema": {"type": "array", "items": {"type": "string"}}}},
+        "paths": {},
+    });
+    let code = schema(&swagger, &options).code;
+    assert!(code.contains("type PetBody = list[str]"), "{code}");
 }

@@ -21,8 +21,8 @@ pub fn finalize(module: &mut Module, options: &Options) {
         Ty::Named(id) if nullable[id.0] => ty.nullable(),
         ty => ty,
     });
-    map_types(module, |_, ty| match ty {
-        Ty::Union(union) => Ty::Union(separate_numbers(union)),
+    map_types(module, |module, ty| match ty {
+        Ty::Union(union) => Ty::Union(separate_numbers(module, union)),
         ty => ty,
     });
     break_alias_cycles(module);
@@ -65,37 +65,50 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
 
 /// For Python, `0 == False` and `1 == True`: Pydantic would read the integer 0 as `False` for
 /// `float | Literal[False]`. With `int` as a member of its own and literals last it doesn't.
-fn separate_numbers(mut union: Union) -> Union {
-    let is_literal = |ty: &Ty| matches!(ty, Ty::Literal(_));
-    let mixed = |ty: &Ty| matches!(ty, Ty::Literal(v) if v.iter().any(|v| !v.is_string()));
-    if !union.members.iter().any(mixed) {
-        return union;
-    }
-    let integer = |ty: &Ty| match ty {
-        Ty::Atom(Atom::Float) => Some(Ty::Atom(Atom::Int)),
-        Ty::Constrained(inner, constraints) if **inner == Ty::Atom(Atom::Float) => {
-            let mut constraints = constraints.clone();
-            constraints.retain_mut(|constraint| match constraint {
-                Constraint::Number(name, number) => integer_bound(name, number),
-                _ => true,
-            });
-            Some(Ty::Atom(Atom::Int).constrained(constraints))
-        }
+fn separate_numbers(module: &Module, mut union: Union) -> Union {
+    let literal = |ty: &Ty| match behind_aliases(module, ty) {
+        Ty::Literal(values) => Some(values.iter().any(|value| !value.is_string())),
         _ => None,
     };
-    let known = |ty: &Ty| match ty {
-        Ty::Constrained(inner, _) => **inner == Ty::Atom(Atom::Int),
-        ty => *ty == Ty::Atom(Atom::Int),
-    };
-    let place = union.members.iter().position(|ty| integer(ty).is_some());
-    if let Some(place) = place
-        && !union.members.iter().any(known)
-    {
-        let integer = integer(&union.members[place]).expect("just found");
-        union.members.insert(place, integer);
+    if !union.members.iter().any(|ty| literal(ty) == Some(true)) {
+        return union;
     }
-    union.members.sort_by_key(is_literal);
+    let mut members: Vec<Ty> = Vec::with_capacity(union.members.len() + 1);
+    for member in union.members {
+        let integer = match behind_aliases(module, &member) {
+            Ty::Atom(Atom::Float) => Some(Ty::Atom(Atom::Int)),
+            Ty::Constrained(inner, constraints) if **inner == Ty::Atom(Atom::Float) => {
+                let mut constraints = constraints.clone();
+                constraints.retain_mut(|constraint| match constraint {
+                    Constraint::Number(name, number) => integer_bound(name, number),
+                    _ => true,
+                });
+                Some(Ty::Atom(Atom::Int).constrained(constraints))
+            }
+            _ => None,
+        };
+        members.extend(integer.filter(|integer| !members.contains(integer)));
+        if !members.contains(&member) {
+            members.push(member);
+        }
+    }
+    members.sort_by_key(|ty| literal(ty).is_some());
+    union.members = members;
     union
+}
+
+/// The type that aliases without a type of their own stand for.
+fn behind_aliases<'a>(module: &'a Module, mut ty: &'a Ty) -> &'a Ty {
+    for _ in 0..=module.defs.len() {
+        match ty {
+            Ty::Named(id) => match &module.def(*id).body {
+                Body::Alias(target) => ty = target,
+                Body::Class(_) => return ty,
+            },
+            _ => return ty,
+        }
+    }
+    ty
 }
 
 /// Replace inline classes that are the same as another one. The shortest name stays, or that of
@@ -503,16 +516,6 @@ enum Fit {
 
 /// `kind: Literal["cat"]` → `kind: Literal["cat"] = "cat"`
 fn constant_defaults(module: &mut Module) {
-    fn constant(module: &Module, ty: &Ty, depth: usize) -> Option<Value> {
-        match ty {
-            Ty::Literal(values) if values.len() == 1 => Some(values[0].clone()),
-            Ty::Named(id) if depth < module.defs.len() => match &module.def(*id).body {
-                Body::Alias(target) => constant(module, target, depth + 1),
-                Body::Class(_) => None,
-            },
-            _ => None,
-        }
-    }
     let mut values = Vec::new();
     for (i, def) in module.defs.iter().enumerate() {
         for (j, field) in def
@@ -521,9 +524,10 @@ fn constant_defaults(module: &mut Module) {
             .flat_map(|c| c.fields.iter().enumerate())
         {
             if field.default == Default::Required
-                && let Some(value) = constant(module, &field.ty, 0)
+                && let Ty::Literal(options) = behind_aliases(module, &field.ty)
+                && let [value] = options.as_slice()
             {
-                values.push((i, j, value));
+                values.push((i, j, value.clone()));
             }
         }
     }

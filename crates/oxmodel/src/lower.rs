@@ -242,13 +242,19 @@ struct Lowerer<'a> {
 impl<'a> Lowerer<'a> {
     /// Add the named schemas and, last, the document's own.
     fn register(&mut self) -> Result<Vec<(String, DefId)>, Error> {
-        let mut schemas = self.document.schemas()?;
-        if self.options.operations {
-            let inline = crate::operations::inline_schemas(self.document).into_iter();
-            schemas.extend(inline.filter(|named| {
-                reference(named.schema).is_none() || !self.plain_ref(named.schema)
-            }));
-        }
+        let operations = if self.options.operations {
+            crate::operations::inline_schemas(self.document)
+        } else {
+            Vec::new()
+        };
+        let mut schemas = match self.document.schemas() {
+            Err(_) if !operations.is_empty() => Vec::new(),
+            schemas => schemas?,
+        };
+        let (inline, references): (Vec<_>, Vec<_>) = operations
+            .into_iter()
+            .partition(|named| reference(named.schema).is_none() || !self.plain_ref(named.schema));
+        schemas.extend(inline);
         let mut names = vec![None; schemas.len()];
         if let Some(name) = &self.options.class_name {
             self.check_class_name(name)?;
@@ -280,6 +286,12 @@ impl<'a> Lowerer<'a> {
             let id = self.add_slot(Some(named.schema), name.expect("named above"));
             self.by_ref.insert(named.pointer, id);
             ids.push((named.key, id));
+        }
+        // What operations only refer to is usually there already.
+        for named in references {
+            self.path = vec![TypeNames::candidate(&named.name)];
+            reference(named.schema).map(|target| self.resolve(target));
+            self.path.clear();
         }
         // Or the document is only a reference to one of its definitions.
         if self.document.is_schema

@@ -25,9 +25,18 @@ pub fn inline_schemas(document: &Document) -> Vec<Named<'_>> {
             }
         }
     }
+    let parent = "#/parameters";
+    for (key, parameter) in entries(document, parent) {
+        if is_body(parameter) {
+            let name = format!("{key} Body");
+            let name = if key.ends_with("Body") { key } else { &name };
+            contents(parameter, &pointer(parent, key), name, &mut found);
+        }
+    }
     for parent in ["#/paths", "#/webhooks"] {
         for (path, item) in entries(document, parent) {
             let item_pointer = pointer(parent, path);
+            parameters(item, &item_pointer, path, &mut found);
             for method in METHODS {
                 let Some(operation) = item.get(method) else {
                     continue;
@@ -50,14 +59,7 @@ fn operation<'a>(operation: &'a Value, at: &str, id: &str, found: &mut Vec<Named
             found,
         );
     }
-    // Swagger 2.0
-    let parameters = operation.get("parameters").and_then(Value::as_array);
-    for (i, parameter) in parameters.into_iter().flatten().enumerate() {
-        if parameter.get("in").is_some_and(|place| place == "body") {
-            let at = pointer(&pointer(at, "parameters"), &i.to_string());
-            contents(parameter, &at, &format!("{id} Body"), found);
-        }
-    }
+    parameters(operation, at, id, found);
     let Some(responses) = operation.get("responses").and_then(Value::as_object) else {
         return;
     };
@@ -72,6 +74,21 @@ fn operation<'a>(operation: &'a Value, at: &str, id: &str, found: &mut Vec<Named
         let at = pointer(&pointer(at, "responses"), status);
         contents(response, &at, &name, found);
     }
+}
+
+/// Swagger 2.0 has the body among the parameters.
+fn parameters<'a>(holder: &'a Value, at: &str, id: &str, found: &mut Vec<Named<'a>>) {
+    let parameters = holder.get("parameters").and_then(Value::as_array);
+    for (i, parameter) in parameters.into_iter().flatten().enumerate() {
+        if is_body(parameter) {
+            let at = pointer(&pointer(at, "parameters"), &i.to_string());
+            contents(parameter, &at, &format!("{id} Body"), found);
+        }
+    }
+}
+
+fn is_body(parameter: &Value) -> bool {
+    parameter.get("in").is_some_and(|place| place == "body")
 }
 
 /// The schemas of a body or response, one for each kind of content that has fields.

@@ -318,7 +318,7 @@ def check(
         if "#" in generated.names:
             schemas["#"], pointers["#"] = document, "#"
     else:
-        schemas = root.get("schemas") or document["definitions"]
+        schemas = root.get("schemas") or document.get("definitions", {})
     old = not plain and str(document.get("openapi", "2")).startswith(("2", "3.0"))
     # The schemas of operations have their pointer as name.
     places = [name for name in generated.names if name.startswith("#/") and name not in schemas]
