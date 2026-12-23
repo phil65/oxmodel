@@ -1335,7 +1335,7 @@ fn classes_without_fields() {
             "Some": {"type": "object", "minProperties": 1},
             "Holder": {"type": "object", "properties": {"data": {"type": "object", "properties": {}}}},
         })),
-        "
+        r#"
 class Empty(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -1353,7 +1353,7 @@ type Some = Annotated[dict[str, Any], Field(min_length=1)]
 
 class Holder(BaseModel):
     data: dict[str, Any] | None = None
-",
+"#,
     );
 }
 
