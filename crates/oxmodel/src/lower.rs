@@ -191,6 +191,8 @@ struct Shape<'a> {
     props: IndexMap<&'a str, Vec<&'a Value>>,
     required: IndexSet<&'a str>,
     extra: ExtraSchema<'a>,
+    /// How many properties there may be.
+    count: Vec<Constraint>,
 }
 
 #[derive(Clone, Copy)]
@@ -214,11 +216,10 @@ impl Shape<'_> {
             && self.required.is_empty()
             && matches!(self.extra, ExtraSchema::Unspecified)
             && own.iter().any(|schema| schema.get("properties").is_some())
-            && !own.iter().any(|schema| {
-                ["minProperties", "maxProperties", "patternProperties"]
-                    .iter()
-                    .any(|key| schema.get(key).is_some())
-            })
+            && self.count.is_empty()
+            && !own
+                .iter()
+                .any(|schema| schema.get("patternProperties").is_some())
     }
 }
 
@@ -277,7 +278,7 @@ impl<'a> Lowerer<'a> {
             self.check_class_name(name)?;
         }
         let root = self.document.root();
-        let own = self.document.is_schema && self.root_is_definition(schemas.is_empty());
+        let own = self.document.is_schema && self.root_is_definition(&schemas);
         if own {
             schemas.push(Named {
                 key: ROOT.into(),
@@ -335,7 +336,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Whether the document's own schema is more than a container or a reference.
-    fn root_is_definition(&self, only: bool) -> bool {
+    fn root_is_definition(&self, schemas: &[Named<'a>]) -> bool {
         let root = self.document.root();
         let container = root.as_object().is_some_and(|map| {
             map.iter()
@@ -346,10 +347,16 @@ impl<'a> Lowerer<'a> {
         let alias = local && self.plain_ref(root);
         // Asking for the name the definition has anyway is no reason for a second one.
         let named = self.options.class_name.as_ref().is_some_and(|name| {
-            let target = reference(root).and_then(|r| r.rsplit('/').next());
-            !(alias && target.is_some_and(|target| TypeNames::candidate(target) == *name))
+            let target = reference(root).map(normalize_ref);
+            let mut called = schemas
+                .iter()
+                .filter(|named| TypeNames::candidate(&named.name) == *name);
+            let same = called
+                .next()
+                .is_some_and(|named| Some(&*named.pointer) == target.as_deref());
+            !(alias && same && called.next().is_none())
         });
-        only || named || !(container || alias)
+        schemas.is_empty() || named || !(container || alias)
     }
 
     /// What to call the document's own schema.
@@ -932,7 +939,25 @@ impl<'a> Lowerer<'a> {
         let mut props: IndexMap<&str, Vec<&Value>> = IndexMap::new();
         let mut required = IndexSet::new();
         let mut extra = ExtraSchema::Unspecified;
+        let mut count: Vec<Constraint> = Vec::new();
         for schema in schemas {
+            for limit in length(schema, "minProperties", "maxProperties") {
+                let known = count.iter_mut().find_map(|known| match (known, &limit) {
+                    (Constraint::Length(known, value), Constraint::Length(name, _))
+                        if known == name =>
+                    {
+                        Some(value)
+                    }
+                    _ => None,
+                });
+                match (known, &limit) {
+                    (Some(value), Constraint::Length("min_length", own)) => {
+                        *value = (*value).max(*own);
+                    }
+                    (Some(value), Constraint::Length(_, own)) => *value = (*value).min(*own),
+                    _ => count.push(limit),
+                }
+            }
             if let Some(own) = schema.get("properties").and_then(Value::as_object) {
                 for (name, property) in own {
                     let known = props.entry(name).or_default();
@@ -969,6 +994,7 @@ impl<'a> Lowerer<'a> {
             props,
             required,
             extra,
+            count,
         }
     }
 
@@ -1071,13 +1097,11 @@ impl<'a> Lowerer<'a> {
                     ExtraSchema::Typed(schema) => self.lower_inner(schema, target, "Value", "{}"),
                     _ => Ty::ANY,
                 };
-                return value
-                    .dict()
-                    .constrained(length(whole, "minProperties", "maxProperties"));
+                return value.dict().constrained(shape.count);
             }
             ObjectPlan::Class { base, shape } => (base, shape),
         };
-        if whole.get("minProperties").is_some() || whole.get("maxProperties").is_some() {
+        if !shape.count.is_empty() {
             self.warn("the number of properties is not checked");
         }
         let class = Class {
@@ -1176,6 +1200,13 @@ impl<'a> Lowerer<'a> {
             } else {
                 ty
             }
+        };
+        // "Never set": the field can only be left out.
+        let ty = match ty {
+            Ty::Constrained(_, constraints) if !required && impossible(&constraints) => {
+                Ty::Atom(Atom::None)
+            }
+            ty => ty,
         };
         let last = |key: &str| schemas.iter().rev().find_map(|schema| schema.get(key));
         let default = match last("default") {
@@ -1360,18 +1391,12 @@ impl<'a> Lowerer<'a> {
             }
             return Ty::Atom(atom);
         }
-        if impossible(&constraints) {
-            return Ty::Atom(Atom::None);
-        }
         Ty::Atom(atom).constrained(constraints)
     }
 
     fn lower_array(&mut self, schema: &'a Value, target: &Target) -> Ty {
         let mut constraints = length(schema, "minItems", "maxItems");
-        if impossible(&constraints) {
-            return Ty::Atom(Atom::None);
-        }
-        let (prefix, rest) = items(schema);
+        let (mut prefix, rest) = items(schema);
         if !prefix.is_empty() {
             let exact = rest == Some(&Value::Bool(false))
                 || schema.get("maxItems").and_then(Value::as_u64) == Some(prefix.len() as u64);
@@ -1383,18 +1408,26 @@ impl<'a> Lowerer<'a> {
                 });
                 return Ty::Tuple(items.collect());
             }
+            let max = constraints.iter().find_map(|constraint| match constraint {
+                Constraint::Length("max_length", max) => usize::try_from(*max).ok(),
+                _ => None,
+            });
+            let closed = rest == Some(&Value::Bool(false));
+            if closed && max.is_none_or(|max| max > prefix.len()) {
+                constraints.retain(|c| !matches!(c, Constraint::Length("max_length", _)));
+                constraints.push(Constraint::Length("max_length", prefix.len() as u64));
+            }
+            let more = !closed && max.is_none_or(|max| max > prefix.len());
+            prefix = &prefix[..max.map_or(prefix.len(), |max| max.min(prefix.len()))];
             let mut types: Vec<Ty> = Vec::new();
             for (i, item) in prefix.iter().enumerate() {
                 let name = format!("Item{}", i + 1);
                 types.push(self.lower_inner(item, target, &name, &format!("[{i}]")));
             }
-            match rest {
-                _ if exact => {}
-                Some(rest) => types.push(self.lower_inner(rest, target, "Item", "[]")),
-                None => types.push(Ty::ANY),
-            }
-            if rest == Some(&Value::Bool(false)) && schema.get("maxItems").is_none() {
-                constraints.push(Constraint::Length("max_length", prefix.len() as u64));
+            if more {
+                types.push(
+                    rest.map_or(Ty::ANY, |rest| self.lower_inner(rest, target, "Item", "[]")),
+                );
             }
             if types.iter().any(|ty| *ty != types[0]) {
                 self.warn(

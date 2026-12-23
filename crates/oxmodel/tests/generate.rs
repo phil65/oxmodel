@@ -1202,6 +1202,8 @@ fn arrays_with_typed_first_items() {
         "Mixed": {"type": "array", "prefixItems": [item, {"type": "integer"}], "items": {"type": "boolean"}},
         "UpTo": {"type": "array", "prefixItems": [item, item], "items": false},
         "Open": {"type": "array", "prefixItems": [item]},
+        "Capped": {"type": "array", "prefixItems": [item, item], "items": false, "maxItems": 5},
+        "First": {"type": "array", "prefixItems": [item, {"type": "integer"}], "maxItems": 1},
     });
     check(
         &body(&schemas),
@@ -1215,6 +1217,10 @@ type Mixed = list[Name | int | bool]
 type UpTo = Annotated[list[Name], Field(max_length=2)]
 
 type Open = list[Any]
+
+type Capped = Annotated[list[Name], Field(max_length=2)]
+
+type First = Annotated[list[Name], Field(max_length=1)]
 ",
     );
     let message = "which item is where in `prefixItems` without a fixed length is not checked";
@@ -1230,11 +1236,13 @@ fn lengths_that_no_value_has() {
         &body(&json!({"Request": {"type": "object", "properties": {
             "stream": {"type": "string", "minLength": 1, "maxLength": 0},
             "tools": {"type": "array", "items": {"type": "object"}, "minItems": 2, "maxItems": 1},
+            "modes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 0}},
         }}})),
         "
 class Request(BaseModel):
     stream: None = None
     tools: None = None
+    modes: list[Annotated[str, Field(min_length=1, max_length=0)]] | None = None
 ",
     );
 }
@@ -1309,6 +1317,8 @@ fn classes_without_fields() {
             "Empty": {"type": "object", "properties": {}, "title": "Empty"},
             "Child": {"allOf": [{"$ref": "#/components/schemas/Empty"}], "properties": {"x": {"type": "integer"}}},
             "Counted": {"type": "object", "properties": {}, "minProperties": 1},
+            "Part": {"allOf": [{"$ref": "#/components/schemas/Some"}], "properties": {}},
+            "Some": {"type": "object", "minProperties": 1},
             "Holder": {"type": "object", "properties": {"data": {"type": "object", "properties": {}}}},
         })),
         "
@@ -1321,6 +1331,10 @@ class Child(Empty):
 
 
 type Counted = Annotated[dict[str, Any], Field(min_length=1)]
+
+type Part = Annotated[dict[str, Any], Field(min_length=1)]
+
+type Some = Annotated[dict[str, Any], Field(min_length=1)]
 
 
 class Holder(BaseModel):
@@ -1346,6 +1360,14 @@ class Node(BaseModel):
     let same = schema(&document, &options("Node"));
     check(&definitions(&same.code), node);
     assert!(same.names.contains(&("#".into(), "Node".into())));
+    let mut twice = document.clone();
+    twice["$defs"]["-Node"] = json!({"type": "string"});
+    let twice = schema(&twice, &options("Node"));
+    assert!(
+        twice.code.contains("\ntype Node = Node2\n"),
+        "{}",
+        twice.code
+    );
     let other = schema(&document, &options("Tree"));
     check(
         &definitions(&other.code),
