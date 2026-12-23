@@ -1337,7 +1337,7 @@ fn classes_without_fields() {
         })),
         "
 class Empty(BaseModel):
-    pass
+    model_config = ConfigDict(extra="allow")
 
 
 class Child(Empty):

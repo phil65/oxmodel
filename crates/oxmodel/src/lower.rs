@@ -842,9 +842,11 @@ impl<'a> Lowerer<'a> {
             }
             (true, false) => {
                 let plan = match self.plan_object(parts, &expanded) {
-                    ObjectPlan::Dict(shape)
+                    ObjectPlan::Dict(mut shape)
                         if matches!(target, Target::Def(_)) && shape.has_no_properties(&own) =>
                     {
+                        // Without any field, what is in it would be lost.
+                        shape.extra = ExtraSchema::Allow;
                         ObjectPlan::Class { base: None, shape }
                     }
                     plan => plan,
