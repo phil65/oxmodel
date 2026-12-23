@@ -206,6 +206,20 @@ impl Shape<'_> {
     fn is_class(&self) -> bool {
         !self.props.is_empty() || matches!(self.extra, ExtraSchema::Forbid)
     }
+
+    /// `properties: {}` and nothing else: with a name of its own, that is a class without fields
+    /// (Pydantic writes them like this). Inline it usually means any object.
+    fn has_no_properties(&self, own: &[&Value]) -> bool {
+        self.props.is_empty()
+            && self.required.is_empty()
+            && matches!(self.extra, ExtraSchema::Unspecified)
+            && own.iter().any(|schema| schema.get("properties").is_some())
+            && !own.iter().any(|schema| {
+                ["minProperties", "maxProperties", "patternProperties"]
+                    .iter()
+                    .any(|key| schema.get(key).is_some())
+            })
+    }
 }
 
 /// How several object parts become a type.
@@ -329,7 +343,13 @@ impl<'a> Lowerer<'a> {
         });
         let local =
             reference(root).is_some_and(|r| r != ROOT && self.document.resolve(r).is_some());
-        only || self.options.class_name.is_some() || !(container || (local && self.plain_ref(root)))
+        let alias = local && self.plain_ref(root);
+        // Asking for the name the definition has anyway is no reason for a second one.
+        let named = self.options.class_name.as_ref().is_some_and(|name| {
+            let target = reference(root).and_then(|r| r.rsplit('/').next());
+            !(alias && target.is_some_and(|target| TypeNames::candidate(target) == *name))
+        });
+        only || named || !(container || alias)
     }
 
     /// What to call the document's own schema.
@@ -814,7 +834,14 @@ impl<'a> Lowerer<'a> {
                 Ty::ANY
             }
             (true, false) => {
-                let plan = self.plan_object(parts, &expanded);
+                let plan = match self.plan_object(parts, &expanded) {
+                    ObjectPlan::Dict(shape)
+                        if matches!(target, Target::Def(_)) && shape.has_no_properties(&own) =>
+                    {
+                        ObjectPlan::Class { base: None, shape }
+                    }
+                    plan => plan,
+                };
                 self.lower_object(plan, whole, target, key)
             }
             (false, _) => {

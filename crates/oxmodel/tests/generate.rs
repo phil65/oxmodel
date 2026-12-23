@@ -1301,3 +1301,54 @@ class Input(Base):
     let result = generate(document.to_string().as_bytes(), &options);
     assert!(matches!(result, Err(Error::CamelAliases)));
 }
+
+#[test]
+fn classes_without_fields() {
+    check(
+        &body(&json!({
+            "Empty": {"type": "object", "properties": {}, "title": "Empty"},
+            "Child": {"allOf": [{"$ref": "#/components/schemas/Empty"}], "properties": {"x": {"type": "integer"}}},
+            "Counted": {"type": "object", "properties": {}, "minProperties": 1},
+            "Holder": {"type": "object", "properties": {"data": {"type": "object", "properties": {}}}},
+        })),
+        "
+class Empty(BaseModel):
+    pass
+
+
+class Child(Empty):
+    x: int | None = None
+
+
+type Counted = Annotated[dict[str, Any], Field(min_length=1)]
+
+
+class Holder(BaseModel):
+    data: dict[str, Any] | None = None
+",
+    );
+}
+
+#[test]
+fn a_class_name_the_definition_has_already() {
+    let document = json!({
+        "$ref": "#/$defs/Node",
+        "$defs": {"Node": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Node"}}}},
+    });
+    let options = |name: &str| Options {
+        class_name: Some(name.into()),
+        ..Options::default()
+    };
+    let node = "
+class Node(BaseModel):
+    next: Node | None = None
+";
+    let same = schema(&document, &options("Node"));
+    check(&definitions(&same.code), node);
+    assert!(same.names.contains(&("#".into(), "Node".into())));
+    let other = schema(&document, &options("Tree"));
+    check(
+        &definitions(&other.code),
+        &format!("{node}\n\ntype Tree = Node\n"),
+    );
+}
