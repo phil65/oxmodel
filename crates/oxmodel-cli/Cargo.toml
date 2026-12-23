@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-oxmodel = { version = "0.1.0", path = "../oxmodel" }
+oxmodel = { version = "0.2.0", path = "../oxmodel" }
 
 [dev-dependencies]
 tempfile.workspace = true
