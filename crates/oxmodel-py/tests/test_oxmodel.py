@@ -633,3 +633,38 @@ def test_load_all():
     assert TypeAdapter(types["pet-kind"]).validate_python("dog") == "dog"
     with pytest.raises(ValidationError):
         types["Pet"](kind="cow")
+
+
+@pytest.mark.parametrize(
+    ("fmt", "text"),
+    [
+        ("date-time", "1700000000"),
+        ("duration", "12:30"),
+        ("date", "0"),
+        ("decimal", " 1 "),
+        ("byte", "1.2.3.4"),
+        ("ipv6", "0000::1"),
+    ],
+)
+def test_union_with_string_keeps_plain_strings(fmt: str, text: str):
+    schema = {
+        "title": "M",
+        "type": "object",
+        "properties": {"v": {"anyOf": [{"type": "string", "format": fmt}, {"type": "string"}]}},
+    }
+    generated = oxmodel.generate(schema)
+    assert generated.warnings == []
+    model = generated.load()["#"]
+    expected = json.dumps({"v": text}, separators=(",", ":"))
+    assert model.model_validate_json(expected).model_dump_json() == expected
+    assert model.model_validate({"v": text}).model_dump_json() == expected
+
+
+def test_union_of_decimal_and_number_keeps_json_integers():
+    schema = {
+        "title": "M",
+        "anyOf": [{"type": "string", "format": "decimal"}, {"type": "number"}],
+    }
+    adapter = TypeAdapter(oxmodel.generate(schema).load()["#"])
+    assert adapter.dump_json(adapter.validate_json("0")) == b"0.0"
+    assert adapter.dump_json(adapter.validate_json('"1.5"')) == b'"1.5"'
