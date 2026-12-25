@@ -416,16 +416,147 @@ pub fn percent_decode(token: &str) -> Cow<'_, str> {
     String::from_utf8(out).map_or(Cow::Borrowed(token), Cow::Owned)
 }
 
-/// Read JSON or YAML.
+/// Read JSON or YAML. JSON may have comments and trailing commas.
 pub fn parse_value(source: &[u8]) -> Result<Value, Error> {
     let text = std::str::from_utf8(source)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if text.trim_start().starts_with('{') {
-        // YAML can start like this, too: `{a: 1}`
-        serde_json::from_str(text).or_else(|e| parse_yaml(text).map_err(|_| Error::Json(e)))
-    } else {
-        parse_yaml(text)
+    let Some(content) = after_comments(text).strip_prefix('{') else {
+        return parse_yaml(text);
+    };
+    let error = match serde_json::from_str(text) {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    // A quoted key means JSON. YAML would take its mistakes for text: `flase`, `None`, `// this`
+    if after_comments(content).starts_with(['"', '\'']) {
+        return Ok(serde_json::from_str(&without_comments(text))?);
     }
+    // YAML can start like this, too: `{a: 1}`
+    if let Some(line) = line_of_slash_comment(text) {
+        return Err(Error::Yaml(format!(
+            "line {line}: `//` and `/*` start no comment in YAML, use `#` or quotes"
+        )));
+    }
+    parse_yaml(text).map_err(|_| Error::Json(error))
+}
+
+/// What comes after space and comments at the start of `text`.
+fn after_comments(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(end) = end_of_comment(rest, 0) {
+        rest = rest[end..].trim_start();
+    }
+    rest
+}
+
+/// JSON with spaces instead of comments and trailing commas, so that errors still have the
+/// right line and column.
+fn without_comments(text: &str) -> String {
+    let mut out = text.as_bytes().to_vec();
+    // The last comma, if it follows a value and nothing but space and comments came after it
+    let mut comma = None;
+    let mut last = b'{';
+    let mut i = 0;
+    while let Some(&byte) = text.as_bytes().get(i) {
+        if let Some(end) = end_of_comment(text, i) {
+            for byte in &mut out[i..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            i = end;
+            continue;
+        }
+        if !byte.is_ascii_whitespace() {
+            if let (b'}' | b']', Some(comma)) = (byte, comma) {
+                out[comma] = b' ';
+            }
+            comma = (byte == b',' && !b"{[,:".contains(&last)).then_some(i);
+            last = byte;
+        }
+        i = if byte == b'"' {
+            end_of_string(text, i)
+        } else {
+            i + 1
+        };
+    }
+    String::from_utf8(out).expect("only whole comments are replaced")
+}
+
+/// Line of the first `//` or `/*` in YAML in flow style (`{a: 1}`) that somebody took for a
+/// comment: it is where a key or value starts, or after one word (`{a: 1 // b`). Not in quotes,
+/// a `#` comment, a longer text or a word (`https://`).
+fn line_of_slash_comment(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    // How many words the current key or value has so far
+    let mut words = 0;
+    let mut in_word = false;
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let mut end = i + 1;
+        if b"{}[],".contains(&byte) {
+            (words, in_word) = (0, false);
+        } else if byte.is_ascii_whitespace() {
+            in_word = false;
+        } else if in_word {
+            if byte == b':' && bytes.get(end).is_none_or(u8::is_ascii_whitespace) {
+                words = 0;
+            }
+        } else if let Some(comment) = end_of_comment(text, i) {
+            let comment_text = &text[i..comment];
+            let open = comment_text.starts_with("/*") && !comment_text.ends_with("*/");
+            // `//: a note` is a key that JSON has for comments
+            let is_key = comment_text.starts_with("//:");
+            if byte == b'/' && !is_key && (words == 0 || (words == 1 && !open)) {
+                return Some(text[..i].matches('\n').count() + 1);
+            }
+            if byte == b'#' {
+                end = comment;
+            }
+        } else if words == 0 && matches!(byte, b'"' | b'\'') {
+            end = end_of_string(text, i);
+            // `"a":b`
+            if bytes.get(end) == Some(&b':') {
+                end += 1;
+            } else {
+                words = 1;
+            }
+        } else {
+            words += usize::from(byte != b':');
+            in_word = true;
+        }
+        i = end;
+    }
+    None
+}
+
+/// The place after the comment at `start`, if there is one: `//`, `/* */` or `#`.
+fn end_of_comment(text: &str, start: usize) -> Option<usize> {
+    let rest = &text.as_bytes()[start..];
+    let end = if rest.starts_with(b"//") || rest.starts_with(b"#") {
+        rest.iter().position(|byte| *byte == b'\n')
+    } else if rest.starts_with(b"/*") {
+        let end = rest[2..].windows(2).position(|two| two == b"*/");
+        end.map(|length| length + 4)
+    } else {
+        return None;
+    };
+    Some(end.map_or(text.len(), |length| start + length))
+}
+
+/// The place after the string at `start`. In single quotes, YAML has no `\`.
+fn end_of_string(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() && bytes[i] != quote {
+        i += if bytes[i] == b'\\' && quote == b'"' {
+            2
+        } else {
+            1
+        };
+    }
+    (i + 1).min(bytes.len())
 }
 
 fn parse_yaml(text: &str) -> Result<Value, Error> {
@@ -563,15 +694,84 @@ mod tests {
 
     #[test]
     fn yaml_can_start_like_json() {
-        let value = serde_json::json!({"type": "object", "enum": [1, "b"]});
+        let value = serde_json::json!({"type": "object", "enum": [1, "b", "https://a/*"]});
         for source in [
-            "{type: object, enum: [1, b]}",
-            "{\"type\": \"object\", # a comment\n\"enum\": [1, \"b\",],}",
+            "{type: object, enum: [1, b, https://a/*]}",
+            "# x\n{ # it's // no comment\ntype: 'object', enum: [1, \"b\", 'https://a/*',],}",
         ] {
             assert_eq!(parse_value(source.as_bytes()).unwrap(), value, "{source}");
         }
-        let error = parse_value(b"{\"type\": \"object\"").unwrap_err();
-        assert!(matches!(error, Error::Json(_)), "{error}");
+        let texts =
+            parse_value(b"{//: x, a: b c // d, e: if it's /* f */ g, h: [i /* j]}").unwrap();
+        assert_eq!(
+            texts,
+            serde_json::json!({"//": "x", "a": "b c // d", "e": "if it's /* f */ g", "h": ["i /* j"]})
+        );
+        for source in ["{type: object", "{{ a }}: b"] {
+            let error = parse_value(source.as_bytes()).unwrap_err();
+            assert!(matches!(error, Error::Json(_)), "{error}");
+        }
+        for source in [
+            "{type: object,\n// a\nenum: [1]}",
+            "{'a':'// b', c: {d: 'e'},\n f: 1 /* a */}",
+            "// a\n{type: object}",
+        ] {
+            let source = source.replacen("'a'", "a", 1);
+            let error = parse_value(source.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("start no comment in YAML"), "{error}");
+            assert_eq!(
+                error.contains("line 1:"),
+                source.starts_with("//"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_with_comments() {
+        let value = serde_json::json!({
+            "//": "/* text */", "type": "object", "enum": ["a,]", "b\\", "\"#"], "é": 1.5,
+        });
+        for source in [
+            r##"{"//": "/* text */", "type": "object", "enum": ["a,]", "b\\", "\"#"], "é": 1.5}"##,
+            r##"// é "
+                /* { */ # x
+                { /* é
+                  " */ "//": "/* text */", // "a": 1
+                  "type": /**/ "object", # it's
+                  "enum": ["a,]", "b\\", "\"#", // c
+                  ],
+                  "é": 1.5, /* d */ } // e"##,
+        ] {
+            assert_eq!(parse_value(source.as_bytes()).unwrap(), value, "{source}");
+        }
+    }
+
+    /// YAML reads them, but as other values than JSON would have.
+    #[test]
+    fn mistakes_in_json_are_errors() {
+        for (source, place) in [
+            ("{\"a\": flase}", "line 1 column 8"),
+            ("{\"a\": 1,\n // b\n \"c\": None}", "line 3 column 7"),
+            ("{\"a\": /* é */ tru}", "line 1 column 19"),
+            ("{\"a\": 1, b: 2}", "line 1 column 10"),
+            ("{\"a\": 'b'}", "line 1 column 7"),
+            ("{'a': None}", "line 1 column 2"),
+            ("{\"a\": 01}", "line 1 column 8"),
+            ("{\"a\": NaN}", "line 1 column 7"),
+            ("{\"a\": \"b\tc\"}", "line 1 column 9"),
+            ("{\"a\": 1} b", "line 1 column 10"),
+            ("{\"a\": [1,,]}", "line 1 column 10"),
+            ("{\"a\": [,]}", "line 1 column 8"),
+            ("{\"a\":,}", "line 1 column 6"),
+            ("{\"a\": 1 \"b\": 2}", "line 1 column 9"),
+            ("{\"a\": 1 /* }", "line 1 column 12"),
+            ("{\"a\": \"b\\", "line 1 column 9"),
+        ] {
+            let error = parse_value(source.as_bytes()).unwrap_err();
+            assert!(matches!(error, Error::Json(_)), "{source}: {error}");
+            assert!(error.to_string().ends_with(place), "{source}: {error}");
+        }
     }
 
     #[test]
