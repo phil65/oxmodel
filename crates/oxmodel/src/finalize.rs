@@ -84,8 +84,10 @@ fn separate_numbers(module: &Module, mut union: Union) -> Union {
     let mut members: Vec<Ty> = Vec::with_capacity(union.members.len() + 1);
     for member in union.members {
         let integer = match behind_aliases(module, &member) {
-            Ty::Atom(Atom::Float) => Some(Ty::Atom(Atom::Int)),
-            Ty::Constrained(inner, constraints) if **inner == Ty::Atom(Atom::Float) => {
+            Ty::Atom(Atom::Float | Atom::NumberDecimal) => Some(Ty::Atom(Atom::Int)),
+            Ty::Constrained(inner, constraints)
+                if matches!(**inner, Ty::Atom(Atom::Float | Atom::NumberDecimal)) =>
+            {
                 let mut constraints = constraints.clone();
                 constraints.retain_mut(|constraint| match constraint {
                     Constraint::Number(name, number) => integer_bound(name, number),
@@ -355,6 +357,8 @@ fn families(module: &Module) -> Vec<Family> {
             read.insert(name.into());
             if name == "dict" {
                 read.insert("str".into());
+            } else if matches!(ty, Ty::Atom(Atom::NumberDecimal)) {
+                read.extend(["PlainSerializer".into(), "float".into()]);
             }
         });
         if matches!(class.extra, Extra::Typed(_)) {
@@ -578,6 +582,13 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             Atom::Int => plain(value.is_i64() || value.is_u64()),
             Atom::Float => plain(value.is_number()),
             Atom::Str => plain(value.is_string()),
+            Atom::NumberDecimal => {
+                if value.is_number() {
+                    Fit::Validated
+                } else {
+                    Fit::No
+                }
+            }
             Atom::Decimal if value.is_number() => Fit::Validated,
             // An invalid date or URL would make every instance fail.
             Atom::Url
