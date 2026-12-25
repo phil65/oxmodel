@@ -690,6 +690,7 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
 
 fn satisfies(constraint: &Constraint, value: &Value) -> bool {
     match constraint {
+        Constraint::Number("multiple_of", step) => is_multiple(value, step),
         Constraint::Number(name, limit) => {
             let (Some(value), Some(limit)) = (value.as_f64(), limit.as_f64()) else {
                 return true;
@@ -698,8 +699,7 @@ fn satisfies(constraint: &Constraint, value: &Value) -> bool {
                 "ge" => value >= limit,
                 "gt" => value > limit,
                 "le" => value <= limit,
-                "lt" => value < limit,
-                _ => (value / limit).fract() == 0.0,
+                _ => value < limit,
             }
         }
         Constraint::Length(name, limit) => {
@@ -722,6 +722,19 @@ fn satisfies(constraint: &Constraint, value: &Value) -> bool {
             fancy_regex::Regex::new(pattern).is_ok_and(|p| p.is_match(text).unwrap_or(false))
         }
     }
+}
+
+/// With a tolerance for fractions, the same as Pydantic's: 19.99 / 0.01 is no whole number.
+fn is_multiple(value: &Value, step: &serde_json::Number) -> bool {
+    if let (Some(value), Some(step)) = (value.as_i64(), step.as_i64()) {
+        return value.checked_rem(step) == Some(0);
+    }
+    let (Some(value), Some(step)) = (value.as_f64(), step.as_f64()) else {
+        return true;
+    };
+    let rest = (value % step).abs();
+    let tolerance = value.abs() / 1e9;
+    rest <= tolerance || (rest - step).abs() <= tolerance
 }
 
 /// A rough check, strict enough that Pydantic accepts what passes.
@@ -777,6 +790,27 @@ mod tests {
         ] {
             assert!(engine(pattern) == expected, "{pattern}");
         }
+    }
+
+    #[test]
+    fn multiples() {
+        let number = |value: f64| serde_json::Number::from_f64(value).unwrap();
+        for (value, step, expected) in [
+            (19.99, 0.01, true),
+            (0.07, 0.01, true),
+            (0.3, 0.1, true),
+            (-0.3, 0.1, true),
+            (2.5, 0.01, true),
+            (0.0, 0.1, true),
+            (19.995, 0.01, false),
+            (0.35, 0.1, false),
+        ] {
+            let result = is_multiple(&number(value).into(), &number(step));
+            assert_eq!(result, expected, "{value} {step}");
+        }
+        assert!(is_multiple(&10_000_000_000_i64.into(), &2.into()));
+        assert!(!is_multiple(&10_000_000_001_i64.into(), &2.into()));
+        assert!(!is_multiple(&1.into(), &0.into()));
     }
 
     #[test]

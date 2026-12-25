@@ -528,6 +528,22 @@ def test_types_module():
     assert oxmodel.generate(document(schemas)).types is None
 
 
+def test_defaults_that_are_multiples():
+    steps = {19.99: 0.01, 0.07: 0.01, 0.3: 0.1, -2.5: 0.5, 12: 0.1}
+    schema = {
+        "title": "M",
+        "properties": {
+            f"v{i}": {"type": "number", "multipleOf": step, "default": default}
+            for i, (default, step) in enumerate(steps.items())
+        },
+    }
+    generated = oxmodel.generate(schema)
+    assert generated.warnings == []
+    values = generated.load()["#"]().model_dump()
+    assert list(values.values()) == list(steps)
+    assert generated.load()["#"](**values).model_dump() == values
+
+
 def test_load():
     class Base(BaseModel):
         def hello(self) -> str:
