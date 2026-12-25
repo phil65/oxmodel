@@ -666,3 +666,24 @@ def test_number_decimal_round_trips_as_number():
     assert plain.load()["#"].model_validate_json('{"v": 1.5}').model_dump_json() == (
         '{"v":1.5,"bounded":1.5,"text":null,"flag":null}'
     )
+
+
+@pytest.mark.parametrize(
+    ("other", "values"),
+    [
+        ({"type": "boolean"}, ["true", "false", "1.5"]),
+        ({"type": "string"}, ['"12"', '"nan"', '"x"', "1.5"]),
+        ({"enum": ["auto", "1"]}, ['"auto"', '"1"', "1.5"]),
+        ({"type": "integer"}, ["2", "1.5"]),
+        ({"const": False}, ["false", "0", "1.5"]),
+    ],
+)
+@pytest.mark.parametrize("bounds", [{}, {"minimum": 0}])
+def test_number_decimal_leaves_other_members_of_a_union_alone(other, values, bounds):
+    number = {"type": "number", "format": "decimal", **bounds}
+    for members in ([number, other], [other, number]):
+        generated = oxmodel.generate({"title": "M", "anyOf": members})
+        adapter = TypeAdapter(generated.load()["#"])
+        for value in values:
+            assert adapter.dump_json(adapter.validate_json(value)).decode() == value
+            assert adapter.dump_json(adapter.validate_python(json.loads(value))).decode() == value
