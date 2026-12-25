@@ -1620,3 +1620,98 @@ type DecimalOrFloat = float | Decimal
 "#,
     );
 }
+
+#[test]
+fn a_base_that_lists_its_subtypes() {
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let base = json!({
+        "type": "object",
+        "required": ["kind"],
+        "properties": {"kind": {"type": "string"}},
+        "oneOf": [reference("Circle"), reference("Square")]
+    });
+    let subtype = |name: &str| {
+        let own = json!({"type": "object", "properties": {name: {"type": "number"}}});
+        json!({"allOf": [reference("Shape"), own]})
+    };
+    let tagged = json!({
+        "allOf": [reference("Shape"), {"properties": {"tag": {"type": "string"}}}]
+    });
+    let expected = r"
+class Circle(BaseModel):
+    kind: str
+    radius: float | None = None
+
+
+class Square(BaseModel):
+    kind: str
+    side: float | None = None
+
+
+type Shape = Circle | Square
+
+
+class TaggedCircle(Circle):
+    tag: str | None = None
+
+
+class TaggedSquare(Square):
+    tag: str | None = None
+
+
+type Tagged = TaggedCircle | TaggedSquare
+";
+    let (circle, square) = (subtype("radius"), subtype("side"));
+    let schemas = json!({"Shape": base, "Circle": circle, "Square": square, "Tagged": tagged});
+    check(&body(&schemas), expected);
+    assert_eq!(warnings(&schemas), Vec::<String>::new());
+    let schemas = json!({"Circle": circle, "Square": square, "Shape": base, "Tagged": tagged});
+    check(&body(&schemas), expected);
+}
+
+#[test]
+fn a_subtype_can_list_subtypes_itself() {
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let own = |name: &str| json!({"properties": {name: {"type": "string"}}});
+    let schemas = json!({
+        "Shape": {"allOf": [own("a")], "oneOf": [reference("Round"), reference("Square")]},
+        "Round": {
+            "allOf": [reference("Shape"), own("b")],
+            "oneOf": [reference("Circle"), reference("Oval")]
+        },
+        "Circle": {"allOf": [reference("Round"), own("c")]},
+        "Oval": {"allOf": [reference("Round"), own("d")]},
+        "Square": {"allOf": [reference("Shape"), own("e")]},
+    });
+    let code = body(&schemas);
+    assert!(
+        code.contains("type Shape = Circle | Oval | Square\n"),
+        "{code}"
+    );
+    assert!(code.contains("type Round = Circle | Oval\n"), "{code}");
+    assert_eq!(code.matches("\nclass ").count() + 1, 3, "{code}");
+}
+
+#[test]
+fn unions_that_lead_to_unions_have_an_end() {
+    let reference = |name: String| json!({"$ref": format!("#/components/schemas/{name}")});
+    let mut schemas = serde_json::Map::new();
+    for i in 0..16 {
+        for side in ["A", "B"] {
+            let own = format!("{side}{i}").to_lowercase();
+            let mut schema = json!({"properties": {own: {"type": "string"}}});
+            if i < 15 {
+                let next = ["A", "B"].map(|side| reference(format!("{side}{}", i + 1)));
+                schema["oneOf"] = json!(next);
+            }
+            schemas.insert(format!("{side}{i}"), schema);
+        }
+    }
+    let warnings = warnings(&schemas.into());
+    assert!(
+        warnings.contains(
+            &"A0: too many combinations of unions in the document: accepts anything".into()
+        ),
+        "{warnings:?}"
+    );
+}
