@@ -1529,3 +1529,30 @@ class M(BaseModel):
 "#,
     );
 }
+
+#[test]
+fn string_comes_before_string_formats_in_unions() {
+    check(
+        &body(&json!({
+            "When": {"type": "string", "format": "date-time"},
+            "Text": {"type": "string"},
+            "Direct": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "string"}]},
+            "Pattern": {"anyOf": [{"type": "string", "format": "date-time"}, {"type": "string", "pattern": "^\\d+$"}]},
+            "Aliased": {"anyOf": [{"$ref": "#/components/schemas/When"}, {"$ref": "#/components/schemas/Text"}]},
+            "DecimalOrFloat": {"anyOf": [{"type": "string", "format": "decimal"}, {"type": "number"}]},
+        })),
+        r#"
+type When = AwareDatetime
+
+type Text = str
+
+type Direct = str | AwareDatetime
+
+type Pattern = Annotated[str, Field(pattern="^\\d+$")] | AwareDatetime
+
+type Aliased = Text | When
+
+type DecimalOrFloat = float | Decimal
+"#,
+    );
+}

@@ -23,7 +23,10 @@ pub fn finalize(module: &mut Module, options: &Options) {
         ty => ty,
     });
     map_types(module, |module, ty| match ty {
-        Ty::Union(union) => Ty::Union(separate_numbers(module, union)),
+        Ty::Union(union) => Ty::Union(separate_numbers(
+            module,
+            order_string_formats(module, union),
+        )),
         ty => ty,
     });
     break_alias_cycles(module);
@@ -69,6 +72,63 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
             }
         }
     }
+}
+
+/// In JSON mode, Pydantic tries union members left to right and string-format types like
+/// `AwareDatetime` or `dt.timedelta` also accept plain strings (`"1700000000"`, `"12:30"`).
+/// Putting `str` members before string-format members keeps plain strings unchanged and matches
+/// Python validation. Likewise, `float` comes before `Decimal` so JSON integers stay numbers.
+fn order_string_formats(module: &Module, mut union: Union) -> Union {
+    fn inner<'a>(module: &'a Module, ty: &'a Ty) -> &'a Ty {
+        let mut ty = behind_aliases(module, ty);
+        if let Ty::Nullable(inner) = ty {
+            ty = behind_aliases(module, inner);
+        }
+        ty
+    }
+    let is_str = |ty: &Ty| match inner(module, ty) {
+        Ty::Atom(Atom::Str) => true,
+        Ty::Constrained(base, _) => **base == Ty::Atom(Atom::Str),
+        _ => false,
+    };
+    let is_float = |ty: &Ty| match inner(module, ty) {
+        Ty::Atom(Atom::Float) => true,
+        Ty::Constrained(base, _) => **base == Ty::Atom(Atom::Float),
+        _ => false,
+    };
+    let is_format = |ty: &Ty| {
+        let base = match inner(module, ty) {
+            Ty::Constrained(base, _) => base.as_ref(),
+            other => other,
+        };
+        matches!(
+            base,
+            Ty::Atom(
+                Atom::Date
+                    | Atom::DateTime
+                    | Atom::Time
+                    | Atom::Duration
+                    | Atom::Uuid
+                    | Atom::Url
+                    | Atom::Ipv4
+                    | Atom::Ipv6
+                    | Atom::Base64
+                    | Atom::Bytes
+                    | Atom::Decimal
+            )
+        )
+    };
+    let is_decimal = |ty: &Ty| match inner(module, ty) {
+        Ty::Atom(Atom::Decimal) => true,
+        Ty::Constrained(base, _) => **base == Ty::Atom(Atom::Decimal),
+        _ => false,
+    };
+    if union.members.iter().any(is_str) && union.members.iter().any(is_format) {
+        union.members.sort_by_key(is_format);
+    } else if union.members.iter().any(is_float) && union.members.iter().any(is_decimal) {
+        union.members.sort_by_key(is_decimal);
+    }
+    union
 }
 
 /// For Python, `0 == False` and `1 == True`: Pydantic would read the integer 0 as `False` for
