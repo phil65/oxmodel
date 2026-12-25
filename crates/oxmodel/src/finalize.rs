@@ -134,18 +134,29 @@ fn order_string_formats(module: &Module, mut union: Union) -> Union {
 /// For Python, `0 == False` and `1 == True`: Pydantic would read the integer 0 as `False` for
 /// `float | Literal[False]`. With `int` as a member of its own and literals last it doesn't.
 fn separate_numbers(module: &Module, mut union: Union) -> Union {
+    // Pydantic doesn't check the type before it calls a serializer: with `Decimal` first, `True`
+    // is written as `1.0` and the text `"12"` as `12.0`. As the last member it only gets numbers.
+    let decimal = |ty: &Ty| match behind_aliases(module, ty) {
+        Ty::Constrained(inner, _) => **inner == Ty::Atom(Atom::NumberDecimal),
+        ty => *ty == Ty::Atom(Atom::NumberDecimal),
+    };
+    let has_decimal = union.members.iter().any(decimal);
     let literal = |ty: &Ty| match behind_aliases(module, ty) {
         Ty::Literal(values) => Some(values.iter().any(|value| !value.is_string())),
+        Ty::Atom(Atom::Bool) if has_decimal => Some(true),
         _ => None,
     };
     if !union.members.iter().any(|ty| literal(ty) == Some(true)) {
+        union.members.sort_by_key(decimal);
         return union;
     }
     let mut members: Vec<Ty> = Vec::with_capacity(union.members.len() + 1);
     for member in union.members {
         let integer = match behind_aliases(module, &member) {
-            Ty::Atom(Atom::Float) => Some(Ty::Atom(Atom::Int)),
-            Ty::Constrained(inner, constraints) if **inner == Ty::Atom(Atom::Float) => {
+            Ty::Atom(Atom::Float | Atom::NumberDecimal) => Some(Ty::Atom(Atom::Int)),
+            Ty::Constrained(inner, constraints)
+                if matches!(**inner, Ty::Atom(Atom::Float | Atom::NumberDecimal)) =>
+            {
                 let mut constraints = constraints.clone();
                 constraints.retain_mut(|constraint| match constraint {
                     Constraint::Number(name, number) => integer_bound(name, number),
@@ -160,7 +171,7 @@ fn separate_numbers(module: &Module, mut union: Union) -> Union {
             members.push(member);
         }
     }
-    members.sort_by_key(|ty| literal(ty).is_some());
+    members.sort_by_key(|ty| (decimal(ty), literal(ty).is_some()));
     union.members = members;
     union
 }
@@ -415,6 +426,8 @@ fn families(module: &Module) -> Vec<Family> {
             read.insert(name.into());
             if name == "dict" {
                 read.insert("str".into());
+            } else if matches!(ty, Ty::Atom(Atom::NumberDecimal)) {
+                read.extend(["PlainSerializer".into(), "float".into()]);
             }
         });
         if matches!(class.extra, Extra::Typed(_)) {
@@ -638,6 +651,13 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             Atom::Int => plain(value.is_i64() || value.is_u64()),
             Atom::Float => plain(value.is_number()),
             Atom::Str => plain(value.is_string()),
+            Atom::NumberDecimal => {
+                if value.is_number() {
+                    Fit::Validated
+                } else {
+                    Fit::No
+                }
+            }
             Atom::Decimal if value.is_number() => Fit::Validated,
             // An invalid date or URL would make every instance fail.
             Atom::Url

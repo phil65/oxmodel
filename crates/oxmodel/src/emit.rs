@@ -327,6 +327,16 @@ impl<'a> Emitter<'a> {
                 {
                     self.modules.insert("re");
                 }
+                if **inner == Ty::Atom(Atom::NumberDecimal) {
+                    self.import("typing", "Annotated");
+                    self.import("decimal", "Decimal");
+                    self.import("pydantic", "Field");
+                    let serializer = self.number_decimal_serializer();
+                    return Expr::subscript(
+                        "Annotated",
+                        vec![Expr::atom("Decimal"), Expr::call("Field", args), serializer],
+                    );
+                }
                 self.annotated(inner, args)
             }
             Ty::Nullable(inner) => {
@@ -361,11 +371,25 @@ impl<'a> Emitter<'a> {
         Expr::subscript("Annotated", vec![inner, Expr::call("Field", args)])
     }
 
+    fn number_decimal_serializer(&mut self) -> Expr {
+        self.import("pydantic", "PlainSerializer");
+        Expr::call(
+            "PlainSerializer",
+            vec![Expr::atom("float"), Expr::atom("when_used=\"json\"")],
+        )
+    }
+
     fn atom(&mut self, atom: Atom) -> Expr {
         let name = atom.python();
         match atom {
             Atom::Any => self.import("typing", name),
             Atom::Decimal => self.import("decimal", name),
+            Atom::NumberDecimal => {
+                self.import("typing", "Annotated");
+                self.import("decimal", name);
+                let serializer = self.number_decimal_serializer();
+                return Expr::subscript("Annotated", vec![Expr::atom(name), serializer]);
+            }
             Atom::Uuid => self.import("uuid", name),
             Atom::Ipv4 | Atom::Ipv6 => self.import("ipaddress", name),
             Atom::Url | Atom::DateTime | Atom::Base64 => self.import("pydantic", name),

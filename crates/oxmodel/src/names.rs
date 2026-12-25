@@ -27,6 +27,7 @@ const RESERVED_TYPES: &[&str] = &[
     "IPv4Address",
     "IPv6Address",
     "Literal",
+    "PlainSerializer",
     "UUID",
 ];
 

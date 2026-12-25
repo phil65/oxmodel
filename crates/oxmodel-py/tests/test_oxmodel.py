@@ -352,6 +352,7 @@ def test_code_is_formatted_like_ruff(tmp_path: Path):
         {"type": "array", "items": ref("AnotherModelWithALongName"), "minItems": 3},
         {"type": "string", "default": "word " * 14},
         {"type": "array", "items": {"type": "string"}, "default": ["some text"] * 9},
+        {"type": "number", "format": "decimal", "minimum": 0},
     ]
     properties = {
         f"{name}_{i}{suffix}": schema | extra
@@ -646,6 +647,59 @@ def test_load_all():
     assert TypeAdapter(types["pet-kind"]).validate_python("dog") == "dog"
     with pytest.raises(ValidationError):
         types["Pet"](kind="cow")
+
+
+def test_number_decimal_round_trips_as_number():
+    from decimal import Decimal
+
+    schema = {
+        "title": "M",
+        "type": "object",
+        "properties": {
+            "v": {"type": "number", "format": "decimal"},
+            "bounded": {"type": "number", "format": "decimal", "minimum": 0, "default": 1.5},
+            "text": {"type": "string", "format": "decimal"},
+            "flag": {"anyOf": [{"type": "number", "format": "decimal"}, {"const": False}]},
+        },
+    }
+    generated = oxmodel.generate(schema)
+    assert generated.warnings == []
+    model = generated.load()["#"]
+    instance = model.model_validate_json('{"v": 1.5, "text": "2.5", "flag": 0}')
+    assert instance.v == Decimal("1.5")
+    assert instance.bounded == Decimal("1.5")
+    assert instance.text == Decimal("2.5")
+    assert instance.flag == 0
+    assert not isinstance(instance.flag, bool)
+    assert instance.model_dump_json() == '{"v":1.5,"bounded":1.5,"text":"2.5","flag":0}'
+
+    plain = oxmodel.generate(schema, formats=False)
+    assert plain.warnings == []
+    assert "Decimal" not in plain.code
+    assert plain.load()["#"].model_validate_json('{"v": 1.5}').model_dump_json() == (
+        '{"v":1.5,"bounded":1.5,"text":null,"flag":null}'
+    )
+
+
+@pytest.mark.parametrize(
+    ("other", "values"),
+    [
+        ({"type": "boolean"}, ["true", "false", "1.5"]),
+        ({"type": "string"}, ['"12"', '"nan"', '"x"', "1.5"]),
+        ({"enum": ["auto", "1"]}, ['"auto"', '"1"', "1.5"]),
+        ({"type": "integer"}, ["2", "1.5"]),
+        ({"const": False}, ["false", "0", "1.5"]),
+    ],
+)
+@pytest.mark.parametrize("bounds", [{}, {"minimum": 0}])
+def test_number_decimal_leaves_other_members_of_a_union_alone(other, values, bounds):
+    number = {"type": "number", "format": "decimal", **bounds}
+    for members in ([number, other], [other, number]):
+        generated = oxmodel.generate({"title": "M", "anyOf": members})
+        adapter = TypeAdapter(generated.load()["#"])
+        for value in values:
+            assert adapter.dump_json(adapter.validate_json(value)).decode() == value
+            assert adapter.dump_json(adapter.validate_python(json.loads(value))).decode() == value
 
 
 @pytest.mark.parametrize(

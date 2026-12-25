@@ -1529,8 +1529,13 @@ impl<'a> Lowerer<'a> {
             "string" => self.lower_string(schema),
             "integer" => Ty::Atom(Atom::Int).constrained(bounds(schema, true)),
             "number" => {
-                let decimal = schema.get("format").is_some_and(|f| f == "decimal");
-                let atom = if decimal { Atom::Decimal } else { Atom::Float };
+                let decimal =
+                    self.options.formats && schema.get("format").is_some_and(|f| f == "decimal");
+                let atom = if decimal {
+                    Atom::NumberDecimal
+                } else {
+                    Atom::Float
+                };
                 Ty::Atom(atom).constrained(bounds(schema, false))
             }
             "boolean" => Ty::Atom(Atom::Bool),
