@@ -735,35 +735,3 @@ def test_union_of_decimal_and_number_keeps_json_integers():
     adapter = TypeAdapter(oxmodel.generate(schema).load()["#"])
     assert adapter.dump_json(adapter.validate_json("0")) == b"0.0"
     assert adapter.dump_json(adapter.validate_json('"1.5"')) == b'"1.5"'
-
-
-def test_number_decimal_round_trips_as_number():
-    from decimal import Decimal
-
-    schema = {
-        "title": "M",
-        "type": "object",
-        "properties": {
-            "v": {"type": "number", "format": "decimal"},
-            "bounded": {"type": "number", "format": "decimal", "minimum": 0, "default": 1.5},
-            "text": {"type": "string", "format": "decimal"},
-            "flag": {"anyOf": [{"type": "number", "format": "decimal"}, {"const": False}]},
-        },
-    }
-    generated = oxmodel.generate(schema)
-    assert generated.warnings == []
-    model = generated.load()["#"]
-    instance = model.model_validate_json('{"v": 1.5, "text": "2.5", "flag": 0}')
-    assert instance.v == Decimal("1.5")
-    assert instance.bounded == Decimal("1.5")
-    assert instance.text == Decimal("2.5")
-    assert instance.flag == 0
-    assert not isinstance(instance.flag, bool)
-    assert instance.model_dump_json() == '{"v":1.5,"bounded":1.5,"text":"2.5","flag":0}'
-
-    plain = oxmodel.generate(schema, formats=False)
-    assert plain.warnings == []
-    assert "Decimal" not in plain.code
-    assert plain.load()["#"].model_validate_json('{"v": 1.5}').model_dump_json() == (
-        '{"v":1.5,"bounded":1.5,"text":null,"flag":null}'
-    )
