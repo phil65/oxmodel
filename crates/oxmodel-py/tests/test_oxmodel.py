@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import json
 import subprocess
 import sys
@@ -48,6 +49,33 @@ def test_sources(tmp_path: Path):
 def test_errors(source: str | bytes):
     with pytest.raises(oxmodel.OxmodelError):
         oxmodel.generate(source)
+
+
+def test_python_values():
+    given = {
+        "day": ("date", dt.date(2024, 1, 2), '"2024-01-02"'),
+        "at": (
+            "date-time",
+            dt.datetime(2024, 1, 2, 3, tzinfo=dt.UTC),
+            '"2024-01-02T03:00:00+00:00"',
+        ),
+        "time": ("time", dt.time(3, 4), '"03:04:00"'),
+    }
+    code = oxmodel.generate(
+        {
+            "properties": {
+                name: {"type": "string", "format": format_, "default": default}
+                for name, (format_, default, _) in given.items()
+            }
+        }
+    ).code
+    for _, _, default in given.values():
+        assert default in code
+    circle: dict[str, Any] = {}
+    circle["properties"] = circle
+    for value in ({"default": {1, 2}}, {"properties": {(1, 2): {}}}, circle):
+        with pytest.raises(oxmodel.OxmodelError, match="invalid document"):
+            oxmodel.generate(value)
 
 
 def test_json_schema(tmp_path: Path):

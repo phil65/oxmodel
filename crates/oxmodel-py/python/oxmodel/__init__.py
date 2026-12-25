@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -80,6 +81,21 @@ class Generated:
         return {schema: namespace[name] for schema, name in self.names.items()}
 
 
+def _to_json(source: Mapping[str, Any]) -> bytes:
+    def text(value: object) -> str:
+        # YAML readers make these from unquoted dates.
+        if isinstance(value, dt.date | dt.time):
+            return value.isoformat()
+        msg = f"a value of type {type(value).__name__!r} is not JSON"
+        raise TypeError(msg)
+
+    try:
+        return json.dumps(source, default=text).encode()
+    except (TypeError, ValueError, RecursionError) as error:
+        msg = f"invalid document: {error}"
+        raise OxmodelError(msg) from error
+
+
 def generate(
     source: Source,
     *,
@@ -138,7 +154,7 @@ def generate(
 
     Raises:
         OxmodelError: If the source is neither an OpenAPI document with component schemas nor a
-            JSON Schema, or a name is not valid
+            JSON Schema, has values JSON doesn't have, or a name is not valid
         OSError: If the source can't be read or the folder of `base` doesn't exist
     """
     name = None
@@ -148,7 +164,7 @@ def generate(
         case str():
             data = source.encode()
         case Mapping():
-            data = json.dumps(source).encode()
+            data = _to_json(source)
         case _:
             path = Path(source)
             name = path.name
