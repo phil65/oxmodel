@@ -261,6 +261,29 @@ type Described = Animal
 }
 
 #[test]
+fn what_a_dict_or_a_class_can_not_require_is_a_warning() {
+    let base = json!({"required": ["a", "b"], "properties": {"a": {}, "c": {}}});
+    let reference = json!({"$ref": "#/components/schemas/Base"});
+    let schemas = json!({
+        "Base": base,
+        "Map": {"type": "object", "required": ["x"], "additionalProperties": {"type": "string"}},
+        "Open": {"type": "object", "required": ["x", "y"], "minProperties": 2},
+        "Same": {"allOf": [reference, {"required": ["a", "b", "x"], "maxProperties": 3}]},
+        "Narrower": {"allOf": [reference, {"required": ["c", "x"]}]},
+    });
+    let expected = [
+        "Base: required property \"b\" is not defined: not checked",
+        "Map: required property \"x\" is not defined: not checked",
+        "Open: required property \"x\" is not defined: not checked",
+        "Open: required property \"y\" is not defined: not checked",
+        "Same: required property \"x\" is not defined: not checked",
+        "Same: the number of properties is not checked",
+        "Narrower: required property \"x\" is not defined: not checked",
+    ];
+    assert_eq!(warnings(&schemas), expected);
+}
+
+#[test]
 fn all_of_with_several_classes_is_flattened() {
     check(
         &body(&json!({
