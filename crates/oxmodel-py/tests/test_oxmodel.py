@@ -449,6 +449,12 @@ def test_parameters():
         module.ListPetsHeaders.model_validate({})
 
 
+def test_load_a_property_called_config():
+    names = {"Config": {"type": "string", "description": "The config."}, "a-b": {}}
+    model = oxmodel.generate({"title": "M", "properties": names}).load()["#"]
+    assert model(config="x").model_dump(exclude_unset=True) == {"Config": "x"}
+
+
 def test_types_module():
     schemas = {
         "Kind": {"enum": ["cat", "dog"]},

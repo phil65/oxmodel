@@ -28,8 +28,10 @@ const RESERVED_TYPES: &[&str] = &[
     "UUID",
 ];
 
-/// Attributes of `BaseModel` a field would hide.
+/// Attributes of `BaseModel` a field would hide, and `Config`, which Pydantic takes for the
+/// configuration.
 const RESERVED_FIELDS: &[&str] = &[
+    "Config",
     "construct",
     "copy",
     "dict",
@@ -290,6 +292,7 @@ mod tests {
             ("content-type", "content_type"),
             ("in", "in_"),
             ("schema", "schema_"),
+            ("Config", "config"),
             ("model_config", "model_config_"),
             ("2fa", "field_2fa"),
             ("trailing_", "trailing_"),
