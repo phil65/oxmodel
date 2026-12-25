@@ -501,6 +501,32 @@ def test_load():
             oxmodel.load(other)
 
 
+@pytest.mark.parametrize(
+    ("pattern", "good", "bad"),
+    [
+        (r"^[+--/]$", "+,-/", ".a"),
+        (r"^[a-z&&b]$", "ab&", "A"),
+        (r"^[a[b]$", "a[b", "c]"),
+        (r"^\<$", "<", ">"),
+        (r"^(?!0)[+--/]$", "+,-/", ".0"),
+        # Python can't compile these.
+        (r"^(?!x)(a\1)$", "a", ""),
+        (r"^(?!0)\N$", "N", ""),
+        (r"^{2}(?!x)", "a", ""),
+    ],
+)
+def test_patterns_of_ecma(pattern: str, good: str, bad: str):
+    schema = {"title": "M", "properties": {"v": {"type": "string", "pattern": pattern}}}
+    generated = oxmodel.generate(schema)
+    assert bool(generated.warnings) != bool(bad)
+    model = generated.load()["#"]
+    for text in good:
+        assert model(v=text).v == text
+    for text in bad:
+        with pytest.raises(ValidationError):
+            model(v=text)
+
+
 def test_load_circles():
     day = {"type": "string", "format": "date"}
     schemas = {

@@ -534,8 +534,10 @@ fn patterns_and_their_engines() {
         "A": {"type": "object", "properties": {
             "slug": {"$ref": "#/components/schemas/Slug"},
             "bad": {"type": "string", "pattern": "("},
+            "open": {"type": "string", "pattern": "^(?!x)(a\\1)$"},
         }},
         "B": {"type": "object", "properties": {"x": {"type": "string", "pattern": "^\\d+$"}}},
+        "Set": {"type": "string", "pattern": "^[+--/]$"},
     });
     check(
         &body(&schemas),
@@ -546,15 +548,22 @@ type Slug = Annotated[str, Field(pattern=re.compile("^(?!-)[a-z-]+$"))]
 class A(BaseModel):
     slug: Slug | None = None
     bad: str | None = None
+    open: str | None = None
 
 
 class B(BaseModel):
     x: Annotated[str, Field(pattern="^\\d+$")] | None = None
+
+
+type Set = Annotated[str, Field(pattern="^[+-\\-/]$")]
 "#,
     );
     assert_eq!(
         warnings(&schemas),
-        ["A.bad: pattern \"(\" is not checked: invalid regex"]
+        [
+            "A.bad: pattern \"(\" is not checked: invalid regex",
+            "A.open: pattern \"^(?!x)(a\\\\1)$\" is not checked: invalid regex",
+        ]
     );
 }
 

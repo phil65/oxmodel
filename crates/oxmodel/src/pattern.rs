@@ -1,0 +1,391 @@
+//! What Rust's `regex` and Python's `re` make of patterns that were written for ECMA-262.
+
+use std::borrow::Cow;
+
+use crate::names::is_identifier;
+
+/// The pattern in a spelling that means the same to `regex` and `re`.
+///
+/// In a class, `[`, `--`, `&&` and `~~` are only characters in ECMA-262, but nested classes and
+/// set operations in Rust (and maybe in a later Python). `\<` and `\>` are the characters too,
+/// not the ends of a word.
+pub fn portable(pattern: &str) -> Cow<'_, str> {
+    rewrite(pattern).map_or(Cow::Borrowed(pattern), Cow::Owned)
+}
+
+/// `None` if nothing has to change, or the pattern is not understood.
+fn rewrite(pattern: &str) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut changed = false;
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        if c == '[' {
+            let end = class_end(rest)?;
+            let class = &rest[..end];
+            let clear = class_is_clear(class);
+            changed |= !clear;
+            if clear {
+                out.push_str(class);
+            } else {
+                escape_class(class, &mut out);
+            }
+            rest = &rest[end..];
+        } else {
+            let atom = atom(rest);
+            let text = angle_bracket(atom).unwrap_or(atom);
+            changed |= text != atom;
+            out.push_str(text);
+            rest = &rest[atom.len()..];
+        }
+    }
+    changed.then_some(out)
+}
+
+/// A character, or an escape (`\d`, `\x41`; of an unknown one, only the first character).
+fn atom(text: &str) -> &str {
+    let mut chars = text.chars();
+    let first = chars.next().map_or(0, char::len_utf8);
+    let length = if text.starts_with('\\') {
+        let next = chars.next().map_or(0, char::len_utf8);
+        escape_length(text).unwrap_or(first + next)
+    } else {
+        first
+    };
+    &text[..length]
+}
+
+fn angle_bracket(atom: &str) -> Option<&str> {
+    matches!(atom, r"\<" | r"\>").then(|| &atom[1..])
+}
+
+/// The length of the class at the start of `text`. `None` if it has no end, or is one of `[]` and
+/// `[^]`, which only ECMA-262 has.
+fn class_end(text: &str) -> Option<usize> {
+    let mut i = class_start(text);
+    if text[i..].starts_with(']') {
+        return None;
+    }
+    while i < text.len() {
+        let atom = atom(&text[i..]);
+        i += atom.len();
+        if atom == "]" {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn class_start(class: &str) -> usize {
+    if class.starts_with("[^") { 2 } else { 1 }
+}
+
+/// Whether the same class means the same everywhere.
+fn class_is_clear(class: &str) -> bool {
+    let inner = &class[class_start(class)..];
+    let mut previous = "";
+    let mut rest = inner;
+    while !rest.is_empty() {
+        let atom = atom(rest);
+        let doubled = atom == previous && matches!(atom, "-" | "&" | "~");
+        if doubled || atom == "[" || angle_bracket(atom).is_some() {
+            return false;
+        }
+        previous = atom;
+        rest = &rest[atom.len()..];
+    }
+    true
+}
+
+/// Write a class with escapes for all characters that can be more than that.
+fn escape_class(class: &str, out: &mut String) {
+    let push = |atom: &str, out: &mut String| {
+        if matches!(atom, "-" | "&" | "~" | "[") {
+            out.push('\\');
+        }
+        out.push_str(angle_bracket(atom).unwrap_or(atom));
+    };
+    let start = class_start(class);
+    out.push_str(&class[..start]);
+    let mut rest = &class[start..class.len() - 1];
+    while !rest.is_empty() {
+        let first = atom(rest);
+        rest = &rest[first.len()..];
+        push(first, out);
+        if let Some(after) = rest.strip_prefix('-')
+            && !after.is_empty()
+        {
+            // `a-z`; next to `\w`, the hyphen is a character.
+            let last = atom(after);
+            let range = !is_shorthand(first) && !is_shorthand(last);
+            out.push_str(if range { "-" } else { r"\-" });
+            push(last, out);
+            rest = &after[last.len()..];
+        }
+    }
+    out.push(']');
+}
+
+/// `\d` and the like, which are several characters.
+fn is_shorthand(atom: &str) -> bool {
+    matches!(
+        atom,
+        r"\d" | r"\D" | r"\w" | r"\W" | r"\s" | r"\S" | r"\p" | r"\P"
+    )
+}
+
+/// Whether Python's `re` compiles a pattern that `fancy_regex` reads, and takes it for the same;
+/// `false` if in doubt.
+pub fn python_reads(pattern: &str) -> bool {
+    Python::default().reads(pattern).is_some()
+}
+
+#[derive(Default)]
+struct Python<'a> {
+    /// The open groups.
+    open: Vec<Group<'a>>,
+    /// How many groups with a number there are, and which of them are complete.
+    count: usize,
+    closed: Vec<usize>,
+    names: Vec<&'a str>,
+}
+
+struct Group<'a> {
+    number: Option<usize>,
+    name: Option<&'a str>,
+    look_behind: bool,
+}
+
+impl<'a> Python<'a> {
+    fn reads(mut self, pattern: &'a str) -> Option<()> {
+        let mut rest = pattern;
+        // Whether something comes before that can be repeated.
+        let mut operand = false;
+        while let Some(c) = rest.chars().next() {
+            let quantifier = quantifier(rest)?;
+            // Look-behind needs a fixed length.
+            let look_behind = self.open.iter().any(|group| group.look_behind);
+            if look_behind && (quantifier > 0 || matches!(c, '|' | '(')) {
+                return None;
+            }
+            if quantifier > 0 {
+                if !operand {
+                    return None;
+                }
+                rest = &rest[quantifier..];
+                rest = rest.strip_prefix(['?', '+']).unwrap_or(rest);
+                operand = false;
+                continue;
+            }
+            (operand, rest) = match c {
+                '\\' => self.escape(rest, look_behind)?,
+                '[' => (true, python_class(rest)?),
+                '(' => self.open_group(rest, rest.len() == pattern.len())?,
+                ')' => {
+                    let group = self.open.pop()?;
+                    self.closed.extend(group.number);
+                    self.names.extend(group.name);
+                    (true, &rest[1..])
+                }
+                '|' | '^' | '$' => (false, &rest[1..]),
+                _ => (true, &rest[c.len_utf8()..]),
+            };
+        }
+        self.open.is_empty().then_some(())
+    }
+
+    fn escape(&self, rest: &'a str, look_behind: bool) -> Option<(bool, &'a str)> {
+        let atom = atom(rest);
+        let digits = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let number: usize = rest[1..=digits].parse().ok()?;
+            let known = digits <= 2 && self.closed.contains(&number) && !look_behind;
+            return known.then(|| (true, &rest[1 + digits..]));
+        }
+        match atom {
+            r"\b" | r"\B" => Some((false, &rest[atom.len()..])),
+            _ => Some((true, &rest[escape_length(atom)?..])),
+        }
+    }
+
+    /// `(` and what tells the kind of the group.
+    fn open_group(&mut self, rest: &'a str, first: bool) -> Option<(bool, &'a str)> {
+        let mut group = Group {
+            number: None,
+            name: None,
+            look_behind: false,
+        };
+        let inner = if let Some(rest) = rest.strip_prefix("(?") {
+            if let Some(name) = rest.strip_prefix("P=") {
+                let (name, rest) = name.split_once(')')?;
+                return self.names.contains(&name).then_some((true, rest));
+            }
+            let flags = rest.trim_start_matches(['i', 'm', 's', 'x']);
+            if flags.len() < rest.len()
+                && let Some(rest) = flags.strip_prefix(')')
+            {
+                return first.then_some((false, rest));
+            }
+            if let Some(name) = rest.strip_prefix("P<") {
+                let (name, rest) = name.split_once('>')?;
+                let known = self.names.contains(&name)
+                    || self.open.iter().any(|group| group.name == Some(name));
+                if known || !is_identifier(name) {
+                    return None;
+                }
+                group.name = Some(name);
+                rest
+            } else if let Some(rest) = rest.strip_prefix("<=").or_else(|| rest.strip_prefix("<!")) {
+                group.look_behind = true;
+                rest
+            } else if let Some(rest) = rest.strip_prefix(['=', '!', '>']) {
+                rest
+            } else {
+                flags.strip_prefix(':')?
+            }
+        } else {
+            &rest[1..]
+        };
+        if group.name.is_some() || !rest.starts_with("(?") {
+            self.count += 1;
+            group.number = Some(self.count);
+        }
+        self.open.push(group);
+        Some((false, inner))
+    }
+}
+
+/// The length of `*`, `+`, `?`, `{2}`, `{2,}` or `{2,3}` at the start, 0 for anything else.
+/// `None` for other braces.
+fn quantifier(text: &str) -> Option<usize> {
+    if text.starts_with(['*', '+', '?']) {
+        return Some(1);
+    }
+    let Some(inner) = text.strip_prefix('{') else {
+        return Some(0);
+    };
+    let (inner, _) = inner.split_once('}')?;
+    let (min, max) = inner.split_once(',').unwrap_or((inner, ""));
+    let number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    (!min.is_empty() && number(min) && number(max)).then_some(inner.len() + 2)
+}
+
+/// The length of an escape that is one character or a shorthand for several.
+fn escape_length(text: &str) -> Option<usize> {
+    let hex = |length: usize| {
+        let digits = text.get(2..2 + length)?;
+        let valid = digits.bytes().all(|b| b.is_ascii_hexdigit());
+        valid.then_some(2 + length)
+    };
+    match text[1..].chars().next()? {
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'n' | 'r' | 't' | 'f' | 'v' => Some(2),
+        'x' => hex(2),
+        'u' => hex(4),
+        c if c.is_ascii_alphanumeric() => None,
+        c => Some(1 + c.len_utf8()),
+    }
+}
+
+/// What follows after the class at the start, if Python reads it.
+fn python_class(text: &str) -> Option<&str> {
+    let end = class_end(text)?;
+    let class = &text[..end];
+    if !class_is_clear(class) || class.contains("||") {
+        return None;
+    }
+    let mut rest = &class[class_start(class)..end - 1];
+    let mut in_range = false;
+    while !rest.is_empty() {
+        let first = atom(rest);
+        if first.starts_with('\\') && escape_length(first).is_none() {
+            return None;
+        }
+        rest = &rest[first.len()..];
+        let before_hyphen = rest.len() > 1 && rest.starts_with('-');
+        // `[\w-a]` and `[a-\w]` are errors.
+        if is_shorthand(first) && (in_range || before_hyphen) {
+            return None;
+        }
+        in_range = !in_range && before_hyphen;
+        if in_range {
+            rest = &rest[1..];
+        }
+    }
+    Some(&text[end..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn characters_that_rust_takes_for_more() {
+        for (pattern, expected) in [
+            (r"^[+--/]$", r"^[+-\-/]$"),
+            (r"^[--/]$", r"^[\--/]$"),
+            (r"^[a-z&&b]+$", r"^[a-z\&\&b]+$"),
+            (r"^[~~]&&--$", r"^[\~\~]&&--$"),
+            (r"^\<\w+\>$", r"^<\w+>$"),
+            (r"[\<a\\\<]", r"[<a\\<]"),
+            (r"[^[\]]", r"[^\[\]]"),
+            (r"[a[b]c]", r"[a\[b]c]"),
+            (r"[\w--.]", r"[\w\-\-.]"),
+            (r"[\x41-\x5a--]", r"[\x41-\x5a\-\-]"),
+            (r"\\[a-z-]\[--]", r"\\[a-z-]\[--]"),
+            (r"[[", r"[["),
+            (r"[]--]", r"[]--]"),
+        ] {
+            assert_eq!(portable(pattern), expected, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn what_python_compiles() {
+        for pattern in [
+            r"^(?!x)(a)\1$",
+            r"(?P<x>a)(?P=x)(?:b|c)*?",
+            r"(?i)a{2}b{2,}c{2,3}?d++",
+            r"(?i:a)(?<=a[)*])(?<!\w)",
+            r"[\]a\-z\x41-\x5a\u0020-\u007e\w]",
+            r"[^\w-]\u0020\.\/é",
+            r"a||b--c",
+        ] {
+            assert!(python_reads(pattern), "{pattern}");
+        }
+        for pattern in [
+            r"(a\1)",
+            r"\1(a)",
+            r"(a)\2",
+            r"(?P<x>a(?P=x))",
+            r"(?P<x>a)(?P<x>b)",
+            r"(?P<x>a(?P<x>b))",
+            r"(?P<x.y>a)",
+            r"\N",
+            r"\O",
+            r"[\A]",
+            r"[\B]",
+            r"\A",
+            r"\h",
+            r"\p{L}",
+            r"\x{41}",
+            r"\u{41}",
+            r"^{2}",
+            r"^*",
+            r"a|*",
+            r"(+)",
+            r"\b+",
+            r"a**",
+            r"a{2}{3}",
+            r"a{,3}",
+            r"[\w-a]",
+            r"[a-\w]",
+            r"[a||b]",
+            r"(?<=[)]b+)",
+            r"(?<=a|bc)",
+            r"(a)(?<=\1)",
+            r"a(?i)b",
+            r"(?U)a",
+        ] {
+            assert!(!python_reads(pattern), "{pattern}");
+        }
+    }
+}
