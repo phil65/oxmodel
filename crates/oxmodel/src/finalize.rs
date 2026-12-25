@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
 use crate::lower::integer_bound;
 use crate::names::field_name;
+use crate::pattern::{portable, python_reads};
 use crate::{Options, Warning};
 
 pub fn finalize(module: &mut Module, options: &Options) {
@@ -231,6 +232,7 @@ enum Engine {
     Neither,
 }
 
+/// Which engine reads a `portable` pattern.
 fn engine(pattern: &str) -> Engine {
     if regex::Regex::new(pattern).is_ok() {
         Engine::Rust
@@ -239,30 +241,6 @@ fn engine(pattern: &str) -> Engine {
     } else {
         Engine::Neither
     }
-}
-
-/// Whether Python's `re` reads a pattern that `fancy_regex` does; `false` if in doubt.
-fn python_reads(pattern: &str) -> bool {
-    let unknown = [
-        r"\p", r"\P", r"\h", r"\H", r"\K", r"\z", r"\Z", r"\X", r"\R", r"\G", r"\e", r"\k", r"\g",
-        r"\x{", r"\u{", r"\U{", "[[", "[^[", "[:", "&&", "--", "~~", "||",
-    ];
-    // Of what can follow `(?`, only what both read the same way.
-    let groups = pattern.match_indices("(?").all(|(i, _)| {
-        let rest = &pattern[i + 2..];
-        if let Some(behind) = rest.strip_prefix("<=").or_else(|| rest.strip_prefix("<!")) {
-            // Look-behind needs a fixed length.
-            let inner = behind.split(')').next().unwrap_or_default();
-            return !inner.contains(['*', '+', '?', '{', '|', '(']);
-        }
-        let flags = rest.trim_start_matches(['i', 'm', 's', 'x']);
-        [":", "=", "!", ">", "P<", "P="]
-            .iter()
-            .any(|start| rest.starts_with(start))
-            || (flags.len() < rest.len()
-                && (flags.starts_with(':') || (i == 0 && flags.starts_with(')'))))
-    });
-    groups && !unknown.iter().any(|syntax| pattern.contains(syntax))
 }
 
 /// Leave out patterns no engine reads, and mark those for Python's `re`.
@@ -280,7 +258,7 @@ fn settle_patterns(module: &mut Module) {
                 };
                 let engine = engines
                     .entry(pattern.clone())
-                    .or_insert_with(|| engine(pattern));
+                    .or_insert_with(|| engine(&portable(pattern)));
                 if *engine == Engine::Neither {
                     dropped.push((id, path.to_string(), pattern.clone()));
                 }
@@ -295,7 +273,10 @@ fn settle_patterns(module: &mut Module) {
             &format!("pattern {pattern:?} is not checked: invalid regex"),
         );
     }
-    if engines.values().all(|engine| *engine == Engine::Rust) {
+    let as_it_is = |(pattern, engine): (&String, &Engine)| {
+        *engine == Engine::Rust && portable(pattern) == **pattern
+    };
+    if engines.iter().all(as_it_is) {
         return;
     }
     map_types(module, |_, ty| match ty {
@@ -304,8 +285,10 @@ fn settle_patterns(module: &mut Module) {
                 .into_iter()
                 .filter_map(|constraint| match constraint {
                     Constraint::Pattern(pattern) => match engines[&pattern] {
-                        Engine::Rust => Some(Constraint::Pattern(pattern)),
-                        Engine::Python => Some(Constraint::PythonPattern(pattern)),
+                        Engine::Rust => Some(Constraint::Pattern(portable(&pattern).into())),
+                        Engine::Python => {
+                            Some(Constraint::PythonPattern(portable(&pattern).into()))
+                        }
                         Engine::Neither => None,
                     },
                     other => Some(other),

@@ -17,6 +17,7 @@ mod names;
 mod operations;
 mod order;
 mod parameters;
+mod pattern;
 mod python;
 mod unicode;
 mod uri;
