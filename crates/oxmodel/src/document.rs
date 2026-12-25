@@ -429,7 +429,11 @@ pub fn parse_value(source: &[u8]) -> Result<Value, Error> {
     };
     // A quoted key means JSON. YAML would take its mistakes for text: `flase`, `None`, `// this`
     if after_comments(content).starts_with(['"', '\'']) {
-        return Ok(serde_json::from_str(&without_comments(text))?);
+        let json = serde_json::from_str(&without_comments(text));
+        // With a `#` comment at the start it can be YAML, too
+        if json.is_ok() || !text.trim_start().starts_with('#') {
+            return Ok(json?);
+        }
     }
     // YAML can start like this, too: `{a: 1}`
     if let Some(line) = line_of_slash_comment(text) {
@@ -488,6 +492,7 @@ fn without_comments(text: &str) -> String {
 /// a `#` comment, a longer text or a word (`https://`).
 fn line_of_slash_comment(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
+    let last_end = text.rfind("*/").unwrap_or(0);
     // How many words the current key or value has so far
     let mut words = 0;
     let mut in_word = false;
@@ -502,16 +507,14 @@ fn line_of_slash_comment(text: &str) -> Option<usize> {
             if byte == b':' && bytes.get(end).is_none_or(u8::is_ascii_whitespace) {
                 words = 0;
             }
-        } else if let Some(comment) = end_of_comment(text, i) {
-            let comment_text = &text[i..comment];
-            let open = comment_text.starts_with("/*") && !comment_text.ends_with("*/");
+        } else if byte == b'#' {
+            end = end_of_comment(text, i).unwrap_or(end);
+        } else if matches!(&bytes[i..], [b'/', b'/' | b'*', ..]) {
+            let open = bytes[i + 1] == b'*' && last_end < i + 2;
             // `//: a note` is a key that JSON has for comments
-            let is_key = comment_text.starts_with("//:");
-            if byte == b'/' && !is_key && (words == 0 || (words == 1 && !open)) {
+            let is_key = bytes[i..].starts_with(b"//:");
+            if !is_key && (words == 0 || (words == 1 && !open)) {
                 return Some(text[..i].matches('\n').count() + 1);
-            }
-            if byte == b'#' {
-                end = comment;
             }
         } else if words == 0 && matches!(byte, b'"' | b'\'') {
             end = end_of_string(text, i);
@@ -697,6 +700,7 @@ mod tests {
         let value = serde_json::json!({"type": "object", "enum": [1, "b", "https://a/*"]});
         for source in [
             "{type: object, enum: [1, b, https://a/*]}",
+            "# x\n{\"type\": object, 'enum': [1, b, https://a/*]}",
             "# x\n{ # it's // no comment\ntype: 'object', enum: [1, \"b\", 'https://a/*',],}",
         ] {
             assert_eq!(parse_value(source.as_bytes()).unwrap(), value, "{source}");
