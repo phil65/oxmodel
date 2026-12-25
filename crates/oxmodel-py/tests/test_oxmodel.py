@@ -323,6 +323,13 @@ def test_defaults_are_validated():
     assert models.A().tags == ["a"]
 
 
+@pytest.mark.filterwarnings("error")
+def test_fields_named_like_attributes_of_classes():
+    models = load({"A": {"properties": {name: {"type": "string"} for name in ("mro", "register")}}})
+    data = {"mro": "a", "register": "b"}
+    assert models.A.model_validate(data).model_dump() == data
+
+
 def test_look_around_patterns():
     models = load(
         {
