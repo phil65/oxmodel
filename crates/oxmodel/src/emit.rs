@@ -99,6 +99,9 @@ impl<'a> Emitter<'a> {
         let mut head = Writer::new(self.options.line_length);
         let source = self.options.source_name.as_deref().unwrap_or_default();
         let source: String = source.chars().filter(|c| !c.is_control()).collect();
+        // Python reads `coding:` in the first line as the encoding of the file (PEP 263).
+        let source = source.replace("coding:", "coding :");
+        let source = source.replace("coding=", "coding =");
         let source = if source.is_empty() {
             source
         } else {
