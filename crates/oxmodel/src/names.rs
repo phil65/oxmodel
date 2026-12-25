@@ -2,8 +2,9 @@
 
 use std::collections::HashSet;
 
-use unicode_ident::{is_xid_continue, is_xid_start};
 use unicode_normalization::UnicodeNormalization;
+
+use crate::unicode::{is_continue, is_start};
 
 const KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
@@ -65,7 +66,7 @@ const RESERVED_FIELDS: &[&str] = &[
 
 pub fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|c| c == '_' || is_xid_start(c)) && chars.all(is_xid_continue)
+    chars.next().is_some_and(|c| c == '_' || is_start(c)) && chars.all(is_continue)
 }
 
 pub fn is_keyword(name: &str) -> bool {
@@ -87,10 +88,15 @@ pub fn pascal_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut start = true;
     for c in name.chars() {
-        if c == '_' || !is_xid_continue(c) {
+        if c == '_' || !is_continue(c) {
             start = true;
         } else if start {
-            out.extend(c.to_uppercase());
+            // Some letters are older than their capital.
+            if c.to_uppercase().all(is_continue) {
+                out.extend(c.to_uppercase());
+            } else {
+                out.push(c);
+            }
             start = false;
         } else {
             out.push(c);
@@ -181,7 +187,7 @@ impl TypeNames {
         let name = pascal_case(text);
         match name.chars().next() {
             None => "Model".into(),
-            Some(c) if is_xid_start(c) && !is_keyword(&name) => name,
+            Some(c) if is_start(c) && !is_keyword(&name) => name,
             Some(_) => format!("Model{name}"),
         }
     }
@@ -244,7 +250,7 @@ fn sanitize_field(wire: &str) -> String {
     };
     let mut name = String::from(prefix);
     for c in rest.chars() {
-        if is_xid_continue(c) {
+        if is_continue(c) {
             name.push(c);
         } else if !name.ends_with('_') {
             name.push('_');
@@ -260,7 +266,7 @@ fn sanitize_field(wire: &str) -> String {
     };
     match trimmed.chars().next() {
         None => "field".into(),
-        Some(c) if is_xid_start(c) => trimmed.into(),
+        Some(c) if is_start(c) => trimmed.into(),
         Some(_) => format!("field_{trimmed}"),
     }
 }
@@ -281,6 +287,8 @@ mod tests {
             ("none", "ModelNone"),
             ("größe", "Größe"),
             ("cafe\u{301}", "Café"),
+            ("名前・カナ", "名前カナ"),
+            ("\u{19b}a", "\u{19b}a"),
             ("\u{ff26}ield", "Field"),
         ] {
             assert_eq!(TypeNames::candidate(text), name);
@@ -313,6 +321,8 @@ mod tests {
             ("trailing_", "trailing_"),
             ("\u{b5}s", "\u{3bc}s"),
             ("cafe\u{301}", "café"),
+            ("名前・カナ", "名前_カナ"),
+            ("\u{558}", "field"),
             ("\u{ff43}lass", "class_"),
             ("a[]", "a"),
             ("", "field"),
