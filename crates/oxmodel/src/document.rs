@@ -4,11 +4,13 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
+use serde_saphyr::Spanned;
 
 use crate::external::{self, Links, Loader, Unresolved};
 use crate::json_schema::{self, Dialect};
+use crate::merge::type_names;
 use crate::names::pascal_case;
 
 /// Why a document can't be turned into models.
@@ -570,28 +572,70 @@ fn parse_yaml(text: &str) -> Result<Value, Error> {
         budget: None,
         with_snippet: false,
     };
-    serde_saphyr::from_str_with_options::<Loose>(text, options)
-        .map(|loose| loose.0)
-        .map_err(|e| Error::Yaml(e.to_string()))
+    serde_saphyr::with_deserializer_from_str_with_options(text, options, |deserializer| {
+        let loose = Loose {
+            source: Some(text),
+            written: None,
+        };
+        loose.deserialize(deserializer)
+    })
+    .map_err(|e| Error::Yaml(e.to_string()))
 }
 
 /// A JSON value from YAML. Integers beyond 64 bits (`int64` limits that went through a float)
 /// become floats, as in JSON.
-struct Loose(Value);
+///
+/// In an `enum` or `const` for strings, numbers are the text in the document: `3.10` and `01`
+/// without quotes are not `3.1` and `1`.
+#[derive(Default)]
+struct Loose<'a> {
+    /// The document; without it, numbers are just numbers.
+    source: Option<&'a str>,
+    /// Gets the text of each item, if the value is a list and the item a number.
+    written: Option<&'a mut Vec<Option<String>>>,
+}
 
-impl<'de> Deserialize<'de> for Loose {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(LooseVisitor).map(Self)
+impl<'de> DeserializeSeed<'de> for Loose<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
-struct LooseVisitor;
+/// A value whose place is of interest.
+struct Constant(Value);
+
+impl<'de> Deserialize<'de> for Constant {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Loose::default().deserialize(deserializer).map(Self)
+    }
+}
+
+/// The value, and its text if it is a number.
+fn written(constant: Spanned<Constant>, source: &str) -> (Value, Option<String>) {
+    let Constant(value) = constant.value;
+    let place = constant.defined.span();
+    let text = || {
+        let start = usize::try_from(place.byte_offset()?).ok()?;
+        let length = usize::try_from(place.byte_len()?).ok()?;
+        source.get(start..start + length)
+    };
+    let Some(text) = value.as_number().and_then(|_| text()) else {
+        return (value, None);
+    };
+    // `08` is an integer in YAML 1.2
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let integer = digits.bytes().all(|byte| byte.is_ascii_digit());
+    let integer = integer.then(|| text.parse::<i64>().ok()).flatten();
+    (integer.map_or(value, Value::from), Some(text.into()))
+}
 
 #[expect(
     clippy::cast_precision_loss,
     reason = "that is what JSON readers do too"
 )]
-impl<'de> Visitor<'de> for LooseVisitor {
+impl<'de> Visitor<'de> for Loose<'_> {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -644,16 +688,53 @@ impl<'de> Visitor<'de> for LooseVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Value, A::Error> {
         let mut array = Vec::new();
-        while let Some(Loose(item)) = items.next_element()? {
-            array.push(item);
+        if let (Some(source), Some(texts)) = (self.source, self.written) {
+            while let Some(item) = items.next_element()? {
+                let (value, text) = written(item, source);
+                array.push(value);
+                texts.push(text);
+            }
+        } else {
+            let item = || Loose {
+                source: self.source,
+                written: None,
+            };
+            while let Some(item) = items.next_element_seed(item())? {
+                array.push(item);
+            }
         }
         Ok(Value::Array(array))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Value, A::Error> {
         let mut map = Map::new();
-        while let Some((key, Loose(value))) = entries.next_entry::<String, Loose>()? {
+        let (mut enum_texts, mut const_text) = (Vec::new(), None);
+        while let Some(key) = entries.next_key::<String>()? {
+            let value = match (self.source, &*key) {
+                (Some(source), "const") => {
+                    let (value, text) = written(entries.next_value()?, source);
+                    const_text = text;
+                    value
+                }
+                (source, name) => entries.next_value_seed(Loose {
+                    source,
+                    written: (name == "enum").then_some(&mut enum_texts),
+                })?,
+            };
             map.insert(key, value);
+        }
+        let types = map.get("type").map(type_names).unwrap_or_default();
+        if types.contains(&"string") && types.iter().all(|ty| matches!(*ty, "string" | "null")) {
+            if let (Some(value), Some(text)) = (map.get_mut("const"), const_text) {
+                *value = text.into();
+            }
+            if let Some(Value::Array(values)) = map.get_mut("enum") {
+                for (value, text) in values.iter_mut().zip(enum_texts) {
+                    if let Some(text) = text {
+                        *value = text.into();
+                    }
+                }
+            }
         }
         Ok(Value::Object(map))
     }
@@ -776,6 +857,32 @@ mod tests {
             assert!(matches!(error, Error::Json(_)), "{source}: {error}");
             assert!(error.to_string().ends_with(place), "{source}: {error}");
         }
+    }
+
+    #[test]
+    fn numbers_among_texts_are_as_written() {
+        for (schema, expected) in [
+            (
+                "type: string, enum: [01, 3.10, 1.0, 0x1F, 1e3, -5, '07', a, true, null]",
+                r#"["01","3.10","1.0","0x1F","1e3","-5","07","a",true,null]"#,
+            ),
+            (
+                "enum: [&x 1.10, *x], type: [string, 'null']",
+                r#"["1.10","1.10"]"#,
+            ),
+            ("type: integer, enum: [01, 08, -007]", "[1,8,-7]"),
+            ("type: number, enum: [1.50, 2]", "[1.5,2]"),
+            ("type: [string, number], enum: [1.0]", "[1.0]"),
+            (
+                "enum: {type: string, enum: [1.0]}",
+                r#"{"type":"string","enum":["1.0"]}"#,
+            ),
+        ] {
+            let value = parse_value(format!("é: ß # x\na: {{{schema}}} # y").as_bytes()).unwrap();
+            assert_eq!(value["a"]["enum"].to_string(), expected, "{schema}");
+        }
+        let constant = parse_value(b"const: 3.10 # x\ntype: string").unwrap();
+        assert_eq!(constant["const"], "3.10");
     }
 
     #[test]
