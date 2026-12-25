@@ -555,7 +555,7 @@ def test_defaults_that_are_multiples_of_a_decimal():
         }
     )
     assert [warning.location for warning in generated.warnings] == ["M.rounded"]
-    assert generated.load()["#"]().model_dump(mode="json") == {"exact": "23573.55", "rounded": None}
+    assert generated.load()["#"]().model_dump(mode="json") == {"exact": 23573.55, "rounded": None}
 
 
 def test_load():

@@ -677,7 +677,7 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
         },
         Ty::Literal(values) => plain(values.contains(value)),
         Ty::Constrained(inner, constraints) => {
-            let decimal = matches!(**inner, Ty::Atom(Atom::Decimal));
+            let decimal = matches!(**inner, Ty::Atom(Atom::Decimal | Atom::NumberDecimal));
             if constraints.iter().all(|constraint| match constraint {
                 Constraint::Number("multiple_of", step) if decimal => {
                     is_exact_multiple(value, step)
