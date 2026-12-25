@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
 use crate::lower::integer_bound;
 use crate::names::field_name;
-use crate::pattern::{portable, python_reads};
+use crate::pattern::{Spelling, portable, python_reads};
 use crate::{Options, Warning};
 
 pub fn finalize(module: &mut Module, options: &Options) {
@@ -303,15 +303,33 @@ enum Engine {
     Neither,
 }
 
-/// Which engine reads a `portable` pattern.
+/// Which engine reads a pattern in its `portable` spelling.
 fn engine(pattern: &str) -> Engine {
-    if regex::Regex::new(pattern).is_ok() {
-        Engine::Rust
-    } else if fancy_regex::Regex::new(pattern).is_ok() && python_reads(pattern) {
+    let rust = portable(pattern, Spelling::Rust);
+    if regex::Regex::new(&rust).is_ok() {
+        return Engine::Rust;
+    }
+    let python = portable(pattern, Spelling::Python);
+    if fancy_regex::Regex::new(&for_fancy_regex(&python)).is_ok() && python_reads(&python) {
         Engine::Python
     } else {
         Engine::Neither
     }
+}
+
+/// A `portable` pattern without the flags for ASCII, which `fancy_regex` doesn't have: `é` is a
+/// letter for its `\b`.
+fn for_fancy_regex(pattern: &str) -> String {
+    let mut pattern = pattern.to_owned();
+    for (flagged, plain) in [
+        (r"(?a:\b)", r"\b"),
+        (r"(?a:\B)", r"\B"),
+        (r"(?-u:\b)", r"\b"),
+        (r"(?-u:\B)", r"\B"),
+    ] {
+        pattern = pattern.replace(flagged, plain);
+    }
+    pattern
 }
 
 /// Leave out patterns no engine reads, and mark those for Python's `re`.
@@ -329,7 +347,7 @@ fn settle_patterns(module: &mut Module) {
                 };
                 let engine = engines
                     .entry(pattern.clone())
-                    .or_insert_with(|| engine(&portable(pattern)));
+                    .or_insert_with(|| engine(pattern));
                 if *engine == Engine::Neither {
                     dropped.push((id, path.to_string(), pattern.clone()));
                 }
@@ -345,7 +363,7 @@ fn settle_patterns(module: &mut Module) {
         );
     }
     let as_it_is = |(pattern, engine): (&String, &Engine)| {
-        *engine == Engine::Rust && portable(pattern) == **pattern
+        *engine == Engine::Rust && portable(pattern, Spelling::Rust) == **pattern
     };
     if engines.iter().all(as_it_is) {
         return;
@@ -356,9 +374,13 @@ fn settle_patterns(module: &mut Module) {
                 .into_iter()
                 .filter_map(|constraint| match constraint {
                     Constraint::Pattern(pattern) => match engines[&pattern] {
-                        Engine::Rust => Some(Constraint::Pattern(portable(&pattern).into())),
+                        Engine::Rust => {
+                            let pattern = portable(&pattern, Spelling::Rust);
+                            Some(Constraint::Pattern(pattern.into()))
+                        }
                         Engine::Python => {
-                            Some(Constraint::PythonPattern(portable(&pattern).into()))
+                            let pattern = portable(&pattern, Spelling::Python);
+                            Some(Constraint::PythonPattern(pattern.into()))
                         }
                         Engine::Neither => None,
                     },
@@ -785,7 +807,8 @@ fn satisfies(constraint: &Constraint, value: &Value) -> bool {
             let Some(text) = value.as_str() else {
                 return true;
             };
-            fancy_regex::Regex::new(pattern).is_ok_and(|p| p.is_match(text).unwrap_or(false))
+            let pattern = for_fancy_regex(pattern);
+            fancy_regex::Regex::new(&pattern).is_ok_and(|p| p.is_match(text).unwrap_or(false))
         }
     }
 }

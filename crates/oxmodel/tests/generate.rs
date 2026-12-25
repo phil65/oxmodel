@@ -616,6 +616,8 @@ fn patterns_and_their_engines() {
         }},
         "B": {"type": "object", "properties": {"x": {"type": "string", "pattern": "^\\d+$"}}},
         "Set": {"type": "string", "pattern": "^[+--/]$"},
+        "Word": {"type": "string", "pattern": "\\ba\\b"},
+        "NoDigit": {"type": "string", "pattern": "^(?!.*\\d\\b)[\\W]+$"},
     });
     check(
         &body(&schemas),
@@ -630,10 +632,19 @@ class A(BaseModel):
 
 
 class B(BaseModel):
-    x: Annotated[str, Field(pattern="^\\d+$")] | None = None
+    x: Annotated[str, Field(pattern="^[0-9]+$")] | None = None
 
 
 type Set = Annotated[str, Field(pattern="^[+-\\-/]$")]
+
+type Word = Annotated[str, Field(pattern="(?-u:\\b)a(?-u:\\b)")]
+
+type NoDigit = Annotated[
+    str,
+    Field(
+        pattern=re.compile("^(?!.*[0-9](?a:\\b))[\\x00-/:-@\\[-\\^`{-\\U0010FFFF]+$")
+    ),
+]
 "#,
     );
     assert_eq!(
@@ -1555,7 +1566,7 @@ type Text = str
 
 type Direct = str | AwareDatetime
 
-type Pattern = Annotated[str, Field(pattern="^\\d+$")] | AwareDatetime
+type Pattern = Annotated[str, Field(pattern="^[0-9]+$")] | AwareDatetime
 
 type Aliased = Text | When
 

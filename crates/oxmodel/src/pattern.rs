@@ -4,17 +4,24 @@ use std::borrow::Cow;
 
 use crate::names::is_identifier;
 
+/// How an engine writes a `\b` or `\B` that only knows the letters of ASCII.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Spelling {
+    Rust,
+    Python,
+}
+
 /// The pattern in a spelling that means the same to `regex` and `re`.
 ///
 /// In a class, `[`, `--`, `&&` and `~~` are only characters in ECMA-262, but nested classes and
 /// set operations in Rust (and maybe in a later Python). `\<` and `\>` are the characters too,
-/// not the ends of a word.
-pub fn portable(pattern: &str) -> Cow<'_, str> {
-    rewrite(pattern).map_or(Cow::Borrowed(pattern), Cow::Owned)
+/// not the ends of a word. `\d`, `\w` and `\b` are about ASCII only.
+pub fn portable(pattern: &str, spelling: Spelling) -> Cow<'_, str> {
+    rewrite(pattern, spelling).map_or(Cow::Borrowed(pattern), Cow::Owned)
 }
 
 /// `None` if nothing has to change, or the pattern is not understood.
-fn rewrite(pattern: &str) -> Option<String> {
+fn rewrite(pattern: &str, spelling: Spelling) -> Option<String> {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut changed = false;
     let mut rest = pattern;
@@ -22,7 +29,7 @@ fn rewrite(pattern: &str) -> Option<String> {
         if c == '[' {
             let end = class_end(rest)?;
             let class = &rest[..end];
-            let clear = class_is_clear(class);
+            let clear = class_is_clear(class) && !has_ascii_shorthand(class);
             changed |= !clear;
             if clear {
                 out.push_str(class);
@@ -32,13 +39,53 @@ fn rewrite(pattern: &str) -> Option<String> {
             rest = &rest[end..];
         } else {
             let atom = atom(rest);
-            let text = angle_bracket(atom).unwrap_or(atom);
+            let text = angle_bracket(atom)
+                .or_else(|| ascii_shorthand(atom, spelling))
+                .unwrap_or(atom);
             changed |= text != atom;
             out.push_str(text);
             rest = &rest[atom.len()..];
         }
     }
     changed.then_some(out)
+}
+
+/// Shorthands that Rust and Python read as Unicode: `é` is a `\w` there.
+fn ascii_shorthand(atom: &str, spelling: Spelling) -> Option<&'static str> {
+    Some(match (atom, spelling) {
+        (r"\d", _) => "[0-9]",
+        (r"\D", _) => "[^0-9]",
+        (r"\w", _) => "[A-Za-z0-9_]",
+        (r"\W", _) => "[^A-Za-z0-9_]",
+        (r"\b", Spelling::Rust) => r"(?-u:\b)",
+        (r"\B", Spelling::Rust) => r"(?-u:\B)",
+        (r"\b", Spelling::Python) => r"(?a:\b)",
+        (r"\B", Spelling::Python) => r"(?a:\B)",
+        _ => return None,
+    })
+}
+
+/// The same inside of a class.
+fn ascii_ranges(atom: &str) -> Option<&'static str> {
+    Some(match atom {
+        r"\d" => "0-9",
+        r"\D" => r"\x00-/:-\U0010FFFF",
+        r"\w" => "A-Za-z0-9_",
+        r"\W" => r"\x00-/:-@\[-\^`{-\U0010FFFF",
+        _ => return None,
+    })
+}
+
+fn has_ascii_shorthand(class: &str) -> bool {
+    let mut rest = class;
+    while !rest.is_empty() {
+        let atom = atom(rest);
+        if ascii_ranges(atom).is_some() {
+            return true;
+        }
+        rest = &rest[atom.len()..];
+    }
+    false
 }
 
 /// A character, or an escape (`\d`, `\x41`; of an unknown one, only the first character).
@@ -102,7 +149,8 @@ fn escape_class(class: &str, out: &mut String) {
         if matches!(atom, "-" | "&" | "~" | "[") {
             out.push('\\');
         }
-        out.push_str(angle_bracket(atom).unwrap_or(atom));
+        let text = angle_bracket(atom).or_else(|| ascii_ranges(atom));
+        out.push_str(text.unwrap_or(atom));
     };
     let start = class_start(class);
     out.push_str(&class[..start]);
@@ -161,6 +209,12 @@ impl<'a> Python<'a> {
         // Whether something comes before that can be repeated.
         let mut operand = false;
         while let Some(c) = rest.chars().next() {
+            // What `portable` makes of `\b` and `\B`
+            let boundary = rest.strip_prefix(r"(?a:\b)");
+            if let Some(after) = boundary.or_else(|| rest.strip_prefix(r"(?a:\B)")) {
+                (operand, rest) = (false, after);
+                continue;
+            }
             let quantifier = quantifier(rest)?;
             // Look-behind needs a fixed length.
             let look_behind = self.open.iter().any(|group| group.look_behind);
@@ -280,6 +334,7 @@ fn escape_length(text: &str) -> Option<usize> {
         'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'n' | 'r' | 't' | 'f' | 'v' => Some(2),
         'x' => hex(2),
         'u' => hex(4),
+        'U' => hex(8),
         c if c.is_ascii_alphanumeric() => None,
         c => Some(1 + c.len_utf8()),
     }
@@ -324,18 +379,40 @@ mod tests {
             (r"^[--/]$", r"^[\--/]$"),
             (r"^[a-z&&b]+$", r"^[a-z\&\&b]+$"),
             (r"^[~~]&&--$", r"^[\~\~]&&--$"),
-            (r"^\<\w+\>$", r"^<\w+>$"),
+            (r"^\<a+\>$", r"^<a+>$"),
             (r"[\<a\\\<]", r"[<a\\<]"),
             (r"[^[\]]", r"[^\[\]]"),
             (r"[a[b]c]", r"[a\[b]c]"),
-            (r"[\w--.]", r"[\w\-\-.]"),
+            (r"[\s--.]", r"[\s\-\-.]"),
             (r"[\x41-\x5a--]", r"[\x41-\x5a\-\-]"),
             (r"\\[a-z-]\[--]", r"\\[a-z-]\[--]"),
             (r"[[", r"[["),
             (r"[]--]", r"[]--]"),
         ] {
-            assert_eq!(portable(pattern), expected, "{pattern}");
+            assert_eq!(portable(pattern, Spelling::Rust), expected, "{pattern}");
         }
+    }
+
+    #[test]
+    fn shorthands_are_about_ascii() {
+        for (pattern, expected) in [
+            (r"^\d\D\w\W$", r"^[0-9][^0-9][A-Za-z0-9_][^A-Za-z0-9_]$"),
+            (r"[\w.-]", r"[A-Za-z0-9_.\-]"),
+            (r"[^\d_]\s", r"[^0-9_]\s"),
+            (r"[\W_]", r"[\x00-/:-@\[-\^`{-\U0010FFFF_]"),
+            (r"[\D]", r"[\x00-/:-\U0010FFFF]"),
+            (r"\\d[\\w][\s\S]", r"\\d[\\w][\s\S]"),
+        ] {
+            for spelling in [Spelling::Rust, Spelling::Python] {
+                assert_eq!(portable(pattern, spelling), expected, "{pattern}");
+            }
+            assert!(
+                python_reads(&portable(pattern, Spelling::Python)),
+                "{pattern}"
+            );
+        }
+        assert_eq!(portable(r"\b\B", Spelling::Rust), r"(?-u:\b)(?-u:\B)");
+        assert_eq!(portable(r"\b\B", Spelling::Python), r"(?a:\b)(?a:\B)");
     }
 
     #[test]
@@ -348,6 +425,7 @@ mod tests {
             r"[\]a\-z\x41-\x5a\u0020-\u007e\w]",
             r"[^\w-]\u0020\.\/é",
             r"a||b--c",
+            r"(?a:\b)a(?<=a(?a:\B))",
         ] {
             assert!(python_reads(pattern), "{pattern}");
         }
@@ -384,6 +462,7 @@ mod tests {
             r"(a)(?<=\1)",
             r"a(?i)b",
             r"(?U)a",
+            r"(?a:\w)",
         ] {
             assert!(!python_reads(pattern), "{pattern}");
         }
