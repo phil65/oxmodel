@@ -449,6 +449,20 @@ def test_parameters():
         module.ListPetsHeaders.model_validate({})
 
 
+def test_names_python_normalizes():
+    wide, decomposed = "\uff26ield", "cafe\u0301"
+    properties = {
+        "\u00b5s": {"type": "integer", "description": "Microseconds."},
+        "\u03bcs": {"type": "integer"},
+        decomposed: {"$ref": f"#/$defs/{wide}"},
+    }
+    schema = {"title": "M", "required": ["\u00b5s"], "properties": properties}
+    types = oxmodel.generate(schema | {"$defs": {wide: {"type": "string"}}}).load()
+    assert types.keys() == {"#", wide}
+    data = {"\u00b5s": 1, "\u03bcs": 2, decomposed: "x"}
+    assert types["#"].model_validate(data).model_dump() == data
+
+
 def test_load_a_property_called_config():
     names = {"Config": {"type": "string", "description": "The config."}, "a-b": {}}
     model = oxmodel.generate({"title": "M", "properties": names}).load()["#"]

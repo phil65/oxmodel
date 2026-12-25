@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use unicode_ident::{is_xid_continue, is_xid_start};
+use unicode_normalization::UnicodeNormalization;
 
 const KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
@@ -71,6 +72,16 @@ pub fn is_keyword(name: &str) -> bool {
     KEYWORDS.contains(&name)
 }
 
+/// The form in which Python knows an identifier: `µs` with the micro sign is the same name as with
+/// the Greek letter.
+fn normalize(name: String) -> String {
+    if name.is_ascii() {
+        name
+    } else {
+        name.nfkc().collect()
+    }
+}
+
 /// `simple-user` → `SimpleUser`, `cvss_v3` → `CvssV3`; capitals inside words stay.
 pub fn pascal_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -85,7 +96,7 @@ pub fn pascal_case(name: &str) -> String {
             out.push(c);
         }
     }
-    out
+    normalize(out)
 }
 
 /// `userID` → `user_id`, `HTTPServer` → `http_server`.
@@ -181,8 +192,8 @@ impl TypeNames {
 
     /// Take a name, with a number if it is in use (`Pet`, `Pet2`, ...).
     pub fn take(&mut self, name: &str) -> String {
-        let mut candidate = String::from(name);
-        if RESERVED_TYPES.contains(&name) {
+        let mut candidate = normalize(name.into());
+        if RESERVED_TYPES.contains(&&*candidate) {
             candidate.push_str("Model");
         }
         let stem = candidate.clone();
@@ -239,6 +250,7 @@ fn sanitize_field(wire: &str) -> String {
             name.push('_');
         }
     }
+    let name = normalize(name);
     // A leading underscore makes a private attribute.
     let trimmed = name.trim_start_matches('_');
     let trimmed = if is_identifier(wire) {
@@ -268,6 +280,8 @@ mod tests {
             ("", "Model"),
             ("none", "ModelNone"),
             ("größe", "Größe"),
+            ("cafe\u{301}", "Café"),
+            ("\u{ff26}ield", "Field"),
         ] {
             assert_eq!(TypeNames::candidate(text), name);
         }
@@ -275,6 +289,7 @@ mod tests {
         assert_eq!(names.take("Pet"), "Pet");
         assert_eq!(names.take("Pet"), "Pet2");
         assert_eq!(names.take("Field"), "FieldModel");
+        assert_eq!(names.take("\u{ff26}ield"), "FieldModel2");
         assert_eq!(names.take("Sha1"), "Sha1");
         assert_eq!(names.take("Sha1"), "Sha1_2");
     }
@@ -296,6 +311,9 @@ mod tests {
             ("model_config", "model_config_"),
             ("2fa", "field_2fa"),
             ("trailing_", "trailing_"),
+            ("\u{b5}s", "\u{3bc}s"),
+            ("cafe\u{301}", "café"),
+            ("\u{ff43}lass", "class_"),
             ("a[]", "a"),
             ("", "field"),
             ("***", "field"),
