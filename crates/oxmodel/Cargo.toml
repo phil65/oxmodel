@@ -21,3 +21,4 @@ serde_json.workspace = true
 thiserror.workspace = true
 typed-arena.workspace = true
 unicode-ident.workspace = true
+unicode-normalization.workspace = true

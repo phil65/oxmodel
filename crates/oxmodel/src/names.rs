@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use unicode_ident::{is_xid_continue, is_xid_start};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::unicode::{is_continue, is_start};
 
 const KEYWORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
@@ -28,8 +30,10 @@ const RESERVED_TYPES: &[&str] = &[
     "UUID",
 ];
 
-/// Attributes of `BaseModel` a field would hide.
+/// Attributes of `BaseModel` a field would hide, and `Config`, which Pydantic takes for the
+/// configuration.
 const RESERVED_FIELDS: &[&str] = &[
+    "Config",
     "construct",
     "copy",
     "dict",
@@ -62,11 +66,21 @@ const RESERVED_FIELDS: &[&str] = &[
 
 pub fn is_identifier(name: &str) -> bool {
     let mut chars = name.chars();
-    chars.next().is_some_and(|c| c == '_' || is_xid_start(c)) && chars.all(is_xid_continue)
+    chars.next().is_some_and(|c| c == '_' || is_start(c)) && chars.all(is_continue)
 }
 
 pub fn is_keyword(name: &str) -> bool {
     KEYWORDS.contains(&name)
+}
+
+/// The form in which Python knows an identifier: `µs` with the micro sign is the same name as with
+/// the Greek letter.
+fn normalize(name: String) -> String {
+    if name.is_ascii() {
+        name
+    } else {
+        name.nfkc().collect()
+    }
 }
 
 /// `simple-user` → `SimpleUser`, `cvss_v3` → `CvssV3`; capitals inside words stay.
@@ -74,16 +88,21 @@ pub fn pascal_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut start = true;
     for c in name.chars() {
-        if c == '_' || !is_xid_continue(c) {
+        if c == '_' || !is_continue(c) {
             start = true;
         } else if start {
-            out.extend(c.to_uppercase());
+            // Some letters are older than their capital.
+            if c.to_uppercase().all(is_continue) {
+                out.extend(c.to_uppercase());
+            } else {
+                out.push(c);
+            }
             start = false;
         } else {
             out.push(c);
         }
     }
-    out
+    normalize(out)
 }
 
 /// `userID` → `user_id`, `HTTPServer` → `http_server`.
@@ -168,7 +187,7 @@ impl TypeNames {
         let name = pascal_case(text);
         match name.chars().next() {
             None => "Model".into(),
-            Some(c) if is_xid_start(c) && !is_keyword(&name) => name,
+            Some(c) if is_start(c) && !is_keyword(&name) => name,
             Some(_) => format!("Model{name}"),
         }
     }
@@ -179,8 +198,8 @@ impl TypeNames {
 
     /// Take a name, with a number if it is in use (`Pet`, `Pet2`, ...).
     pub fn take(&mut self, name: &str) -> String {
-        let mut candidate = String::from(name);
-        if RESERVED_TYPES.contains(&name) {
+        let mut candidate = normalize(name.into());
+        if RESERVED_TYPES.contains(&&*candidate) {
             candidate.push_str("Model");
         }
         let stem = candidate.clone();
@@ -231,12 +250,13 @@ fn sanitize_field(wire: &str) -> String {
     };
     let mut name = String::from(prefix);
     for c in rest.chars() {
-        if is_xid_continue(c) {
+        if is_continue(c) {
             name.push(c);
         } else if !name.ends_with('_') {
             name.push('_');
         }
     }
+    let name = normalize(name);
     // A leading underscore makes a private attribute.
     let trimmed = name.trim_start_matches('_');
     let trimmed = if is_identifier(wire) {
@@ -246,7 +266,7 @@ fn sanitize_field(wire: &str) -> String {
     };
     match trimmed.chars().next() {
         None => "field".into(),
-        Some(c) if is_xid_start(c) => trimmed.into(),
+        Some(c) if is_start(c) => trimmed.into(),
         Some(_) => format!("field_{trimmed}"),
     }
 }
@@ -266,6 +286,10 @@ mod tests {
             ("", "Model"),
             ("none", "ModelNone"),
             ("größe", "Größe"),
+            ("cafe\u{301}", "Café"),
+            ("名前・カナ", "名前カナ"),
+            ("\u{19b}a", "\u{19b}a"),
+            ("\u{ff26}ield", "Field"),
         ] {
             assert_eq!(TypeNames::candidate(text), name);
         }
@@ -273,6 +297,7 @@ mod tests {
         assert_eq!(names.take("Pet"), "Pet");
         assert_eq!(names.take("Pet"), "Pet2");
         assert_eq!(names.take("Field"), "FieldModel");
+        assert_eq!(names.take("\u{ff26}ield"), "FieldModel2");
         assert_eq!(names.take("Sha1"), "Sha1");
         assert_eq!(names.take("Sha1"), "Sha1_2");
     }
@@ -290,9 +315,15 @@ mod tests {
             ("content-type", "content_type"),
             ("in", "in_"),
             ("schema", "schema_"),
+            ("Config", "config"),
             ("model_config", "model_config_"),
             ("2fa", "field_2fa"),
             ("trailing_", "trailing_"),
+            ("\u{b5}s", "\u{3bc}s"),
+            ("cafe\u{301}", "café"),
+            ("名前・カナ", "名前_カナ"),
+            ("\u{558}", "field"),
+            ("\u{ff43}lass", "class_"),
             ("a[]", "a"),
             ("", "field"),
             ("***", "field"),

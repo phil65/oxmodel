@@ -18,6 +18,7 @@ mod operations;
 mod order;
 mod parameters;
 mod python;
+mod unicode;
 mod uri;
 
 use std::fmt;

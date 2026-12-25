@@ -449,6 +449,37 @@ def test_parameters():
         module.ListPetsHeaders.model_validate({})
 
 
+def test_names_python_normalizes():
+    wide, decomposed = "\uff26ield", "cafe\u0301"
+    properties = {
+        "\u00b5s": {"type": "integer", "description": "Microseconds."},
+        "\u03bcs": {"type": "integer"},
+        decomposed: {"$ref": f"#/$defs/{wide}"},
+    }
+    schema = {"title": "M", "required": ["\u00b5s"], "properties": properties}
+    types = oxmodel.generate(schema | {"$defs": {wide: {"type": "string"}}}).load()
+    assert types.keys() == {"#", wide}
+    data = {"\u00b5s": 1, "\u03bcs": 2, decomposed: "x"}
+    assert types["#"].model_validate(data).model_dump() == data
+
+
+def test_letters_python_does_not_know():
+    names = ["\u0558", "\u30fb", "a\u30fbb", "\U0003d000x", "\u019b"]
+    schema = {"title": "M", "properties": {name: {"$ref": f"#/$defs/{name}"} for name in names}}
+    schema["$defs"] = {name: {"properties": {name: {"type": "string"}}} for name in names}
+    code = oxmodel.generate(schema).code
+    assert "\ua7dc" not in code  # the capital of the last one is newer than itself
+    model = oxmodel.generate(schema).load()["#"]
+    data = {name: {name: "x"} for name in names}
+    assert model.model_validate(data).model_dump() == data
+
+
+def test_load_a_property_called_config():
+    names = {"Config": {"type": "string", "description": "The config."}, "a-b": {}}
+    model = oxmodel.generate({"title": "M", "properties": names}).load()["#"]
+    assert model(config="x").model_dump(exclude_unset=True) == {"Config": "x"}
+
+
 def test_types_module():
     schemas = {
         "Kind": {"enum": ["cat", "dog"]},
