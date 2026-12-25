@@ -71,6 +71,8 @@ const CONDITIONAL: &[&str] = &[
     "$recursiveRef",
 ];
 
+const COUNT_NOT_CHECKED: &str = "the number of properties is not checked";
+
 /// The name of the document's own schema in [`Module::names`].
 const ROOT: &str = "#";
 
@@ -243,8 +245,12 @@ impl Shape<'_> {
 
 /// How several object parts become a type.
 enum ObjectPlan<'a> {
-    /// The other parts add nothing to a referenced class.
-    Same(DefId),
+    /// The other parts add nothing to a referenced class but what isn't checked.
+    Same {
+        class: DefId,
+        required: Vec<&'a str>,
+        count: bool,
+    },
     Dict(Shape<'a>),
     Class {
         base: Option<(DefId, Shape<'a>)>,
@@ -1242,7 +1248,18 @@ impl<'a> Lowerer<'a> {
                     | (ExtraSchema::Forbid, ExtraSchema::Forbid)
             );
             if shape.props.is_empty() && same_extra {
-                return ObjectPlan::Same(base);
+                let known = |name: &str| {
+                    base_shape.props.contains_key(name) || base_shape.required.contains(name)
+                };
+                let required = shape.required.iter().copied();
+                return ObjectPlan::Same {
+                    class: base,
+                    required: required.filter(|name| !known(name)).collect(),
+                    count: shape
+                        .count
+                        .iter()
+                        .any(|limit| !base_shape.count.contains(limit)),
+                };
             }
             return ObjectPlan::Class {
                 base: Some((base, base_shape)),
@@ -1265,8 +1282,19 @@ impl<'a> Lowerer<'a> {
         key: &[PartKey],
     ) -> Ty {
         let (base, shape) = match plan {
-            ObjectPlan::Same(id) => return Ty::Named(id),
+            ObjectPlan::Same {
+                class,
+                required,
+                count,
+            } => {
+                self.warn_undefined(&required);
+                if count {
+                    self.warn(COUNT_NOT_CHECKED);
+                }
+                return Ty::Named(class);
+            }
             ObjectPlan::Dict(shape) => {
+                self.warn_undefined(&shape.required);
                 let value = match shape.extra {
                     ExtraSchema::Typed(schema) => self.lower_inner(schema, target, "Value", "{}"),
                     _ => Ty::ANY,
@@ -1276,7 +1304,7 @@ impl<'a> Lowerer<'a> {
             ObjectPlan::Class { base, shape } => (base, shape),
         };
         if !shape.count.is_empty() {
-            self.warn("the number of properties is not checked");
+            self.warn(COUNT_NOT_CHECKED);
         }
         let class = Class {
             base: base.as_ref().map(|(id, _)| *id),
@@ -1317,11 +1345,8 @@ impl<'a> Lowerer<'a> {
                     .as_ref()
                     .is_some_and(|(_, shape)| shape.props.contains_key(name))
         };
-        for name in shape.required.iter().filter(|name| !known(name)) {
-            self.warn(format!(
-                "required property {name:?} is not defined: not checked"
-            ));
-        }
+        let undefined = shape.required.iter().filter(|name| !known(name));
+        self.warn_undefined(undefined);
         let extra = match shape.extra {
             ExtraSchema::Unspecified => Extra::Unspecified,
             ExtraSchema::Allow => Extra::Allow,
@@ -1337,6 +1362,14 @@ impl<'a> Lowerer<'a> {
             ..class
         });
         Ty::Named(id)
+    }
+
+    fn warn_undefined<'n>(&mut self, names: impl IntoIterator<Item = &'n &'n str>) {
+        for name in names {
+            self.warn(format!(
+                "required property {name:?} is not defined: not checked"
+            ));
+        }
     }
 
     /// Lower a schema inside another one.
