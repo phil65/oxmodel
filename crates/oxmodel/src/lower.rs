@@ -1565,7 +1565,7 @@ impl<'a> Lowerer<'a> {
         let string = schema
             .get("type")
             .is_some_and(|t| type_names(t) == ["string"]);
-        let mut literals: Vec<Value> = Vec::new();
+        let mut literals: IndexSet<Value> = IndexSet::new();
         for value in values {
             let value = match value {
                 Value::Null => continue,
@@ -1581,9 +1581,7 @@ impl<'a> Lowerer<'a> {
                 }
                 other => other.clone(),
             };
-            if !literals.contains(&value) {
-                literals.push(value);
-            }
+            literals.insert(value);
         }
         if literals.is_empty() {
             let null = values.contains(&Value::Null);
@@ -1592,7 +1590,7 @@ impl<'a> Lowerer<'a> {
             }
             return null.then_some(Ty::Atom(Atom::None));
         }
-        Some(Ty::Literal(literals))
+        Some(Ty::Literal(literals.into_iter().collect()))
     }
 
     fn lower_string(&mut self, schema: &Value) -> Ty {
