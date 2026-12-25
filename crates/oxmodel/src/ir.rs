@@ -20,6 +20,8 @@ pub enum Atom {
     Bytes,
     Base64,
     Decimal,
+    /// `type: number, format: decimal`: `Decimal` in Python, written back as a JSON number.
+    NumberDecimal,
     Date,
     DateTime,
     Time,
@@ -42,7 +44,7 @@ impl Atom {
             Self::Str => "str",
             Self::Bytes => "bytes",
             Self::Base64 => "Base64Bytes",
-            Self::Decimal => "Decimal",
+            Self::Decimal | Self::NumberDecimal => "Decimal",
             Self::Date => "dt.date",
             Self::DateTime => "AwareDatetime",
             Self::Time => "dt.time",
