@@ -323,6 +323,54 @@ type HighPort = Annotated[int, Field(ge=1024, le=65535)]
 }
 
 #[test]
+fn all_of_with_scalars_loses_nothing_silently() {
+    let schemas = json!({
+        "Even": {"type": "integer", "multipleOf": 2},
+        "Six": {"allOf": [{"$ref": "#/components/schemas/Even"}, {"multipleOf": 3}]},
+        "Slug": {"type": "string", "pattern": "^[a-z-]+$"},
+        "XSlug": {"$ref": "#/components/schemas/Slug", "pattern": "^x-"},
+        "Letter": {"allOf": [{"type": "string", "enum": ["a", "b"]}, {"pattern": "^a"}]},
+        "One": {"allOf": [{"enum": ["a", "b"]}, {"const": "b"}]},
+        "None": {"allOf": [{"enum": ["a", "b"]}, {"const": "c"}]},
+        "Large": {"type": "integer", "enum": [1, 5, 10], "minimum": 5},
+        "Id": {"allOf": [{"type": "string", "format": "uuid"}, {"format": "x-id"}]},
+        "Both": {"allOf": [{"type": "string", "format": "uuid"}, {"format": "date"}]},
+    });
+    check(
+        &body(&schemas),
+        r#"
+type Even = Annotated[int, Field(multiple_of=2)]
+
+type Six = Annotated[int, Field(multiple_of=6)]
+
+type Slug = Annotated[str, Field(pattern="^[a-z-]+$")]
+
+type XSlug = Annotated[str, Field(pattern="^x-")]
+
+type Letter = Literal["a"]
+
+type One = Literal["b"]
+
+type ModelNone = Literal["c"]
+
+type Large = Literal[5, 10]
+
+type Id = UUID
+
+type Both = str
+"#,
+    );
+    assert_eq!(
+        warnings(&schemas),
+        [
+            "XSlug: only one `pattern` in `allOf` is checked, not \"^[a-z-]+$\"",
+            "ModelNone: no value of `enum` or `const` matches the keywords next to it: these are not checked",
+            "Both: no text has both formats in `allOf`, \"uuid\" and \"date\": not checked",
+        ]
+    );
+}
+
+#[test]
 fn unions_next_to_properties_are_distributed() {
     check(
         &body(&json!({

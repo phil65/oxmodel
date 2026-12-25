@@ -13,7 +13,7 @@ use typed_arena::Arena;
 use crate::document::{Document, Named, document_name, is_inside_schema, normalize_ref, unescape};
 use crate::external::SIBLINGS;
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
-use crate::merge::{merge, type_names};
+use crate::merge::{merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
 use crate::{Error, Options, Warning};
 
@@ -1019,7 +1019,9 @@ impl<'a> Lowerer<'a> {
                 self.lower_object(plan, whole, target, key)
             }
             (false, _) => {
-                let merged = self.arena.alloc(merge(&own));
+                let (merged, lost) = merge(&own);
+                lost.into_iter().for_each(|message| self.warn(message));
+                let merged = self.arena.alloc(merged);
                 self.lower_simple(merged, target)
             }
         }
@@ -1456,13 +1458,21 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_simple(&mut self, schema: &'a Value, target: &Target) -> Ty {
-        let literal = match (schema.get("const"), schema.get("enum")) {
-            (Some(value), _) => self.lower_literal(std::slice::from_ref(value), schema),
-            (None, Some(Value::Array(values))) => self.lower_literal(values, schema),
+        let values = match (schema.get("const"), schema.get("enum")) {
+            (Some(value), _) => Some(std::slice::from_ref(value)),
+            (None, Some(Value::Array(values))) => Some(values.as_slice()),
             _ => None,
         };
-        if let Some(literal) = literal {
-            return literal;
+        if let Some(values) = values {
+            let permitted = values.iter().filter(|v| v.is_null() || permits(schema, v));
+            let mut permitted: Vec<Value> = permitted.cloned().collect();
+            if permitted.iter().all(Value::is_null) && permitted.len() < values.len() {
+                self.warn("no value of `enum` or `const` matches the keywords next to it: these are not checked");
+                permitted = values.to_vec();
+            }
+            if let Some(literal) = self.lower_literal(&permitted, schema) {
+                return literal;
+            }
         }
         let types = schema.get("type").map(type_names).unwrap_or_default();
         let types: Vec<&str> = types.into_iter().filter(|name| *name != "null").collect();
