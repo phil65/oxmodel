@@ -421,7 +421,8 @@ pub fn parse_value(source: &[u8]) -> Result<Value, Error> {
     let text = std::str::from_utf8(source)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim_start().starts_with('{') {
-        Ok(serde_json::from_str(text)?)
+        // YAML can start like this, too: `{a: 1}`
+        serde_json::from_str(text).or_else(|e| parse_yaml(text).map_err(|_| Error::Json(e)))
     } else {
         parse_yaml(text)
     }
@@ -558,6 +559,19 @@ mod tests {
             let doc = Document::parse(source.as_bytes(), None, None);
             assert!(doc.is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn yaml_can_start_like_json() {
+        let value = serde_json::json!({"type": "object", "enum": [1, "b"]});
+        for source in [
+            "{type: object, enum: [1, b]}",
+            "{\"type\": \"object\", # a comment\n\"enum\": [1, \"b\",],}",
+        ] {
+            assert_eq!(parse_value(source.as_bytes()).unwrap(), value, "{source}");
+        }
+        let error = parse_value(b"{\"type\": \"object\"").unwrap_err();
+        assert!(matches!(error, Error::Json(_)), "{error}");
     }
 
     #[test]
