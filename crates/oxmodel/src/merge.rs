@@ -1,5 +1,6 @@
 //! Combining scalar and array schemas that all have to hold (`allOf`).
 
+use fancy_regex::Regex;
 use serde_json::{Map, Value, json};
 
 /// One schema for several without properties, and messages about what it doesn't express. What
@@ -74,11 +75,12 @@ fn combine(key: &str, a: &Value, b: &Value, lost: &mut Vec<String>) -> Value {
                 let both = first.iter().filter(|v| second.iter().any(|w| same(v, w)));
                 let both: Vec<Value> = both.cloned().collect();
                 if both.is_empty() {
+                    // Often a schema that means to replace the values of another one
                     lost.push(
-                        "no value is in all `enum`s of `allOf`: only the last one is checked"
+                        "no value is in all `enum`s of `allOf`: the values of all are accepted"
                             .into(),
                     );
-                    b.clone()
+                    first.iter().chain(second).cloned().collect()
                 } else {
                     both.into()
                 }
@@ -172,8 +174,15 @@ fn common_multiple(a: &Value, b: &Value) -> Option<Value> {
     Some(x.checked_div(divisor)?.checked_mul(y)?.into())
 }
 
-/// Whether a value of `enum` or `const` satisfies the keywords next to it; `true` if in doubt.
-pub fn permits(schema: &Value, value: &Value) -> bool {
+/// Tells whether a value of `enum` or `const` satisfies the keywords next to it; `true` if in
+/// doubt. One function for all values: a pattern can take 80 ms to compile.
+pub fn permits(schema: &Value) -> impl Fn(&Value) -> bool {
+    let pattern = schema.get("pattern").and_then(Value::as_str);
+    let pattern = pattern.and_then(compile);
+    move |value| fits(schema, pattern.as_ref(), value)
+}
+
+fn fits(schema: &Value, pattern: Option<&Regex>, value: &Value) -> bool {
     let types = schema.get("type").map(type_names).unwrap_or_default();
     let fits_type = types.is_empty()
         || types.iter().any(|name| match value {
@@ -212,10 +221,7 @@ pub fn permits(schema: &Value, value: &Value) -> bool {
             let length = || f64::from(u32::try_from(text.chars().count()).unwrap_or(u32::MAX));
             number("minLength").is_none_or(|min| length() >= min)
                 && number("maxLength").is_none_or(|max| length() <= max)
-                && schema
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .is_none_or(|pattern| matches(pattern, text))
+                && (!text.is_ascii() || pattern.is_none_or(|p| p.is_match(text).unwrap_or(true)))
         }
         _ => true,
     };
@@ -223,8 +229,9 @@ pub fn permits(schema: &Value, value: &Value) -> bool {
     fits_type && fits && listed.is_none_or(|listed| listed.iter().any(|other| same(other, value)))
 }
 
-/// Whether a text matches a pattern; `true` if Rust may read it in another way than ECMA-262.
-fn matches(pattern: &str, text: &str) -> bool {
+/// `None` for a pattern that Rust may read in another way than ECMA-262. It does so for texts
+/// with letters beyond ASCII too, see `fits`.
+fn compile(pattern: &str) -> Option<Regex> {
     let set_operations = ["--", "&&", "~~", r"\<", r"\>"];
     let mut in_class = false;
     let mut escaped = false;
@@ -235,13 +242,10 @@ fn matches(pattern: &str, text: &str) -> bool {
         in_class = (in_class && !(special && c == ']')) || (special && c == '[');
         nested
     });
-    if nested || !text.is_ascii() || set_operations.iter().any(|set| pattern.contains(set)) {
-        return true;
+    if nested || set_operations.iter().any(|set| pattern.contains(set)) {
+        return None;
     }
-    let Ok(pattern) = fancy_regex::Regex::new(pattern) else {
-        return true;
-    };
-    pattern.is_match(text).unwrap_or(true)
+    Regex::new(pattern).ok()
 }
 
 /// The value of `type` as a list.
@@ -292,7 +296,7 @@ mod tests {
             ("multipleOf", json!(u64::MAX), json!(2), json!(2)),
             ("format", json!("date"), json!("uuid"), json!(null)),
             ("const", json!("a"), json!("b"), json!("b")),
-            ("enum", json!(["a"]), json!(["b"]), json!(["b"])),
+            ("enum", json!(["a"]), json!(["b"]), json!(["a", "b"])),
             ("pattern", json!("^a"), json!("b$"), json!("b$")),
             (
                 "type",
@@ -361,7 +365,7 @@ mod tests {
         ] {
             for (values, expected) in [(good, true), (bad, false)] {
                 for value in values.as_array().unwrap() {
-                    assert_eq!(permits(&schema, value), expected, "{schema} {value}");
+                    assert_eq!(permits(&schema)(value), expected, "{schema} {value}");
                 }
             }
         }

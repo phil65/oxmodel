@@ -1497,7 +1497,8 @@ impl<'a> Lowerer<'a> {
             _ => None,
         };
         if let Some(values) = values {
-            let permitted = values.iter().filter(|v| v.is_null() || permits(schema, v));
+            let permits = permits(schema);
+            let permitted = values.iter().filter(|v| v.is_null() || permits(v));
             let mut permitted: Vec<Value> = permitted.cloned().collect();
             if permitted.iter().all(Value::is_null) && permitted.len() < values.len() {
                 self.warn("no value of `enum` or `const` matches the keywords next to it: these are not checked");
