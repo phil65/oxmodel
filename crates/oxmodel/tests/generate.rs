@@ -358,6 +358,8 @@ fn all_of_with_scalars_loses_nothing_silently() {
         "Large": {"type": "integer", "enum": [1, 5, 10], "minimum": 5},
         "Id": {"allOf": [{"type": "string", "format": "uuid"}, {"format": "x-id"}]},
         "Both": {"allOf": [{"type": "string", "format": "uuid"}, {"format": "date"}]},
+        "Other": {"allOf": [{"type": "string", "enum": ["a", "b"]}, {"enum": ["c", "a b"]}]},
+        "Match": {"type": "string", "enum": ["a", "b", "ä", "c1"], "pattern": "^[ac]\\w*$"},
     });
     check(
         &body(&schemas),
@@ -381,6 +383,10 @@ type Large = Literal[5, 10]
 type Id = UUID
 
 type Both = str
+
+type Other = Literal["a", "b", "c", "a b"]
+
+type Match = Literal["a", "ä", "c1"]
 "#,
     );
     assert_eq!(
@@ -389,6 +395,7 @@ type Both = str
             "XSlug: only one `pattern` in `allOf` is checked, not \"^[a-z-]+$\"",
             "ModelNone: no value of `enum` or `const` matches the keywords next to it: these are not checked",
             "Both: no text has both formats in `allOf`, \"uuid\" and \"date\": not checked",
+            "Other: no value is in all `enum`s of `allOf`: the values of all are accepted",
         ]
     );
 }
