@@ -544,6 +544,19 @@ def test_defaults_that_are_multiples():
     assert generated.load()["#"](**values).model_dump() == values
 
 
+def test_defaults_that_are_multiples_of_a_decimal():
+    number = {"type": "number", "format": "decimal", "multipleOf": 0.05}
+    defaults = {"exact": 23573.55, "rounded": 23573.550000000003}
+    generated = oxmodel.generate(
+        {
+            "title": "M",
+            "properties": {name: {**number, "default": value} for name, value in defaults.items()},
+        }
+    )
+    assert [warning.location for warning in generated.warnings] == ["M.rounded"]
+    assert generated.load()["#"]().model_dump(mode="json") == {"exact": "23573.55", "rounded": None}
+
+
 def test_load():
     class Base(BaseModel):
         def hello(self) -> str:

@@ -597,10 +597,13 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
         },
         Ty::Literal(values) => plain(values.contains(value)),
         Ty::Constrained(inner, constraints) => {
-            if constraints
-                .iter()
-                .all(|constraint| satisfies(constraint, value))
-            {
+            let decimal = matches!(**inner, Ty::Atom(Atom::Decimal));
+            if constraints.iter().all(|constraint| match constraint {
+                Constraint::Number("multiple_of", step) if decimal => {
+                    is_exact_multiple(value, step)
+                }
+                _ => satisfies(constraint, value),
+            }) {
                 fit(inner, value)
             } else {
                 Fit::No
@@ -720,6 +723,28 @@ fn is_multiple(value: &Value, step: &serde_json::Number) -> bool {
     rest <= tolerance || (rest - step).abs() <= tolerance
 }
 
+/// Without a tolerance, as Pydantic does it for `Decimal`; `false` if in doubt.
+fn is_exact_multiple(value: &Value, step: &serde_json::Number) -> bool {
+    /// Digits and exponent: `1.5` is (15, -1)
+    fn parts(number: &str) -> Option<(i128, i32)> {
+        let (digits, exponent) = number.split_once(['e', 'E']).unwrap_or((number, "0"));
+        let fraction = digits.split_once('.').map_or("", |(_, fraction)| fraction);
+        let exponent = exponent.parse::<i32>().ok()?;
+        let exponent = exponent.checked_sub(i32::try_from(fraction.len()).ok()?)?;
+        Some((digits.replace('.', "").parse().ok()?, exponent))
+    }
+    let rest = || {
+        let (value, value_exponent) = parts(&value.as_number()?.to_string())?;
+        let (step, step_exponent) = parts(&step.to_string())?;
+        let exponent = value_exponent.min(step_exponent);
+        let scaled = |digits: i128, own: i32| {
+            digits.checked_mul(10_i128.checked_pow(own.abs_diff(exponent))?)
+        };
+        scaled(value, value_exponent)?.checked_rem(scaled(step, step_exponent)?)
+    };
+    rest() == Some(0)
+}
+
 /// A rough check, strict enough that Pydantic accepts what passes.
 fn looks_valid(atom: Atom, text: &str) -> bool {
     const DATE: &str = concat!(
@@ -794,6 +819,27 @@ mod tests {
         assert!(is_multiple(&10_000_000_000_i64.into(), &2.into()));
         assert!(!is_multiple(&10_000_000_001_i64.into(), &2.into()));
         assert!(!is_multiple(&1.into(), &0.into()));
+    }
+
+    #[test]
+    fn multiples_of_decimals() {
+        for (value, step, expected) in [
+            ("19.99", "0.01", true),
+            ("-2.50", "0.5", true),
+            ("12", "0.1", true),
+            ("0.3", "3", false),
+            ("1e3", "2.5E-1", true),
+            ("23573.550000000003", "0.05", false),
+            ("1e300", "0.1", false),
+            ("1", "0", false),
+        ] {
+            let result = is_exact_multiple(
+                &serde_json::from_str(value).unwrap(),
+                &serde_json::from_str(step).unwrap(),
+            );
+            assert_eq!(result, expected, "{value} {step}");
+        }
+        assert!(!is_exact_multiple(&"1".into(), &1.into()));
     }
 
     #[test]
