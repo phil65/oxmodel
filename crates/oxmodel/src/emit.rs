@@ -1,6 +1,6 @@
 //! Writing the module.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
 use crate::layout::{Expr, Writer};
@@ -9,16 +9,26 @@ use crate::names::to_camel;
 use crate::{Options, python};
 
 /// The module, and that with the types that need no class if they have one of their own.
-pub fn emit(module: &Module, order: &[DefId], options: &Options) -> (String, Option<String>) {
+///
+/// `second_names` are assigned (`A = B`), other aliases are `type` statements.
+pub fn emit(
+    module: &Module,
+    order: &[DefId],
+    second_names: &HashMap<DefId, DefId>,
+    options: &Options,
+) -> (String, Option<String>) {
     let light = if options.types_module.is_some() {
         without_classes(module)
     } else {
         vec![false; module.defs.len()]
     };
     let (types, models): (Vec<_>, Vec<_>) = order.iter().partition(|id| light[id.0]);
-    let types = (options.types_module.is_some())
-        .then(|| emit_part(module, &types, options, &vec![false; module.defs.len()]));
-    (emit_part(module, &models, options, &light), types)
+    let part = |order: &[DefId], elsewhere: &[bool]| {
+        emit_part(module, order, second_names, options, elsewhere)
+    };
+    let types =
+        (options.types_module.is_some()).then(|| part(&types, &vec![false; module.defs.len()]));
+    (part(&models, &light), types)
 }
 
 /// Which definitions are aliases that don't lead to a class.
@@ -42,7 +52,13 @@ fn without_classes(module: &Module) -> Vec<bool> {
 }
 
 /// One of the modules; `elsewhere` are the definitions it imports from `types_module`.
-fn emit_part(module: &Module, order: &[DefId], options: &Options, elsewhere: &[bool]) -> String {
+fn emit_part(
+    module: &Module,
+    order: &[DefId],
+    second_names: &HashMap<DefId, DefId>,
+    options: &Options,
+    elsewhere: &[bool],
+) -> String {
     let mut emitter = Emitter {
         module,
         options,
@@ -71,7 +87,10 @@ fn emit_part(module: &Module, order: &[DefId], options: &Options, elsewhere: &[b
         });
         match &def.body {
             Body::Class(class) => emitter.class(def, class),
-            Body::Alias(ty) => emitter.alias(def, ty),
+            Body::Alias(ty) => match second_names.get(id) {
+                Some(first) => emitter.alias("", def, &Ty::Named(*first)),
+                None => emitter.alias("type ", def, ty),
+            },
         }
         previous_alias = alias;
     }
@@ -146,10 +165,10 @@ impl<'a> Emitter<'a> {
         head.out + &self.out.out
     }
 
-    fn alias(&mut self, def: &Def, ty: &Ty) {
+    fn alias(&mut self, statement: &str, def: &Def, ty: &Ty) {
         let ty = self.ty(ty);
         self.out
-            .assignment(0, &format!("type {} = ", def.name), &ty, None);
+            .assignment(0, &format!("{statement}{} = ", def.name), &ty, None);
         if let Some(description) = &def.description {
             self.out.line(0, &python::docstring(description, 0));
         }

@@ -154,8 +154,9 @@ fn generate_from<'l>(
     let arena = typed_arena::Arena::new();
     let mut module = lower::lower(&document, &arena, options)?;
     finalize::finalize(&mut module, options);
-    let order = order::order(&module);
-    let (code, types) = emit::emit(&module, &order, options);
+    let second_names = order::second_names(&module);
+    let order = order::order(&module, &second_names);
+    let (code, types) = emit::emit(&module, &order, &second_names, options);
     let names = module.names.into_iter();
     let names = names
         .map(|(schema, id)| (schema, module.defs[id.0].name.clone()))

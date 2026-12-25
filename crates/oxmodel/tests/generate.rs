@@ -1190,6 +1190,44 @@ class Root(BaseModel):
 }
 
 #[test]
+fn definitions_that_use_their_second_name() {
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let schemas = json!({
+        "Tree": {"properties": {"left": reference("Child"), "plain": reference("Other")}},
+        "Child": reference("Branch"),
+        "Branch": reference("Tree"),
+        "Leaf": {"properties": {"x": {"type": "string"}}},
+        "Other": reference("Leaf"),
+        "Tags": {"type": "object", "additionalProperties": reference("Nested")},
+        "Nested": reference("Tags"),
+    });
+    check(
+        &body(&schemas),
+        r"
+class Leaf(BaseModel):
+    x: str | None = None
+
+
+type Other = Leaf
+
+
+class Tree(BaseModel):
+    left: Child | None = None
+    plain: Other | None = None
+
+
+Branch = Tree
+
+Child = Tree
+
+type Tags = dict[str, Nested]
+
+Nested = Tags
+",
+    );
+}
+
+#[test]
 fn numbers_next_to_boolean_literals() {
     let off = json!({"enum": [false, "auto"]});
     let code = body(&json!({
