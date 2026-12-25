@@ -323,6 +323,25 @@ def test_defaults_are_validated():
     assert models.A().tags == ["a"]
 
 
+def test_classes_named_like_builtins():
+    schemas = {
+        "Exception": {"type": "object", "properties": {"report": ref("Report")}},
+        "Report": {"type": "object", "properties": {"error": ref("Exception")}},
+        "Warning": {"type": "object", "properties": {"text": {"type": "string"}}},
+        "Log": {"type": "object", "properties": {"warning": ref("Warning")}},
+    }
+    names = oxmodel.generate(document(schemas)).names
+    assert names == {name: name for name in schemas} | {"Exception": "ExceptionModel"}
+    module = load(schemas)
+    for types in (
+        oxmodel.generate(document(schemas)).load(),
+        {name: getattr(module, names[name]) for name in schemas},
+    ):
+        data = {"error": {"report": {}}}
+        assert types["Report"].model_validate(data).model_dump(exclude_unset=True) == data
+        assert types["Log"](warning={"text": "a"}).warning.text == "a"
+
+
 @pytest.mark.filterwarnings("error")
 def test_fields_named_like_attributes_of_classes():
     models = load({"A": {"properties": {name: {"type": "string"} for name in ("mro", "register")}}})

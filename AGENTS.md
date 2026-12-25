@@ -69,6 +69,7 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 - The same property schema gives the same class (`memo`), however it is reached.
 - Names don't depend on what refers to a component: components take their names first, those that are
   class names already before the others. Schemas of other documents come next, before all inline ones.
+  The one exception are names of builtins (`Exception`) in circles, see `finalize::rename_builtins`.
 - The output needs no formatter: `test_code_is_formatted_like_ruff`.
 
 ## Specs

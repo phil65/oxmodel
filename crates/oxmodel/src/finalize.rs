@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
 use crate::lower::integer_bound;
-use crate::names::field_name;
+use crate::names::{TypeNames, field_name, is_builtin};
 use crate::pattern::{Spelling, portable, python_reads};
 use crate::{Options, Warning};
 
@@ -521,6 +521,58 @@ fn name_fields(module: &mut Module, options: &Options) {
             for (field, name) in class.fields.iter_mut().zip(names) {
                 field.name = name.expect("both passes cover all");
             }
+        }
+    }
+}
+
+/// Rename what is called like a builtin and used by a class before it is defined, which happens in
+/// circles: Pydantic finds the builtin then, where it would wait for any other name.
+pub fn rename_builtins(module: &mut Module, order: &[DefId], base: Option<&str>) {
+    if !module.defs.iter().any(|def| is_builtin(&def.name)) {
+        return;
+    }
+    let mut defined = HashSet::new();
+    let mut early = Vec::new();
+    for id in order {
+        // Aliases are read when a class needs them.
+        if module.def(*id).class().is_some() {
+            let mut seen = HashSet::new();
+            let mut stack = vec![*id];
+            while let Some(next) = stack.pop() {
+                walk_types(module, next, |_, ty| {
+                    // A class knows its own name, but aliases it uses don't.
+                    if let Ty::Named(used) = ty
+                        && (next, used) != (*id, id)
+                        && seen.insert(*used)
+                    {
+                        let def = module.def(*used);
+                        if !defined.contains(used) && is_builtin(&def.name) {
+                            early.push(*used);
+                        }
+                        if def.class().is_none() {
+                            stack.push(*used);
+                        }
+                    }
+                });
+            }
+        }
+        defined.insert(*id);
+    }
+    if early.is_empty() {
+        return;
+    }
+    let mut names = TypeNames::new(base);
+    for def in &module.defs {
+        names.reserve(&def.name);
+        // A field would hide the type.
+        for field in def.class().into_iter().flat_map(|class| &class.fields) {
+            names.reserve(&field.name);
+        }
+    }
+    for id in early {
+        let name = &mut module.defs[id.0].name;
+        if is_builtin(name) {
+            *name = names.take(&format!("{name}Model"));
         }
     }
 }

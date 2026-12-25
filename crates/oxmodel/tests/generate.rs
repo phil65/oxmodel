@@ -606,6 +606,49 @@ type D = Annotated[float, Field(multiple_of=0.01)]
 }
 
 #[test]
+fn classes_named_like_builtins() {
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let object = |name: &str, other: &str| json!({"properties": {name: reference(other)}});
+    check(
+        &body(&json!({
+            "Exception": object("report", "Report"),
+            "Report": object("error", "Exception"),
+            "Warning": object("cause", "Warning"),
+            "Log": object("warning", "Warning"),
+            "OSError": object("others", "Errors"),
+            "Errors": {"type": "array", "items": reference("OSError")},
+            "OSErrorModel": {"type": "string"},
+        })),
+        r"
+class Report(BaseModel):
+    error: ExceptionModel | None = None
+
+
+class ExceptionModel(BaseModel):
+    report: Report | None = None
+
+
+class Warning(BaseModel):
+    cause: Warning | None = None
+
+
+class Log(BaseModel):
+    warning: Warning | None = None
+
+
+type Errors = list[OSErrorModel2]
+
+
+class OSErrorModel2(BaseModel):
+    others: Errors | None = None
+
+
+type OSErrorModel = str
+",
+    );
+}
+
+#[test]
 fn patterns_and_their_engines() {
     let schemas = json!({
         "Slug": {"type": "string", "pattern": "^(?!-)[a-z-]+$"},
