@@ -635,6 +635,9 @@ def test_load():
         (r"^(?!x)(a\1)$", "a", ""),
         (r"^(?!0)\N$", "N", ""),
         (r"^{2}(?!x)", "a", ""),
+        (r"^a{2,1}$", "a", ""),
+        (r"^(?!x)a{1,4294967295}", "a", ""),
+        (r"^(?!x)([z-b]){0}", "a", ""),
     ],
 )
 def test_patterns_of_ecma(pattern: str, good: str, bad: str):

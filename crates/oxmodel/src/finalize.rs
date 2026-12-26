@@ -310,7 +310,8 @@ fn engine(pattern: &str) -> Engine {
         return Engine::Rust;
     }
     let python = portable(pattern, Spelling::Python);
-    if fancy_regex::Regex::new(&for_fancy_regex(&python)).is_ok() && python_reads(&python) {
+    // In this order: a huge look-behind takes `fancy_regex` minutes.
+    if python_reads(&python) && fancy_regex::Regex::new(&for_fancy_regex(&python)).is_ok() {
         Engine::Python
     } else {
         Engine::Neither
