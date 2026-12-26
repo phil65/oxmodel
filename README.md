@@ -63,7 +63,9 @@ class Pet(BaseModel):
 - **`allOf`** with one class becomes inheritance; with several, one class with all fields. Properties that
   are defined twice have to match both definitions.
 - **`oneOf` / `anyOf`** become unions. If a constant property tells the members apart, the union is
-  discriminated, whether the document declares it or not.
+  discriminated, whether the document declares it or not. If a value can match several members of an `anyOf`, and
+  each knows properties that the others don't, these classes have `extra="allow"`: Pydantic picks one of them, and
+  the rest of the value stays in its `model_extra`.
 - **Enums are `Literal`s.**
 - **Names** that Python or Pydantic can't use (`_links`, `+1`, `class`, `schema`, or `Config: Config`) get an
   alias, which is also used for serialization. `Pet(links=...)` works too, except in classes that allow
@@ -230,7 +232,8 @@ oxmodel is young and does one thing. If you need more,
 - Optional properties also accept `null` (`x: str | None = None`), as is usual for Pydantic.
 - Pydantic converts values: `"1"` is accepted for an integer, unless you validate with `strict=True`.
 - `oneOf` accepts values that match several members.
-- Unknown properties are ignored unless the schema has `additionalProperties` (or no properties at all).
+- Unknown properties are ignored unless the schema has `additionalProperties` (or no properties at all), or the class
+  keeps them for an `anyOf`, see above.
 - `additionalProperties` of one member of an `allOf` doesn't apply to the properties that other members define.
 - With a warning: constraints without a `type` (`{"minimum": 3}`), `unevaluatedItems`,
   `unevaluatedProperties` next to conditions, `not`, `if`, `dependentRequired`, `dependentSchemas`, `contains`, `propertyNames`, `patternProperties`,

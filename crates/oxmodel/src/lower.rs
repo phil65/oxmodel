@@ -129,6 +129,7 @@ pub fn lower<'a>(
         memo: HashMap::new(),
         bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
+        any_of: Vec::new(),
         reported: HashSet::new(),
         path: Vec::new(),
         depth: 0,
@@ -147,6 +148,7 @@ pub fn lower<'a>(
         defs,
         names,
         warnings: lowerer.warnings.into_iter().collect(),
+        any_of: lowerer.any_of,
     })
 }
 
@@ -203,6 +205,8 @@ impl Part<'_> {
 struct Expanded<'a> {
     own: Vec<&'a Value>,
     unions: Vec<Vec<&'a Value>>,
+    /// Whether one of the unions is an `anyOf`.
+    any_of: bool,
     /// The definitions that were passed, for their names to be given first.
     refs: Vec<DefId>,
 }
@@ -323,6 +327,8 @@ struct Lowerer<'a> {
     /// The references of schemas where they have siblings, as schemas of their own.
     bare_refs: HashMap<*const Value, &'a Value>,
     warnings: IndexSet<Warning>,
+    /// The members of each `anyOf`.
+    any_of: Vec<Vec<Ty>>,
     /// The references that lead nowhere and have a warning.
     reported: HashSet<usize>,
     path: Vec<String>,
@@ -812,7 +818,10 @@ impl<'a> Lowerer<'a> {
     ) {
         match part {
             Part::Own(schema) => out.own.push(schema),
-            Part::Union(schema, key) => out.unions.push(self.branches(schema, key)),
+            Part::Union(schema, key) => {
+                out.unions.push(self.branches(schema, key));
+                out.any_of |= key == "anyOf";
+            }
             Part::Full(schema) => {
                 if seen.contains(&std::ptr::from_ref(schema)) {
                     return;
@@ -955,7 +964,7 @@ impl<'a> Lowerer<'a> {
             [Part::Own(own)] if !is_object(own) => self.lower_simple(own, target),
             [Part::Union(schema, union)] => {
                 let branches = self.branches(schema, union);
-                self.lower_union(&branches, tag(schema), target)
+                self.lower_union(&branches, union == "anyOf", tag(schema), target)
             }
             _ => {
                 let ty = self.lower_conjunction(&parts, whole, target, &key);
@@ -972,12 +981,21 @@ impl<'a> Lowerer<'a> {
         ty
     }
 
-    fn lower_union(&mut self, branches: &[&'a Value], tag: Option<String>, target: &Target) -> Ty {
+    fn lower_union(
+        &mut self,
+        branches: &[&'a Value],
+        any_of: bool,
+        tag: Option<String>,
+        target: &Target,
+    ) -> Ty {
         let types = branches.iter().enumerate().map(|(i, branch)| {
             let name = self.variant_name(branch, i, target);
             self.lower(branch, &Target::Inline(name))
         });
-        let types = types.collect();
+        let types: Vec<Ty> = types.collect();
+        if any_of {
+            self.any_of.push(types.clone());
+        }
         Ty::union(types, tag)
     }
 
@@ -1140,7 +1158,10 @@ impl<'a> Lowerer<'a> {
             }
             self.lower_parts(parts, whole, &Target::Inline(name))
         });
-        let types = types.collect();
+        let types: Vec<Ty> = types.collect();
+        if expanded.iter().any(|e| e.any_of) {
+            self.any_of.push(types.clone());
+        }
         Ty::union(types, tag(whole))
     }
 
@@ -1361,6 +1382,7 @@ impl<'a> Lowerer<'a> {
             base: base.as_ref().map(|(id, _)| *id),
             fields: Vec::new(),
             extra: Extra::Unspecified,
+            kept: None,
         };
         let id = match target {
             Target::Def(id) => *id,

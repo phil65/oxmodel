@@ -204,6 +204,7 @@ impl<'a> Emitter<'a> {
     fn config(&self, class: &Class) -> Vec<Expr> {
         let mut config = Vec::new();
         match class.extra {
+            Extra::Unspecified if class.kept.is_some() => config.push("extra=\"allow\""),
             Extra::Unspecified => {}
             Extra::Allow | Extra::Typed(_) => config.push("extra=\"allow\""),
             Extra::Forbid => config.push("extra=\"forbid\""),

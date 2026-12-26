@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
 use crate::lower::integer_bound;
 use crate::names::{TypeNames, field_name, is_builtin};
+use crate::overlap::keep_properties;
 use crate::pattern::{Spelling, portable, python_reads};
 use crate::{Options, Warning};
 
@@ -22,6 +23,7 @@ pub fn finalize(module: &mut Module, options: &Options) {
         Ty::Named(id) if nullable[id.0] => ty.nullable(),
         ty => ty,
     });
+    keep_properties(module);
     map_types(module, |module, ty| match ty {
         Ty::Union(union) => Ty::Union(separate_numbers(
             module,
@@ -47,6 +49,7 @@ fn ids(module: &Module) -> impl Iterator<Item = DefId> + use<> {
 fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     let mut types = Vec::new();
     let mut map = |ty: &Ty| types.push(ty.clone().map(&mut |ty| f(module, ty)));
+    module.any_of.iter().flatten().for_each(&mut map);
     for def in &module.defs {
         match &def.body {
             Body::Alias(ty) => map(ty),
@@ -61,6 +64,7 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     // In the same order.
     let mut types = types.into_iter();
     let mut set = |ty: &mut Ty| *ty = types.next().expect("one for each");
+    module.any_of.iter_mut().flatten().for_each(&mut set);
     for def in &mut module.defs {
         match &mut def.body {
             Body::Alias(ty) => set(ty),
@@ -416,7 +420,7 @@ struct Family {
     /// Names in the annotations of the class and its subclasses. A field hides a type of the
     /// same name from the annotations in its class, and subclasses may define the field again.
     read: HashSet<String>,
-    /// Properties of the class, its bases and its subclasses. A field with an alias is also
+    /// Properties of the class, its bases and its subclasses, and those it keeps. A field with an alias is also
     /// filled by its name, so that must not be another property.
     wires: HashSet<String>,
 }
@@ -463,6 +467,7 @@ fn families(module: &Module) -> Vec<Family> {
             family
                 .wires
                 .extend(class.fields.iter().map(|field| field.wire.clone()));
+            family.wires.extend(class.kept.iter().flatten().cloned());
             above = module.def(ancestor).class().and_then(|class| class.base);
         }
     }

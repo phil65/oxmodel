@@ -16,6 +16,7 @@ mod merge;
 mod names;
 mod operations;
 mod order;
+mod overlap;
 mod parameters;
 mod pattern;
 mod python;

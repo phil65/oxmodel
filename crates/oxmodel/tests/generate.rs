@@ -1619,6 +1619,180 @@ type DecimalOrFloat = float | Decimal
 }
 
 #[test]
+fn any_of_members_that_match_together() {
+    let member = |name: &str, extra: Value| {
+        let mut schema = json!({
+            "title": name.to_uppercase(), "type": "object", "required": [name],
+            "properties": {name: {"type": "string"}},
+        });
+        schema
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        schema
+    };
+    let (a, b) = (member("a", json!({})), member("b", json!({})));
+    let body = |document: &Value| definitions(&schema(document, &Options::default()).code);
+    let open = r#"
+class A(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    a: str
+
+
+class B(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    b: str
+
+
+type M = A | B
+"#;
+    check(&body(&json!({"title": "M", "anyOf": [a, b]})), open);
+    // One of them only.
+    let exclusive = body(&json!({"title": "M", "oneOf": [a, b]}));
+    assert!(!exclusive.contains("extra="), "{exclusive}");
+    // What tells them apart, or says that there is nothing else.
+    let kind = |kind: Value| json!({"required": ["k"], "properties": {"k": kind}});
+    for (first, second) in [
+        (kind(json!({"const": "a"})), kind(json!({"const": "b"}))),
+        (
+            kind(json!({"const": "a"})),
+            kind(json!({"type": "integer"})),
+        ),
+        (
+            kind(json!({"type": "array"})),
+            json!({"properties": {"k": {"type": "object"}, "l": {}}}),
+        ),
+        (
+            kind(kind(json!({"const": "a"}))),
+            kind(kind(json!({"const": "b"}))),
+        ),
+        (json!({}), json!({"additionalProperties": false})),
+        (
+            json!({}),
+            json!({"additionalProperties": {"type": "integer"}}),
+        ),
+        // The second one has all that the first one has.
+        (
+            json!({}),
+            json!({"properties": {"a": {"type": "string"}, "b": {}}}),
+        ),
+    ] {
+        let members = [member("a", first), member("b", second)];
+        let code = body(&json!({"title": "M", "anyOf": members}));
+        assert!(!code.contains("extra=\"allow\")\n\n    a"), "{code}");
+    }
+}
+
+#[test]
+fn any_of_members_with_different_objects_inside() {
+    let document = json!({
+        "title": "M",
+        "type": "object",
+        "properties": {
+            "both": {"anyOf": [
+                {"type": "array", "items": {"$ref": "#/$defs/A"}},
+                {"type": "array", "items": {"$ref": "#/$defs/B"}},
+            ]},
+        },
+        "$defs": {
+            "A": {"type": "object", "properties": {"_x": {"$ref": "#/$defs/X"}}},
+            "B": {"type": "object", "properties": {"_x": {"$ref": "#/$defs/Y"}, "x": {}}},
+            "X": {"type": "object", "properties": {"x": {"type": "string"}}},
+            "Y": {"type": "object", "properties": {"y": {"type": "string"}}},
+        },
+    });
+    // `x` of `A` is not `_x`, but may be the `x` of `B`.
+    check(
+        &definitions(&schema(&document, &Options::default()).code),
+        r#"
+class X(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    x: str | None = None
+
+
+class A(BaseModel):
+    model_config = ConfigDict(
+        extra="allow", validate_by_name=True, serialize_by_alias=True
+    )
+
+    x_: X | None = Field(default=None, alias="_x")
+
+
+class Y(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    y: str | None = None
+
+
+class B(BaseModel):
+    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+    x_: Y | None = Field(default=None, alias="_x")
+    x: Any = None
+
+
+class M(BaseModel):
+    both: list[A] | list[B] | None = None
+"#,
+    );
+}
+
+#[test]
+fn any_of_members_next_to_anything() {
+    let class = |extra: Value| json!({"type": "object", "properties": {"a": extra}});
+    for other in [
+        json!({"type": "object"}),
+        class(json!({"type": "object"})),
+        class(json!({})),
+    ] {
+        let inner = class(json!({"type": "string"}));
+        let own = if other.get("properties").is_some() {
+            class(inner)
+        } else {
+            inner
+        };
+        for (own, other) in [
+            (own.clone(), other.clone()),
+            (
+                json!({"type": "array", "items": own}),
+                json!({"type": "array", "items": other}),
+            ),
+        ] {
+            let code = body(&json!({"M": {"anyOf": [own, other]}}));
+            assert!(
+                code.contains("extra=\"allow\")\n\n    a: str | None"),
+                "{code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn any_of_members_in_circles() {
+    let list = |name: &str| json!({"type": "array", "items": {"$ref": format!("#/$defs/{name}")}});
+    let dict = |name: &str| json!({"type": "object", "additionalProperties": {"$ref": format!("#/$defs/{name}")}});
+    let class = |name: &str| json!({"type": "object", "required": ["a"], "properties": {"a": {"$ref": format!("#/$defs/{name}")}}});
+    for (a, b) in [
+        (list("A"), list("B")),
+        (dict("A"), dict("B")),
+        (class("A"), dict("B")),
+        (class("A"), class("B")),
+        (class("B"), dict("A")),
+    ] {
+        let document = json!({
+            "title": "M",
+            "anyOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}],
+            "$defs": {"A": a, "B": b},
+        });
+        let code = schema(&document, &Options::default()).code;
+        assert!(code.ends_with("type M = A | B\n"), "{code}");
+    }
+}
+
+#[test]
 fn lengths_in_any_order() {
     let limits = [json!({"maxProperties": 5}), json!({"minProperties": 2})];
     for (first, second) in [(0, 1), (1, 0)] {
