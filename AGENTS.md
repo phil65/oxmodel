@@ -20,6 +20,9 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
     members, unions). `plan_object` decides between base class, flattening and `dict`;
     `distribute` multiplies out unions next to other keywords; `merge` combines scalar schemas.
+  - `validators`: only with the option: keywords that types can't express as tests of the raw value (`Ty::Checked`,
+    `Class::checks`). `Checker` reads schemas, `checks` has the tests and evaluates them for defaults, `python` writes them
+    and has the helper functions for the module.
   - `ir`: types, classes, aliases.
   - `overlap`: which classes have to keep unknown properties, as a value may match several members of an `anyOf`.
   - `finalize`: what needs all definitions: identical classes (option), `overlap`, numbers next to boolean literals, `null` of referenced classes, regex engines, field names,
@@ -48,7 +51,9 @@ uv run --project crates/oxmodel-py python scripts/fuzz.py openapi.yaml --seconds
 uv run --project crates/oxmodel-py python scripts/suite.py JSON-Schema-Test-Suite --draft 2020
 ```
 
-`conformance.py` reads documents in several files, and has `--operations` and `--parameters`.
+`conformance.py` reads documents in several files, and has `--operations` and `--parameters`. With `--validators`
+(the other two have it too) it also breaks the keywords that the validators enforce: `silent` (accepted without a warning)
+has to be 0 as well.
 Both of the first two read JSON Schemas too (`--levels 6` for recursive ones, where `jsonschema` is slow).
 
 Run the conformance check on a few large specifications (GitHub, Stripe, OpenAI, Kubernetes) after any
@@ -58,6 +63,9 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 
 - **Never reject a valid payload** (one deliberate exception: `validate_by_name`, see the README). Where a keyword can't be expressed, the type gets wider and there is
   a warning; a keyword is never dropped silently (`UNSUPPORTED`, `check_keywords`).
+- **Validators only add checks**: without the option the output is the same as if they didn't exist, and with it
+  the types are. Where the specification or a keyword leaves a test open, `Side` says which values it lets through: one that is
+  valid in some reading is never refused, and there is a warning.
 - **Bases are classes that exist.** `lower_conjunction` lowers what a schema refers to first; `class_of`
   looks at the result. In a circular `allOf` there is none yet, and the schema is flattened.
 - **A field's name can't hide a type** that its class or a subclass reads, nor be another property of

@@ -142,6 +142,7 @@ def main() -> None:
     parser.add_argument("document", type=Path)
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--validators", action="store_true")
     args = parser.parse_args()
     warnings.simplefilter("ignore")
     document = load(args.document)
@@ -176,7 +177,11 @@ def main() -> None:
         try:
             signal.alarm(20)  # ends the process
             both = rng.random() < 0.5
-            build(oxmodel.generate(text, operations=both, merge_classes=both).code)
+            build(
+                oxmodel.generate(
+                    text, operations=both, merge_classes=both, validators=args.validators
+                ).code
+            )
         except (Exception, BaseException) as error:
             if isinstance(error, KeyboardInterrupt):
                 raise

@@ -9,7 +9,8 @@ use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union
 use crate::lower::integer_bound;
 use crate::names::{TypeNames, field_name, is_builtin};
 use crate::overlap::keep_properties;
-use crate::pattern::{Spelling, portable, python_reads};
+use crate::pattern::{Spelling, portable, python_reads, very_end};
+use crate::validators::CheckId;
 use crate::{Options, Warning};
 
 pub fn finalize(module: &mut Module, options: &Options) {
@@ -19,8 +20,11 @@ pub fn finalize(module: &mut Module, options: &Options) {
     let nullable: Vec<bool> = (0..module.defs.len())
         .map(|i| module.defs[i].nullable)
         .collect();
-    map_types(module, |_, ty| match ty {
+    map_types(module, |module, ty| match ty {
         Ty::Named(id) if nullable[id.0] => ty.nullable(),
+        Ty::Checked(inner, checks) if module.checks.hold(&checks, &Value::Null) => {
+            inner.checked(checks)
+        }
         ty => ty,
     });
     keep_properties(module);
@@ -169,6 +173,7 @@ fn separate_numbers(module: &Module, mut union: Union) -> Union {
             }
             _ => None,
         };
+        let integer = integer.map(|integer| integer.checked(checks_behind(module, &member)));
         members.extend(integer.filter(|integer| !members.contains(integer)));
         if !members.contains(&member) {
             members.push(member);
@@ -183,6 +188,7 @@ fn separate_numbers(module: &Module, mut union: Union) -> Union {
 fn behind_aliases<'a>(module: &'a Module, mut ty: &'a Ty) -> &'a Ty {
     for _ in 0..=module.defs.len() {
         match ty {
+            Ty::Checked(inner, _) => ty = inner,
             Ty::Named(id) => match &module.def(*id).body {
                 Body::Alias(target) => ty = target,
                 Body::Class(_) => return ty,
@@ -191,6 +197,25 @@ fn behind_aliases<'a>(module: &'a Module, mut ty: &'a Ty) -> &'a Ty {
         }
     }
     ty
+}
+
+/// The checks that [`behind_aliases`] leaves out.
+fn checks_behind<'a>(module: &'a Module, mut ty: &'a Ty) -> Vec<CheckId> {
+    let mut found = Vec::new();
+    for _ in 0..=module.defs.len() {
+        match ty {
+            Ty::Checked(inner, checks) => {
+                found.extend(checks);
+                ty = inner;
+            }
+            Ty::Named(id) => match &module.def(*id).body {
+                Body::Alias(target) => ty = target,
+                Body::Class(_) => break,
+            },
+            _ => break,
+        }
+    }
+    found
 }
 
 /// Replace inline classes that are the same as another one. The shortest name stays, or that of
@@ -260,7 +285,9 @@ fn break_alias_cycles(module: &mut Module) {
     fn direct(ty: &Ty, out: &mut Vec<DefId>) {
         match ty {
             Ty::Named(id) => out.push(*id),
-            Ty::Nullable(inner) | Ty::Constrained(inner, _) => direct(inner, out),
+            Ty::Nullable(inner) | Ty::Constrained(inner, _) | Ty::Checked(inner, _) => {
+                direct(inner, out);
+            }
             Ty::Union(union) => union.members.iter().for_each(|m| direct(m, out)),
             Ty::Atom(_) | Ty::Literal(_) | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_) => {}
         }
@@ -321,6 +348,14 @@ fn engine(pattern: &str) -> Engine {
     }
 }
 
+/// A pattern for `re.search`; `None` if Python doesn't read it like ECMA-262. `$` is the very end
+/// there, and not before a line break.
+pub fn python_pattern(pattern: &str) -> Option<String> {
+    let python = portable(pattern, Spelling::Python);
+    let reads = python_reads(&python) && fancy_regex::Regex::new(&for_fancy_regex(&python)).is_ok();
+    reads.then(|| very_end(&python)).flatten()
+}
+
 /// A `portable` pattern without the flags for ASCII, which `fancy_regex` doesn't have: `é` is a
 /// letter for its `\b`.
 fn for_fancy_regex(pattern: &str) -> String {
@@ -333,7 +368,16 @@ fn for_fancy_regex(pattern: &str) -> String {
     ] {
         pattern = pattern.replace(flagged, plain);
     }
-    pattern
+    // The very end, which is `\Z` for Python and `\z` elsewhere.
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '\\' {
+            out.extend(chars.next().map(|c| if c == 'Z' { 'z' } else { c }));
+        }
+    }
+    out
 }
 
 /// Leave out patterns no engine reads, and mark those for Python's `re`.
@@ -447,7 +491,11 @@ fn families(module: &Module) -> Vec<Family> {
                 {
                     "re"
                 }
-                Ty::Literal(_) | Ty::Constrained(..) | Ty::Nullable(_) | Ty::Union(_) => return,
+                Ty::Literal(_)
+                | Ty::Constrained(..)
+                | Ty::Nullable(_)
+                | Ty::Checked(..)
+                | Ty::Union(_) => return,
             };
             read.insert(name.into());
             if name == "dict" {
@@ -612,7 +660,7 @@ fn set_discriminators(module: &mut Module) {
 fn discriminator(module: &Module, members: &[Ty], declared: Option<&str>) -> Option<String> {
     let classes: Vec<DefId> = members
         .iter()
-        .map(|member| match member {
+        .map(|member| match member.unchecked() {
             Ty::Named(id) => module.resolve_class(*id).map(|(id, _)| id),
             _ => None,
         })
@@ -676,6 +724,8 @@ fn constant_defaults(module: &mut Module) {
     for (i, j, value) in values {
         if let Body::Class(class) = &mut module.defs[i].body {
             class.fields[j].default = Default::Value(value);
+            let wire = class.fields[j].wire.clone();
+            class.constants.push(wire);
         }
     }
 }
@@ -767,6 +817,13 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
                 Fit::No
             }
         }
+        Ty::Checked(inner, checks) => {
+            if module.checks.hold(checks, value) {
+                fit(inner, value)
+            } else {
+                Fit::No
+            }
+        }
         Ty::Nullable(inner) => {
             if value.is_null() {
                 Fit::Plain
@@ -821,7 +878,9 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
                     None if field.default == Default::Required => Fit::No,
                     None => Fit::Plain,
                 });
-                if fits.any(|fit| fit == Fit::No) || !extras_fit {
+                let mut checks = module.lineage(*id).map(|class| &class.checks);
+                let hold = checks.all(|checks| module.checks.hold(checks, value));
+                if fits.any(|fit| fit == Fit::No) || !extras_fit || !hold {
                     Fit::No
                 } else {
                     Fit::Validated
@@ -832,7 +891,7 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
     }
 }
 
-fn satisfies(constraint: &Constraint, value: &Value) -> bool {
+pub fn satisfies(constraint: &Constraint, value: &Value) -> bool {
     match constraint {
         Constraint::Number("multiple_of", step) => is_multiple(value, step),
         Constraint::Number(name, limit) => {

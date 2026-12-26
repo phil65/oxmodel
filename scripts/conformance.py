@@ -9,6 +9,10 @@ For every named schema of an OpenAPI document or a JSON Schema this makes random
   as oxmodel documents what it doesn't check).
 
     uv run --project crates/oxmodel-py python scripts/conformance.py openapi.yaml --seconds 40
+
+With `--validators`, payloads are also broken in ways that matter for the keywords this option
+enforces. What is accepted then, though such a keyword doesn't hold and there is no warning about
+it, is "silent", which is an error too.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import sys
 import time
 import warnings
 from collections import Counter
+from itertools import pairwise
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any
@@ -36,7 +41,7 @@ from referencing.exceptions import Unresolvable
 from referencing.jsonschema import specification_with
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 TEXTS = {
     "date-time": ["2024-02-03T04:05:06Z", "2020-12-31T23:59:59+02:00"],
@@ -255,6 +260,59 @@ def places(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
     return out
 
 
+# What `--validators` enforces, apart from constraints without a type.
+ENFORCED = {"uniqueItems", "minProperties", "maxProperties", "patternProperties", "propertyNames"}
+ENFORCED |= {"dependentRequired", "dependentSchemas", "dependencies", "contains", "not", "if"}
+BOUNDS = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "pattern"}
+BOUNDS |= {"minLength", "maxLength", "minItems", "maxItems", "required"}
+
+
+OBJECT = ("properties", "additionalProperties", "items", "$ref")
+
+
+def unenforced(errors: Iterable[jsonschema.ValidationError]) -> set[str]:
+    """Return the keywords of `--validators` that a payload doesn't match."""
+    found = set()
+    for error in errors:
+        keyword = str(error.validator)
+        # In `properties`, these are names.
+        path = ["", *map(str, error.absolute_schema_path)]
+        pairs = pairwise(path)
+        found |= {key for outer, key in pairs if outer != "properties"} & ENFORCED
+        untyped = isinstance(error.schema, dict) and not error.schema.keys() & {"type", *OBJECT}
+        several = keyword == "oneOf" and not error.context
+        listed = keyword in {"enum", "const"} and isinstance(error.instance, dict | list | float)
+        if several or listed or (keyword in BOUNDS and untyped):
+            found.add(keyword)
+    return found
+
+
+def bend(value: Any, other: Any, rng: random.Random) -> Any:
+    """Change the shape of a payload somewhere; `other` is another one for the same schema."""
+    if isinstance(value, dict | list) and value and rng.random() < 0.6:
+        value = copy.copy(value)
+        key = rng.choice(list(value) if isinstance(value, dict) else range(len(value)))
+        inner = other[key] if isinstance(other, dict) and key in other else None
+        value[key] = bend(value[key], inner, rng)
+        return value
+    match value:
+        case list():
+            twice = [*value, *value[:1]]
+            return rng.choice([twice, value[1:], [], [*value, None]])
+        case dict():
+            fewer = dict(rng.sample(sorted(value.items()), rng.randint(0, len(value))))
+            more = value | {rng.choice(["x", "extra key", "a-b", "1", ""]): rng.choice([1, "x"])}
+            both = value | other if isinstance(other, dict) else value
+            return rng.choice([fewer, more, both, both])
+        case bool():
+            return rng.choice([int(value), not value])
+        case int() | float():
+            return rng.choice([0, -1, value + 0.5, 10**9, value == 1])
+        case str():
+            return rng.choice(["", "x" * 300, value + "!", value.upper()])
+    return rng.choice([0, "", [], {}])
+
+
 def spoil(value: Any, rng: random.Random) -> tuple[str, tuple[Any, ...], Any] | None:
     """Make one mistake somewhere in a payload."""
     options = places(value) if isinstance(value, dict | list) else []
@@ -466,7 +524,9 @@ def check(
     formatted = [text for name in FORMATS for text in TEXTS.get(name, [])]
 
     counts: Counter[str] = Counter()
-    problems: dict[str, list[str]] = {"rejected": [], "changed": [], "loose": [], "broken": []}
+    kinds = ("rejected", "changed", "silent", "ignored", "loose", "broken")
+    problems: dict[str, list[str]] = {kind: [] for kind in kinds}
+    warned = " ".join(warning.message for warning in generated.warnings)
     covered = set()
     names = list(schemas)
     rng.shuffle(names)
@@ -515,8 +575,27 @@ def check(
                 continue
             back = json.loads(adapter.dump_json(model, exclude_unset=True))
             if difference := same(payload, back, formatted):
-                counts["changed"] += 1
-                problems["changed"].append(f"{name}{difference}")
+                # If a check refuses the member of a union that has the property, it is an unknown
+                # one for the member that is left, and these are ignored.
+                ignored = difference.endswith(" is missing") and validator.is_valid(back)
+                kind = "ignored" if ignored and options.get("validators") else "changed"
+                counts[kind] += 1
+                problems[kind].append(f"{name}{difference}")
+            for _ in range(6 if options.get("validators") else 0):
+                wrong = bend(payload, maker.make(changed[name]), rng)
+                keywords = unenforced(validator.iter_errors(wrong))
+                if keywords and nesting(wrong) <= levels:
+                    counts["bent"] += 1
+                    try:
+                        adapter.validate_json(json.dumps(wrong))
+                    except ValidationError:
+                        continue
+                    silent = {k for k in keywords if f"`{k}`" not in warned}
+                    counts["bent, accepted with a warning"] += not silent
+                    if silent:
+                        counts["silent"] += 1
+                        text = json.dumps(wrong)[:200]
+                        problems["silent"].append(f"{name}: {sorted(silent)} in {text}")
             for _ in range(3):
                 if not (spoiled := spoil(payload, rng)):
                     continue
@@ -536,7 +615,7 @@ def check(
     for kind, lines in problems.items():
         for line in list(dict.fromkeys(lines))[:limit]:
             print(f"   {kind}: {line[:500]}")
-    return counts["rejected"] + counts["changed"] + len(problems["broken"])
+    return sum(counts[kind] for kind in ("rejected", "changed", "silent")) + len(problems["broken"])
 
 
 def main() -> None:
@@ -549,6 +628,7 @@ def main() -> None:
     parser.add_argument("--operations", action="store_true")
     parser.add_argument("--parameters", action="store_true")
     parser.add_argument("--merge-classes", action="store_true")
+    parser.add_argument("--validators", action="store_true")
     parser.add_argument(
         "--levels", type=int, default=99, help="skip deeper payloads (jsonschema can be slow)"
     )
@@ -558,6 +638,7 @@ def main() -> None:
         key: getattr(args, key) for key in ("levels", "snake_case", "operations", "parameters")
     }
     options["merge_classes"] = args.merge_classes
+    options["validators"] = args.validators
     bad = check(args.document, args.seconds, args.seed, args.show, **options)
     sys.exit(1 if bad else 0)
 

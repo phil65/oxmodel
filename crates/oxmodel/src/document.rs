@@ -116,6 +116,11 @@ impl Document {
         &self.root
     }
 
+    /// This document and those it refers to.
+    pub fn roots(&self) -> impl Iterator<Item = &Value> {
+        std::iter::once(&self.root).chain(self.links.files.values())
+    }
+
     /// The named schemas in document order.
     pub fn schemas(&self) -> Result<Vec<Named<'_>>, Error> {
         let mut schemas = Vec::new();

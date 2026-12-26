@@ -125,6 +125,7 @@ def generate(
     camel_aliases: bool = False,
     alias_config: bool = True,
     formats: bool = True,
+    validators: bool = False,
     line_length: int = 88,
     types_module: str | None = None,
 ) -> Generated:
@@ -157,6 +158,8 @@ def generate(
             `serialize_by_alias`; otherwise `base_class` decides
         formats: Whether string formats (`date-time`, `uuid`, `uri`, ...) become Python types
             instead of `str`
+        validators: Whether to enforce keywords that types can't express (`uniqueItems`, `not`,
+            `if`, ...) with validators, instead of a warning
         line_length: The longest line to aim for
         types_module: Dotted path of a second module for the types that need no class (`Literal`s,
             constrained strings, ...): it can be imported without the models. Its source is
@@ -198,6 +201,7 @@ def generate(
         camel_aliases=camel_aliases,
         alias_config=alias_config,
         formats=formats,
+        validators=validators,
         line_length=line_length,
         types_module=types_module,
         source_name=name,
@@ -214,6 +218,7 @@ def load(
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
+    validators: bool = False,
 ) -> type[BaseModel]: ...
 
 
@@ -227,6 +232,7 @@ def load[T: BaseModel](
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
+    validators: bool = False,
 ) -> type[T]: ...
 
 
@@ -239,6 +245,7 @@ def load(
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
+    validators: bool = False,
 ) -> type[BaseModel]:
     """The Pydantic model of a JSON Schema, at runtime.
 
@@ -253,6 +260,7 @@ def load(
         base: File, folder or URL that references to other documents are relative to
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
         formats: Whether string formats become Python types instead of `str`
+        validators: Whether to enforce keywords that types can't express
 
     Raises:
         OxmodelError: If the source is no JSON Schema, or not one of an object with properties
@@ -266,6 +274,7 @@ def load(
         base=base,
         snake_case=snake_case,
         formats=formats,
+        validators=validators,
     )
     # The class may be local to a function: it is handed over, not imported.
     code = generated.code.replace(f"from {_BASE_MODULE} import {_BASE}\n", "", 1)

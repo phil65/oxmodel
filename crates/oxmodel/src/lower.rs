@@ -15,6 +15,7 @@ use crate::external::SIBLINGS;
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
 use crate::merge::{count, is_valid, merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
+use crate::validators::{self, CheckId, Checker, Checks, is_nullable};
 use crate::{Error, Options, Warning};
 
 /// Unions next to other keywords are multiplied out up to this many combinations.
@@ -119,6 +120,7 @@ pub fn lower<'a>(
         .base_class
         .as_deref()
         .map(|path| split_path(path).map(|(_, name)| name));
+    let foreign = validators::foreign_dialect(document);
     let mut lowerer = Lowerer {
         document,
         arena,
@@ -133,7 +135,21 @@ pub fn lower<'a>(
         reported: HashSet::new(),
         path: Vec::new(),
         depth: 0,
+        checker: (options.validators && foreign.is_none()).then(|| Checker::new(document)),
+        given: Vec::new(),
+        wholes: HashMap::new(),
     };
+    if options.validators {
+        validators::IMPORTED
+            .iter()
+            .for_each(|name| lowerer.names.reserve(name));
+        if let Some(name) = foreign {
+            lowerer.warnings.insert(Warning {
+                location: "$schema".into(),
+                message: format!("the dialect {name:?} is not known: no validators"),
+            });
+        }
+    }
     let names = lowerer.register()?;
     let mut next = 0;
     // References to other places in the document add definitions while this runs.
@@ -149,6 +165,7 @@ pub fn lower<'a>(
         names,
         warnings: lowerer.warnings.into_iter().collect(),
         any_of: lowerer.any_of,
+        checks: lowerer.checker.map_or_else(Checks::default, |c| c.checks),
     })
 }
 
@@ -292,7 +309,7 @@ enum ObjectPlan<'a> {
     Same {
         class: DefId,
         required: Vec<&'a str>,
-        count: bool,
+        count: Vec<Constraint>,
     },
     Dict(Shape<'a>),
     Class {
@@ -333,6 +350,12 @@ struct Lowerer<'a> {
     reported: HashSet<usize>,
     path: Vec<String>,
     depth: usize,
+    /// Only with the option `validators`.
+    checker: Option<Checker<'a>>,
+    /// Checks that the caller of `lower_parts` adds itself.
+    given: Vec<CheckId>,
+    /// The types of schemas whose class has more checks than its parts ask for.
+    wholes: HashMap<*const Value, Ty>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -704,8 +727,7 @@ impl<'a> Lowerer<'a> {
         for _ in 0..self.slots.len() {
             match &self.slots[id.0].def.body {
                 Body::Class(_) => return Some(id),
-                Body::Alias(Ty::Named(target)) => id = *target,
-                Body::Alias(_) => return None,
+                Body::Alias(ty) => id = ty.unchecked().named()?,
             }
         }
         None
@@ -796,7 +818,9 @@ impl<'a> Lowerer<'a> {
             })
         };
         if !members.is_empty() && members.iter().any(conditions) {
-            self.warn(format!("`{key}` with `required` alone is not checked"));
+            if self.checker.is_none() {
+                self.warn(format!("`{key}` with `required` alone is not checked"));
+            }
             if members.iter().all(conditions) {
                 return Vec::new();
             }
@@ -913,32 +937,51 @@ impl<'a> Lowerer<'a> {
     // ---- lowering
 
     fn lower(&mut self, schema: &'a Value, target: &Target) -> Ty {
+        let first = self.slots.len();
         let ty = match schema {
             Value::Bool(true) => return Ty::ANY,
             Value::Object(_) => {
                 self.check_keywords(schema);
+                if let Some(known) = self.wholes.get(&std::ptr::from_ref(schema)) {
+                    return known.clone();
+                }
                 if is_null(schema) {
-                    return Ty::Atom(Atom::None);
+                    Ty::Atom(Atom::None)
+                } else {
+                    let mut parts = self.parts(schema);
+                    if let Target::Def(id) = target {
+                        parts = self.without_self(parts, *id);
+                    }
+                    self.lower_parts(parts, schema, target)
                 }
-                let mut parts = self.parts(schema);
-                if let Target::Def(id) = target {
-                    parts = self.without_self(parts, *id);
-                }
-                self.lower_parts(parts, schema, target)
             }
             _ => {
+                if let Some(checker) = &mut self.checker
+                    && schema.is_boolean()
+                {
+                    return Ty::ANY.checked(vec![checker.never()]);
+                }
                 self.warn("not a schema that accepts values: accepts anything");
                 return Ty::ANY;
             }
         };
-        if allows_null(schema) {
+        let ty = if allows_null(schema) {
             ty.nullable()
         } else {
             ty
+        };
+        let missing = self.missing(&ty, &[Part::Full(schema)], &[], target);
+        if missing.is_empty() {
+            return ty;
         }
+        let ty = self.with_checks(ty, missing, first, target);
+        self.wholes.insert(schema, ty.clone());
+        ty
     }
 
     fn lower_parts(&mut self, mut parts: Vec<Part<'a>>, whole: &'a Value, target: &Target) -> Ty {
+        let given = std::mem::take(&mut self.given);
+        let first = self.slots.len();
         if self.depth >= MAX_DEPTH {
             self.warn("nested too deeply: accepts anything");
             return Ty::ANY;
@@ -977,6 +1020,8 @@ impl<'a> Lowerer<'a> {
             }
         };
         self.depth -= 1;
+        let missing = self.missing(&ty, &parts, &given, target);
+        let ty = self.with_checks(ty, missing, first, target);
         self.memo.insert(key, ty.clone());
         ty
     }
@@ -1077,7 +1122,9 @@ impl<'a> Lowerer<'a> {
                         !matches!(part, Part::Full(v) if reference(v).is_some() && self.plain_ref(v))
                     })
                     .flat_map(|(_, e)| &e.own);
-                if constants.any(|v| v.get("const").or_else(|| v.get("enum")).is_some()) {
+                if self.checker.is_none()
+                    && constants.any(|v| v.get("const").or_else(|| v.get("enum")).is_some())
+                {
                     self.warn(OBJECTS_NOT_CHECKED);
                 }
                 let plan = match self.plan_object(parts, &expanded) {
@@ -1109,6 +1156,7 @@ impl<'a> Lowerer<'a> {
         whole: &'a Value,
         target: &Target,
     ) -> Ty {
+        let given = self.needed(parts);
         let mut fixed: Vec<Part> = Vec::new();
         let mut unions: Vec<&Vec<&'a Value>> = Vec::new();
         for (part, expanded) in parts.iter().zip(expanded) {
@@ -1156,13 +1204,24 @@ impl<'a> Lowerer<'a> {
             {
                 parts.retain(|p| !matches!(p, Part::Own(v) if only_type(v)));
             }
+            self.given.clone_from(&given);
             self.lower_parts(parts, whole, &Target::Inline(name))
         });
         let types: Vec<Ty> = types.collect();
         if expanded.iter().any(|e| e.any_of) {
             self.any_of.push(types.clone());
         }
-        Ty::union(types, tag(whole))
+        let ty = Ty::union(types, tag(whole));
+        let mut checks = Vec::new();
+        if ty == Ty::ANY
+            && let Some(checker) = &mut self.checker
+        {
+            // The checks for each combination are gone with their types.
+            for own in expanded.iter().flat_map(|e| &e.own) {
+                checks.extend(checker.without_type(own, None));
+            }
+        }
+        ty.checked(checks)
     }
 
     fn combination_name(&self, branches: &[&Value], index: usize, target: &Target) -> String {
@@ -1327,10 +1386,11 @@ impl<'a> Lowerer<'a> {
                 return ObjectPlan::Same {
                     class: base,
                     required: required.filter(|name| !known(name)).collect(),
-                    count: shape
-                        .count
-                        .iter()
-                        .any(|limit| !base_shape.count.contains(limit)),
+                    count: {
+                        let mut count = shape.count;
+                        count.retain(|limit| !base_shape.count.contains(limit));
+                        count
+                    },
                 };
             }
             return ObjectPlan::Class {
@@ -1359,30 +1419,27 @@ impl<'a> Lowerer<'a> {
                 required,
                 count,
             } => {
-                self.warn_undefined(&required);
-                if count {
-                    self.warn(COUNT_NOT_CHECKED);
-                }
-                return Ty::Named(class);
+                let checks = self.unexpressed(&required, &count);
+                return Ty::Named(class).checked(checks);
             }
             ObjectPlan::Dict(shape) => {
-                self.warn_undefined(&shape.required);
+                let checks = self.unexpressed(&shape.required, &[]);
                 let value = match shape.extra {
                     ExtraSchema::Typed(schemas) => self.lower_all(&schemas, target, "Value", "{}"),
                     _ => Ty::ANY,
                 };
-                return value.dict().constrained(shape.count);
+                return value.dict().constrained(shape.count).checked(checks);
             }
             ObjectPlan::Class { base, shape } => (base, shape),
         };
-        if !shape.count.is_empty() {
-            self.warn(COUNT_NOT_CHECKED);
-        }
+        let mut checks = self.unexpressed(&[] as &[&str], &shape.count);
         let class = Class {
             base: base.as_ref().map(|(id, _)| *id),
             fields: Vec::new(),
             extra: Extra::Unspecified,
             kept: None,
+            checks: Vec::new(),
+            constants: Vec::new(),
         };
         let id = match target {
             Target::Def(id) => *id,
@@ -1419,7 +1476,7 @@ impl<'a> Lowerer<'a> {
                     .is_some_and(|(_, shape)| shape.props.contains_key(name))
         };
         let undefined = shape.required.iter().filter(|name| !known(name));
-        self.warn_undefined(undefined);
+        checks.extend(self.unexpressed(undefined, &[]));
         let extra = match shape.extra {
             ExtraSchema::Unspecified => Extra::Unspecified,
             ExtraSchema::Allow => Extra::Allow,
@@ -1432,16 +1489,196 @@ impl<'a> Lowerer<'a> {
         self.slots[id.0].def.body = Body::Class(Class {
             fields,
             extra,
+            checks,
             ..class
         });
         Ty::Named(id)
     }
 
-    fn warn_undefined<'n>(&mut self, names: impl IntoIterator<Item = &'n &'n str>) {
+    /// Checks, or else warnings, for required properties without a definition and for how many
+    /// properties there may be.
+    fn unexpressed<'n>(
+        &mut self,
+        undefined: impl IntoIterator<Item = &'n &'n str>,
+        count: &[Constraint],
+    ) -> Vec<CheckId> {
+        let names: Vec<String> = undefined.into_iter().map(|name| (*name).into()).collect();
+        if let Some(checker) = &mut self.checker {
+            return checker.object(names, count);
+        }
         for name in names {
             self.warn(format!(
                 "required property {name:?} is not defined: not checked"
             ));
+        }
+        if !count.is_empty() {
+            self.warn(COUNT_NOT_CHECKED);
+        }
+        Vec::new()
+    }
+
+    // ---- validators
+
+    /// All checks that some parts ask for, with those of the schemas they refer to.
+    fn needed(&mut self, parts: &[Part<'a>]) -> Vec<CheckId> {
+        let mut found = IndexSet::new();
+        if self.checker.is_some() {
+            for part in parts {
+                self.collect_checks(*part, false, &mut found, &mut HashSet::new());
+            }
+        }
+        found.into_iter().collect()
+    }
+
+    /// `optional`: whether the caller allows `null` as well, with [`Self::allow_null`].
+    fn collect_checks(
+        &mut self,
+        part: Part<'a>,
+        optional: bool,
+        found: &mut IndexSet<CheckId>,
+        seen: &mut HashSet<(*const Value, bool)>,
+    ) {
+        let checker = self.checker.as_mut().expect("asked by `needed`");
+        let schema = match part {
+            Part::Own(schema) | Part::Union(schema, _) => {
+                found.extend(checker.node(schema).checks);
+                return;
+            }
+            Part::Full(schema) => schema,
+        };
+        if !schema.is_object() || !seen.insert((schema, optional)) {
+            return;
+        }
+        let target = checker.target(schema);
+        let optional = optional || is_nullable(schema);
+        let mut inner = IndexSet::new();
+        if reference(schema).is_none() || checker.has_siblings(schema) {
+            found.extend(checker.node(schema).checks);
+            for member in array(schema, "allOf") {
+                self.collect_checks(Part::Full(member), optional, &mut inner, seen);
+            }
+            for key in ["anyOf", "oneOf"] {
+                let members = array(schema, key);
+                let mut types = members.iter().filter(|member| !is_null(member));
+                if let (Some(member), None) = (types.next(), types.next()) {
+                    let mut own = IndexSet::new();
+                    let optional = optional || members.len() > 1;
+                    self.collect_checks(Part::Full(member), optional, &mut own, seen);
+                    if members.len() > 1 {
+                        inner.extend(self.allow_null(own));
+                    } else {
+                        inner.extend(own);
+                    }
+                }
+            }
+        }
+        if let Some(target) = target {
+            self.collect_checks(Part::Full(target), optional, &mut inner, seen);
+        }
+        if is_nullable(schema) {
+            found.extend(self.allow_null(inner));
+        } else {
+            found.extend(inner);
+        }
+    }
+
+    fn allow_null(&mut self, checks: impl IntoIterator<Item = CheckId>) -> Vec<CheckId> {
+        let checker = self.checker.as_mut().expect("there are checks");
+        let checks = checks.into_iter();
+        checks
+            .map(|check| checker.checks.allow_null(check))
+            .collect()
+    }
+
+    /// The checks a type has already, or will have when it is complete.
+    fn enforced(&mut self, ty: &Ty, target: &Target) -> HashSet<CheckId> {
+        match ty {
+            Ty::Checked(inner, checks) => {
+                let mut found = self.enforced(inner, target);
+                found.extend(checks);
+                found
+            }
+            Ty::Nullable(inner) => {
+                let found = self.enforced(inner, target);
+                self.allow_null(found).into_iter().collect()
+            }
+            Ty::Constrained(inner, _) => self.enforced(inner, target),
+            Ty::Named(id) => {
+                let mut found = HashSet::new();
+                let mut next = Some(*id);
+                while let Some(id) = next {
+                    let slot = &self.slots[id.0];
+                    let class = slot.def.class();
+                    next = class.and_then(|class| class.base);
+                    found.extend(class.into_iter().flat_map(|class| &class.checks));
+                    // The target is the one that is about to get them.
+                    let done = !matches!(target, Target::Def(own) if *own == id);
+                    if let Some(schema) = slot.schema.filter(|_| done) {
+                        found.extend(self.needed(&[Part::Full(schema)]));
+                    }
+                }
+                found
+            }
+            Ty::Union(union) => {
+                let mut members = union.members.iter();
+                let mut found = members.next().map(|ty| self.enforced(ty, target));
+                for member in members {
+                    let other = self.enforced(member, target);
+                    found
+                        .iter_mut()
+                        .for_each(|f| f.retain(|c| other.contains(c)));
+                }
+                found.unwrap_or_default()
+            }
+            Ty::Atom(_) | Ty::Literal(_) | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_) => {
+                HashSet::new()
+            }
+        }
+    }
+
+    /// The checks some parts ask for that their type doesn't have.
+    fn missing(
+        &mut self,
+        ty: &Ty,
+        parts: &[Part<'a>],
+        given: &[CheckId],
+        target: &Target,
+    ) -> Vec<CheckId> {
+        let mut needed = self.needed(parts);
+        needed.retain(|check| !given.contains(check));
+        if !needed.is_empty() {
+            let enforced = self.enforced(ty, target);
+            needed.retain(|check| !enforced.contains(check));
+        }
+        needed
+    }
+
+    /// Add checks to a type; to the class itself if it was made for these parts, which is so for
+    /// `target` and all from `first` on.
+    fn with_checks(&mut self, ty: Ty, checks: Vec<CheckId>, first: usize, target: &Target) -> Ty {
+        let Some(checker) = &self.checker else {
+            return ty;
+        };
+        if checks.is_empty() {
+            return ty;
+        }
+        match ty {
+            Ty::Nullable(inner) => {
+                let null = checker.checks.hold(&checks, &Value::Null);
+                let ty = self.with_checks(*inner, checks, first, target);
+                if null { ty.nullable() } else { ty }
+            }
+            Ty::Atom(Atom::None) if checker.checks.hold(&checks, &Value::Null) => ty,
+            Ty::Named(id) if id.0 >= first || matches!(target, Target::Def(own) if *own == id) => {
+                let Body::Class(class) = &mut self.slots[id.0].def.body else {
+                    return ty.checked(checks);
+                };
+                class.checks.extend(checks);
+                // Others with the same parts need not have these checks.
+                self.memo.retain(|_, known| *known != ty);
+                ty
+            }
+            ty => ty.checked(checks),
         }
     }
 
@@ -1516,10 +1753,26 @@ impl<'a> Lowerer<'a> {
 
     // ---- everything else
 
-    fn check_keywords(&mut self, schema: &Value) {
+    fn check_keywords(&mut self, schema: &'a Value) {
         let Some(map) = schema.as_object() else {
             return;
         };
+        if let Some(checker) = &mut self.checker
+            && (reference(schema).is_none() || checker.has_siblings(schema))
+        {
+            self.warn_invalid(map);
+            let checker = self.checker.as_mut().expect("matched");
+            let warnings = checker.node(schema).warnings;
+            let open = checker.leaves_unevaluated(schema, "unevaluatedProperties");
+            warnings.into_iter().for_each(|message| self.warn(message));
+            if open && self.evaluates_unknown(schema, true, &mut Vec::new()) {
+                self.warn("`unevaluatedProperties` next to conditions is not checked");
+            }
+            for member in array(schema, "allOf") {
+                self.check_member(member);
+            }
+            return;
+        }
         // Most schemas have none of them: one pass instead of a lookup for each.
         let checked = |(key, value): (&String, &Value)| {
             let key = key.as_str();
@@ -1528,13 +1781,7 @@ impl<'a> Lowerer<'a> {
         if !map.iter().any(checked) {
             return;
         }
-        // In YAML, a keyword without a value is `null`.
-        for (key, value) in map
-            .iter()
-            .filter(|(key, value)| !value.is_null() && !is_valid(key, value))
-        {
-            self.warn(format!("`{key}` can't be {value}: not checked"));
-        }
+        self.warn_invalid(map);
         for keyword in UNSUPPORTED
             .iter()
             .filter(|keyword| map.contains_key(**keyword))
@@ -1573,8 +1820,18 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn warn_invalid(&mut self, schema: &Map<String, Value>) {
+        // In YAML, a keyword without a value is `null`.
+        for (key, value) in schema
+            .iter()
+            .filter(|(key, value)| !value.is_null() && !is_valid(key, value))
+        {
+            self.warn(format!("`{key}` can't be {value}: not checked"));
+        }
+    }
+
     /// Check a schema that becomes a part of a type; one with a name has warnings of its own.
-    fn check_member(&mut self, schema: &Value) {
+    fn check_member(&mut self, schema: &'a Value) {
         if reference(schema).is_none() || !self.plain_ref(schema) {
             self.check_keywords(schema);
         }
@@ -1595,7 +1852,16 @@ impl<'a> Lowerer<'a> {
                 permitted = values.to_vec();
             }
             if let Some(literal) = self.lower_literal(&permitted, schema) {
-                return literal;
+                // `permits` doesn't look at this one.
+                let checks = match (&mut self.checker, schema.get("multipleOf")) {
+                    (Some(checker), Some(value @ Value::Number(step)))
+                        if is_valid("multipleOf", value) =>
+                    {
+                        vec![checker.multiple_of(step)]
+                    }
+                    _ => Vec::new(),
+                };
+                return literal.checked(checks);
             }
         }
         let types = schema.get("type").map(type_names).unwrap_or_default();
@@ -1611,22 +1877,38 @@ impl<'a> Lowerer<'a> {
                 !matches!(**key, "type" | "enum" | "const") && schema.get(**key).is_some()
             });
             for key in ignored {
-                self.warn(format!("`{key}` without a `type` is not checked"));
+                if self
+                    .checker
+                    .as_ref()
+                    .is_none_or(|checker| !checker.covers(schema, key))
+                {
+                    self.warn(format!("`{key}` without a `type` is not checked"));
+                }
             }
-            return Ty::ANY;
+            let checker = self.checker.as_mut();
+            let checks = checker.map(|checker| checker.without_type(schema, None));
+            return Ty::ANY.checked(checks.unwrap_or_default());
         }
         let types = types.iter().map(|name| match *name {
             "string" => self.lower_string(schema),
             "integer" => {
-                if let Some(step) = schema.get("multipleOf")
+                let mut checks = Vec::new();
+                if let Some(Value::Number(step)) = schema.get("multipleOf")
                     && let Some(number) = step
                         .as_f64()
                         .filter(|step| *step > 0.0 && step.fract() != 0.0)
                     && !says_nothing_about_integers(number)
                 {
-                    self.warn(format!("`multipleOf: {step}` of an integer is not checked"));
+                    match &mut self.checker {
+                        Some(checker) => checks.push(checker.multiple_of(step)),
+                        None => {
+                            self.warn(format!("`multipleOf: {step}` of an integer is not checked"));
+                        }
+                    }
                 }
-                Ty::Atom(Atom::Int).constrained(bounds(schema, true))
+                Ty::Atom(Atom::Int)
+                    .constrained(bounds(schema, true))
+                    .checked(checks)
             }
             "number" => {
                 let decimal =
@@ -1672,11 +1954,15 @@ impl<'a> Lowerer<'a> {
                 // Unquoted values in YAML.
                 Value::Number(_) | Value::Bool(_) if string => Value::String(value.to_string()),
                 Value::Number(number) if number.is_f64() => {
-                    self.warn("`enum` with fractional numbers is not checked");
+                    if self.checker.is_none() {
+                        self.warn("`enum` with fractional numbers is not checked");
+                    }
                     return None;
                 }
                 Value::Array(_) | Value::Object(_) => {
-                    self.warn(OBJECTS_NOT_CHECKED);
+                    if self.checker.is_none() {
+                        self.warn(OBJECTS_NOT_CHECKED);
+                    }
                     return None;
                 }
                 other => other.clone(),
@@ -1685,7 +1971,7 @@ impl<'a> Lowerer<'a> {
         }
         if literals.is_empty() {
             let null = values.contains(&Value::Null);
-            if !null {
+            if !null && self.checker.is_none() {
                 self.warn("an empty `enum` is not checked");
             }
             return null.then_some(Ty::Atom(Atom::None));
@@ -1717,6 +2003,11 @@ impl<'a> Lowerer<'a> {
             constraints.push(Constraint::Pattern(pattern.into()));
         }
         if atom != Atom::Str {
+            if let Some(checker) = &mut self.checker
+                && checker.covers(schema, "pattern")
+            {
+                return Ty::Atom(atom).checked(checker.without_type(schema, Some("string")));
+            }
             if !constraints.is_empty() {
                 let format = format.unwrap_or_default();
                 self.warn(format!(
@@ -1763,7 +2054,7 @@ impl<'a> Lowerer<'a> {
                     rest.map_or(Ty::ANY, |rest| self.lower_inner(rest, target, "Item", "[]")),
                 );
             }
-            if types.iter().any(|ty| *ty != types[0]) {
+            if self.checker.is_none() && types.iter().any(|ty| *ty != types[0]) {
                 self.warn(
                     "which item is where in `prefixItems` without a fixed length is not checked",
                 );
@@ -1780,7 +2071,7 @@ impl<'a> Lowerer<'a> {
 
 // ---- questions about single schemas
 
-fn array<'a>(schema: &'a Value, key: &str) -> &'a [Value] {
+pub fn array<'a>(schema: &'a Value, key: &str) -> &'a [Value] {
     schema
         .get(key)
         .and_then(Value::as_array)
@@ -1789,14 +2080,14 @@ fn array<'a>(schema: &'a Value, key: &str) -> &'a [Value] {
 
 /// The schemas of the first items and of the rest. Until draft 2019-09, a list in `items` is
 /// what `prefixItems` is now, and `additionalItems` is for the rest.
-fn items(schema: &Value) -> (&[Value], Option<&Value>) {
+pub fn items(schema: &Value) -> (&[Value], Option<&Value>) {
     match schema.get("items") {
         Some(Value::Array(prefix)) => (prefix, schema.get("additionalItems")),
         rest => (array(schema, "prefixItems"), rest),
     }
 }
 
-fn reference(schema: &Value) -> Option<&str> {
+pub fn reference(schema: &Value) -> Option<&str> {
     schema.get("$ref").and_then(Value::as_str)
 }
 
@@ -1843,7 +2134,7 @@ fn declares_type(schema: &Value) -> bool {
 }
 
 /// The schema of `null`, or an enum of nothing else.
-fn is_null(schema: &Value) -> bool {
+pub fn is_null(schema: &Value) -> bool {
     schema
         .get("type")
         .is_some_and(|t| type_names(t) == ["null"])
@@ -1881,7 +2172,7 @@ fn own_null_verdict(schema: &Value) -> Option<bool> {
 }
 
 /// Whether the schema's own keywords describe an object and nothing else.
-fn is_object(schema: &Value) -> bool {
+pub fn is_object(schema: &Value) -> bool {
     match schema.get("type") {
         Some(types) => {
             let types = type_names(types);
@@ -1941,7 +2232,7 @@ fn impossible(constraints: &[Constraint]) -> bool {
     matches!((length("min_length"), length("max_length")), (Some(min), Some(max)) if min > max)
 }
 
-fn length(schema: &Value, min: &str, max: &str) -> Vec<Constraint> {
+pub fn length(schema: &Value, min: &str, max: &str) -> Vec<Constraint> {
     [("min_length", min), ("max_length", max)]
         .into_iter()
         .filter_map(|(name, key)| {
@@ -1951,7 +2242,7 @@ fn length(schema: &Value, min: &str, max: &str) -> Vec<Constraint> {
         .collect()
 }
 
-fn bounds(schema: &Value, integer: bool) -> Vec<Constraint> {
+pub fn bounds(schema: &Value, integer: bool) -> Vec<Constraint> {
     let mut constraints = Vec::new();
     for (key, exclusive, inclusive_name, exclusive_name) in [
         ("minimum", "exclusiveMinimum", "ge", "gt"),

@@ -63,6 +63,9 @@ struct Args {
     /// Use `str` for `date-time`, `uuid`, `uri` and other string formats
     #[arg(long)]
     no_formats: bool,
+    /// Enforce what types can't express (`uniqueItems`, `not`, `if`, ...) with validators
+    #[arg(long)]
+    validators: bool,
     /// Put the types that need no class into a module of their own, next to the output file
     /// (`my.package.types`: `types.py`)
     #[arg(long, value_name = "PACKAGE.MODULE", requires = "output")]
@@ -119,6 +122,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         camel_aliases: args.camel_aliases,
         alias_config: !args.no_alias_config,
         formats: !args.no_formats,
+        validators: args.validators,
         line_length: args.line_length,
         types_module: args.types_module.clone(),
         source_name: name.map(|name| name.to_string_lossy().into_owned()),

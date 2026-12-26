@@ -6,6 +6,7 @@ use indexmap::IndexSet;
 use serde_json::{Number, Value};
 
 use crate::Warning;
+use crate::validators::{CheckId, Checks};
 
 /// Index of a definition in [`Module::defs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -89,6 +90,8 @@ pub enum Ty {
     Constrained(Box<Ty>, Vec<Constraint>),
     Nullable(Box<Ty>),
     Union(Union),
+    /// With keywords the type itself doesn't express (option `validators`).
+    Checked(Box<Ty>, Vec<CheckId>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -126,6 +129,23 @@ impl Ty {
         }
     }
 
+    /// Add checks, inside of `Nullable`: they have to hold for `null` then.
+    pub fn checked(self, checks: Vec<CheckId>) -> Self {
+        if checks.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Nullable(inner) => inner.checked(checks).nullable(),
+            Self::Checked(inner, mut known) => {
+                known.extend(checks);
+                let mut seen = IndexSet::new();
+                known.retain(|check| seen.insert(*check));
+                Self::Checked(inner, known)
+            }
+            other => Self::Checked(Box::new(other), checks),
+        }
+    }
+
     /// The union of some types: flat, without duplicates, and with `None` outside.
     pub fn union(types: Vec<Self>, tag: Option<String>) -> Self {
         let mut members: IndexSet<Self> = IndexSet::new();
@@ -148,6 +168,8 @@ impl Ty {
                     continue;
                 }
                 Self::Atom(Atom::Any) => return Self::ANY,
+                // The checks are part of those for the union, see `Checker::has_no_type`.
+                ty if ty.is_checked_any() => return Self::ANY,
                 Self::Nullable(inner) => {
                     null = true;
                     *inner
@@ -177,6 +199,30 @@ impl Ty {
         if null { ty.nullable() } else { ty }
     }
 
+    /// Any value that satisfies some checks, or `null`.
+    fn is_checked_any(&self) -> bool {
+        match self {
+            Self::Nullable(inner) => inner.is_checked_any(),
+            Self::Checked(inner, _) => **inner == Self::ANY,
+            _ => false,
+        }
+    }
+
+    /// The type without its checks.
+    pub fn unchecked(&self) -> &Self {
+        match self {
+            Self::Checked(inner, _) => inner,
+            other => other,
+        }
+    }
+
+    pub fn named(&self) -> Option<DefId> {
+        match self {
+            Self::Named(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Call `f` for this type and every type in it, outside in.
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
         f(self);
@@ -185,6 +231,7 @@ impl Ty {
             Self::List(inner)
             | Self::Dict(inner)
             | Self::Constrained(inner, _)
+            | Self::Checked(inner, _)
             | Self::Nullable(inner) => inner.walk(f),
             Self::Tuple(items) => items.iter().for_each(|item| item.walk(f)),
             Self::Union(union) => union.members.iter().for_each(|member| member.walk(f)),
@@ -198,6 +245,11 @@ impl Ty {
             Self::List(inner) => Self::List(Box::new(inner.map(f))),
             Self::Dict(inner) => Self::Dict(Box::new(inner.map(f))),
             Self::Constrained(inner, c) => Self::Constrained(Box::new(inner.map(f)), c),
+            // They may not hold for `null`, if that is new.
+            Self::Checked(inner, checks) => match inner.map(f) {
+                inner @ Self::Nullable(_) => Self::Checked(Box::new(inner), checks),
+                inner => inner.checked(checks),
+            },
             Self::Nullable(inner) => inner.map(f).nullable(),
             Self::Tuple(items) => Self::Tuple(items.into_iter().map(|t| t.map(f)).collect()),
             Self::Union(union) => {
@@ -251,6 +303,10 @@ pub struct Class {
     /// Properties of other members of an `anyOf` that a value may have too: the class keeps what
     /// it doesn't know, even if its schema says nothing about it. See `overlap`.
     pub kept: Option<BTreeSet<String>>,
+    /// Keywords for its properties as a whole; subclasses inherit them.
+    pub checks: Vec<CheckId>,
+    /// Required properties with a default, see [`crate::Options::constant_defaults`].
+    pub constants: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +340,7 @@ pub struct Module {
     pub warnings: Vec<Warning>,
     /// The members of each `anyOf`, until `overlap` has looked at them.
     pub any_of: Vec<Vec<Ty>>,
+    pub checks: Checks,
 }
 
 impl Module {
@@ -296,8 +353,7 @@ impl Module {
         for _ in 0..=self.defs.len() {
             match &self.def(id).body {
                 Body::Class(class) => return Some((id, class)),
-                Body::Alias(Ty::Named(target)) => id = *target,
-                Body::Alias(_) => return None,
+                Body::Alias(ty) => id = ty.unchecked().named()?,
             }
         }
         None

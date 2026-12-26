@@ -129,6 +129,41 @@ class ListPetsHeaders(BaseModel):
 - The form fields of Swagger 2.0 (`in: formData`) become `UploadFileBody`.
 - In `generated.names` they are `#/paths/~1pets/get/parameters/query` (`path`, `header`, `cookie`, `formData`).
 
+## Validators
+
+Types can't say everything a schema can. By default the rest is a warning. With `--validators`, the models check it:
+`uniqueItems`, `minProperties` / `maxProperties` and required names next to properties, `patternProperties`,
+`propertyNames`, `dependentRequired`, `dependentSchemas`, `contains`, `not`, `if`, `oneOf` with exactly one member,
+unions of only `required`, enums with arrays, objects or fractions, the order of `prefixItems`, and constraints without a
+`type`.
+
+```python
+class Pet(BaseModel):
+    name: str | None = None
+    owner: str | None = None
+    tags: Annotated[list[str], _check({"uniqueItems": _unique})] | None = None
+
+    _check_Pet = _check_model(
+        {"dependentRequired": _dependent({"owner": _required("name")})}
+    )
+```
+
+- **The types stay the same**: only checks are added. The functions behind them are in the module, as far as it needs
+  them, so it still needs nothing but Pydantic.
+- **Checks look at the data as it came in**, with the equality of JSON: `1` is `1.0`, but not `true`. Inside of `not`,
+  `if`, `contains` and `oneOf`, `"1"` is no integer.
+- **In Python**, what is not plain JSON is not refused by a check: `Pet(birthday=dt.date(...))`, `Pet(class_="x")`,
+  instances of models. If the base class has `validate_assignment`, keywords about a whole class are not checked for
+  arguments or a `dict` with all fields either, as an assignment looks the same. In JSON, they are.
+- **What can't be decided is not refused, and still a warning**: whether `format` is an assertion
+  (`` `oneOf` is not checked for format "uri" ``: it only refuses what is wrong in any case), schemas in `not` or `oneOf` with
+  keywords that are not supported, and documents with a `$schema` that oxmodel doesn't know.
+- What the types let through on purpose stays: `null` for optional properties, `"1"` for an integer.
+- `model_validate_json(..., strict=True)` doesn't work for dates, UUIDs and the like inside a checked type or class:
+  after a check, Pydantic reads the value like one from Python, where a string is no date.
+- Members of a `oneOf` that can't match together (other types, another constant) need no check. The others are written down
+  a second time as tests: GitHub's module gets 39 % more lines, that of Stripe 0.3 %.
+
 ## Several files
 
 If the input is a file, references may lead to other files, JSON or YAML: `./schemas/pet.yaml`,
@@ -167,7 +202,8 @@ work. Both hold for the APIs of GitHub, Stripe, OpenAI and Kubernetes
 (about 3,900 schemas), and for the JSON Schemas of Claude Code's settings and the Codex app server (950).
 `scripts/suite.py` runs the official [JSON Schema test suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite):
 the models accept everything it calls valid, except values of a type the schema doesn't mention (`5` for
-`{"properties": ...}`).
+`{"properties": ...}`). All three have `--validators` as well: the first then also
+breaks the keywords that this option enforces, and the models have to refuse that, unless there is a warning.
 
 ## Speed
 
@@ -201,6 +237,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--no-alias-config` | `alias_config=False` | leave `validate_by_name` and `serialize_by_alias` to the class of `--base-class` |
 | `--no-descriptions` | `descriptions=False` | no docstrings and field descriptions |
 | `--no-formats` | `formats=False` | `str` for `date-time`, `uuid`, `uri`, ... |
+| `--validators` | `validators=True` | check what types can't express, see [above](#validators) |
 | `--types-module my.pkg.types` | `types_module=` | put the types that need no class (`Literal`s, constrained strings, ...) into `types.py` next to the output (Python: `generated.types`). Code that only needs these doesn't have to load the models |
 | `--line-length 100` | `line_length=` | default: 88 |
 | `--check` | | fail if the output file is not up to date (for CI) |
@@ -231,15 +268,15 @@ oxmodel is young and does one thing. If you need more,
 
 - Optional properties also accept `null` (`x: str | None = None`), as is usual for Pydantic.
 - Pydantic converts values: `"1"` is accepted for an integer, unless you validate with `strict=True`.
-- `oneOf` accepts values that match several members.
+- `oneOf` accepts values that match several members, except with `--validators`.
 - Unknown properties are ignored unless the schema has `additionalProperties` (or no properties at all), or the class
   keeps them for an `anyOf`, see above.
 - `additionalProperties` of one member of an `allOf` doesn't apply to the properties that other members define.
-- With a warning: constraints without a `type` (`{"minimum": 3}`), `unevaluatedItems`,
-  `unevaluatedProperties` next to conditions, `not`, `if`, `dependentRequired`, `dependentSchemas`, `contains`, `propertyNames`, `patternProperties`,
-  `uniqueItems`, `minProperties` / `maxProperties` next to properties, the order of `prefixItems` without a fixed length, unions of
-  only `required`, enums with fractions, arrays or objects, `$dynamicRef`, invalid regular expressions,
-  limits that mean nothing (`multipleOf: 0`, `minLength: -1`), and required properties without a definition.
+- With a warning: `unevaluatedItems`, `unevaluatedProperties` next to conditions, `$dynamicRef`, invalid regular
+  expressions, and limits that mean nothing (`multipleOf: 0`, `minLength: -1`).
+- With a warning, or checked with `--validators`: constraints without a `type` (`{"minimum": 3}`), `not`, `if`, `dependentRequired`, `dependentSchemas`, `contains`, `propertyNames`, `patternProperties`,
+  `uniqueItems`, `minProperties` / `maxProperties` next to properties, unions of only `required`, enums with fractions,
+  arrays or objects, the order of `prefixItems` without a fixed length, and required properties without a definition.
 - `format: email`, `hostname`, `duration` and unknown formats are plain `str`.
 - A class whose schema allows `null` is `X | None` wherever it is used, but `X` itself is never `None`.
 

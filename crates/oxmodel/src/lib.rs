@@ -22,6 +22,7 @@ mod pattern;
 mod python;
 mod unicode;
 mod uri;
+mod validators;
 
 use std::fmt;
 
@@ -56,6 +57,8 @@ pub struct Options {
     pub alias_config: bool,
     /// Map string formats (`date-time`, `uuid`, `uri`, ...) to Python types; otherwise `str`.
     pub formats: bool,
+    /// Enforce keywords that types can't express with validators, instead of a warning.
+    pub validators: bool,
     /// The longest line the layout aims for.
     pub line_length: usize,
     /// Dotted path of a second module for the types that need no class (`Literal`s, constrained
@@ -83,6 +86,7 @@ impl Default for Options {
             camel_aliases: false,
             alias_config: true,
             formats: true,
+            validators: false,
             line_length: 88,
             types_module: None,
             source_name: None,

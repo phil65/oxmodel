@@ -18,6 +18,7 @@ def generate(
     camel_aliases: bool,
     alias_config: bool,
     formats: bool,
+    validators: bool,
     line_length: int,
     types_module: str | None,
     source_name: str | None,

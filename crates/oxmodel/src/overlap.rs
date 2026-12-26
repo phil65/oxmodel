@@ -177,7 +177,7 @@ impl<'a> Overlaps<'a> {
     /// Find the classes in two types that lose something of a value that matches both. If they
     /// are `inside` of the members of a union, other things may decide which one is taken.
     fn compare(&mut self, a: &'a Ty, b: &'a Ty, inside: bool) {
-        if a == b {
+        if same(a, b) {
             return;
         }
         let others = alternatives(self.module, b);
@@ -210,7 +210,7 @@ impl<'a> Overlaps<'a> {
             || first.fields.iter().any(|(wire, field)| {
                 let same = second.fields.get(wire);
                 same.is_some_and(|same| {
-                    field.ty != same.ty
+                    !self::same(&field.ty, &same.ty)
                         && [&field.ty, &same.ty].iter().any(|ty| {
                             let mut classes = false;
                             ty.walk(&mut |ty| classes |= matches!(ty, Ty::Named(_)));
@@ -242,6 +242,21 @@ impl<'a> Overlaps<'a> {
     }
 }
 
+/// Whether two types are the same, apart from their checks.
+fn same(a: &Ty, b: &Ty) -> bool {
+    let unchecked = |ty: &Ty| {
+        ty.clone().map(&mut |ty| match ty {
+            Ty::Checked(inner, _) => *inner,
+            ty => ty,
+        })
+    };
+    let mut checked = false;
+    let mut look = |ty: &Ty| checked |= matches!(ty, Ty::Checked(..));
+    a.walk(&mut look);
+    b.walk(&mut look);
+    a == b || (checked && unchecked(a) == unchecked(b))
+}
+
 /// The members of a type, without aliases and constraints.
 fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
     let mut out = Vec::new();
@@ -258,7 +273,7 @@ fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
                 out.push(&Ty::Atom(Atom::None));
                 stack.push(inner);
             }
-            Ty::Constrained(inner, _) => stack.push(inner),
+            Ty::Constrained(inner, _) | Ty::Checked(inner, _) => stack.push(inner),
             Ty::Union(union) => stack.extend(&union.members),
             _ => out.push(ty),
         }
