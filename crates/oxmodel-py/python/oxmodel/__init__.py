@@ -6,7 +6,7 @@ import datetime as dt
 import itertools
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
@@ -123,6 +123,8 @@ def generate(
     names: Mapping[str, str] | None = None,
     types: Mapping[str, str] | None = None,
     format_types: Mapping[str, str] | None = None,
+    only: Iterable[str] = (),
+    only_paths: Iterable[str] = (),
     constant_defaults: bool = False,
     descriptions: bool = True,
     snake_case: bool = False,
@@ -158,6 +160,9 @@ def generate(
             properties, by the same keys: `{"Money": "shop.Money", "Pet.tag": "shop.Tag"}`
         format_types: Dotted paths of types to import for string and number formats:
             `{"date-time": "datetime.datetime"}`
+        only: Keys of `Generated.names`: only these schemas are generated, and those they use
+        only_paths: Paths whose operations and parameters (as far as these are wanted) are
+            generated, with all they use, and no others. `*` stands for any text
         constant_defaults: Whether required constants have their value as default, so that code
             doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
@@ -179,8 +184,8 @@ def generate(
 
     Raises:
         OxmodelError: If the source is neither an OpenAPI document with component schemas nor a
-            JSON Schema, has values JSON doesn't have, or a name, a key or the path of a type is
-            not valid
+            JSON Schema, has values JSON doesn't have, or a name, a key, a path or the path of a
+            type is not valid
         OSError: If the source can't be read or the folder of `base` doesn't exist
     """
     name = None
@@ -209,6 +214,8 @@ def generate(
         names=list((names or {}).items()),
         types=list((types or {}).items()),
         format_types=list((format_types or {}).items()),
+        only=list(only),
+        only_paths=list(only_paths),
         constant_defaults=constant_defaults,
         descriptions=descriptions,
         snake_case=snake_case,

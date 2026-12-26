@@ -306,7 +306,10 @@ pub struct Module {
     pub own_types: Vec<String>,
     /// The schemas that have a name in the document.
     pub names: Vec<(String, DefId)>,
-    pub warnings: Vec<Warning>,
+    /// What is wanted with all that it uses; `None`: everything.
+    pub roots: Option<Vec<DefId>>,
+    /// With the definitions they are about; none: the document as a whole.
+    pub warnings: Vec<(Warning, Vec<DefId>)>,
     /// The members of each `anyOf`, until `overlap` has looked at them.
     pub any_of: Vec<Vec<Ty>>,
 }

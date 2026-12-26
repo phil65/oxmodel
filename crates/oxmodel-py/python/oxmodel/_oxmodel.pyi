@@ -16,6 +16,8 @@ def generate(
     names: list[tuple[str, str]],
     types: list[tuple[str, str]],
     format_types: list[tuple[str, str]],
+    only: list[str],
+    only_paths: list[str],
     constant_defaults: bool,
     descriptions: bool,
     snake_case: bool,

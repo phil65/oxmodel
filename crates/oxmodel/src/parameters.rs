@@ -49,7 +49,8 @@ pub struct Parameters<'a> {
     pub schemas: Vec<Named<'a>>,
     /// Keys for one of the `schemas`, with the key it has there.
     pub same: Vec<(String, String)>,
-    pub warnings: Vec<Warning>,
+    /// With the path they are about.
+    pub warnings: Vec<(String, Warning)>,
 }
 
 struct Parameter<'a> {
@@ -138,10 +139,9 @@ impl Parameters<'_> {
     ) -> Vec<Parameter<'a>> {
         let mut parameters: Vec<Parameter> = Vec::new();
         let mut warn = |message: String| {
-            self.warnings.push(Warning {
-                location: TypeNames::candidate(id),
-                message,
-            });
+            let location = TypeNames::candidate(id);
+            let warning = Warning { location, message };
+            self.warnings.push((path.into(), warning));
         };
         for (of_path, list) in lists {
             for item in list.map(|list| items(document, &list)).unwrap_or_default() {

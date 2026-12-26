@@ -143,6 +143,21 @@ def test_own_types_on_the_command_line(tmp_path: Path):
     assert result.returncode == 2
 
 
+def test_only_some_schemas(tmp_path: Path):
+    path = tmp_path / "api.json"
+    path.write_text(json.dumps(document(ENUMS)))
+    assert oxmodel.generate(path, only=["Pet"]).names == {
+        "Kind": "Kind",
+        "Level": "Level",
+        "Pet": "Pet",
+    }
+    command = [sys.executable, "-m", "oxmodel", str(path), "--only", "Mixed", "--only", "Fish"]
+    code = subprocess.run(command, capture_output=True, text=True, check=True).stdout
+    assert code == oxmodel.generate(path, only=("Fish", "Mixed")).code
+    schema = {"properties": {"a": {"type": "integer"}}, "$defs": {"Unused": {"type": "string"}}}
+    assert oxmodel.generate(schema, only=["#"]).names == {"#": "Model"}
+
+
 def test_code_with_options_is_formatted_like_ruff(tmp_path: Path):
     long = {"enum": ["a" * 90, "b" * 70, "c"], "description": "A long one."}
     schemas = {**ENUMS, "Long": long, "Next": {"enum": [1, 2]}, "E" * 80: {"enum": ["a", "b"]}}

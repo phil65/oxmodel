@@ -26,6 +26,8 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `finalize`: what needs all definitions: identical classes (option), `overlap`, numbers next to boolean literals, `null` of referenced classes, regex engines, field names,
     discriminators, defaults (in this order: each step reads the ones before).
   - `enums`: only with the option: enum classes, their members, and where a `Literal` of the members is needed.
+  - `select`: only with the options: what is generated of all definitions, and which warnings are about it
+    (`Lowerer::heard`: a type from the `memo` brings its warnings along).
   - `order`: definitions after those they use; bases always first.
   - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings. With `types_module`, two modules.
 - `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel). `load`: reads files and fetches URLs.
@@ -67,6 +69,7 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 - **A document from the web never makes oxmodel read a file**, and neither does one without a location
   (`Source::is_local` in `external`; tests `the_web_never_leads_to_a_file`).
 - **No path of this computer in the output**: a label is what the references say (`Linker::label`).
+- **Names don't depend on a selection** (`--only`), and nothing that is generated loses its warnings by one.
 - **Names and paths in the options are checked** before they get into the code (`lower/own`), and none can collide with
   what the module imports (`names::home`).
 - **Text from the document is data.** It gets into the code through `python::string`, `python::docstring` and

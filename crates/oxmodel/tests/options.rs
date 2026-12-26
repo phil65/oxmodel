@@ -387,3 +387,162 @@ fn a_name_for_a_json_schema_itself() {
     options.class_name = Some("Other".into());
     assert!(generate(schema, &options).is_err());
 }
+
+#[test]
+fn only_some_schemas() {
+    let items = json!({"type": "array", "items": {"type": "array", "uniqueItems": true}});
+    let schemas = json!({
+        "pet": {"type": "object", "properties": {"tag": {"properties": {"a": {}}}, "x": items}},
+        "Pet": {"type": "object", "not": {}, "properties": {"y": {"type": "string"}}},
+        // Both are taken apart, and what is inside of `x` has been seen in the first.
+        "Both": {"allOf": [refer("pet"), refer("Pet")]},
+        "Kind": {"enum": ["a", "b"]},
+        "Kinds": {"type": "array", "items": refer("Kind")},
+    });
+    let only = |keys: &[&str]| {
+        let options = Options {
+            only: keys.iter().map(ToString::to_string).collect(),
+            ..Options::default()
+        };
+        let generated = run(&schemas, &options);
+        let warnings = generated.warnings.iter().map(ToString::to_string);
+        (
+            generated.code,
+            generated.names,
+            warnings.collect::<Vec<_>>(),
+        )
+    };
+    // It keeps the name it has next to `Pet`.
+    let (code, names, warnings) = only(&["pet"]);
+    assert!(code.contains("class Pet2(BaseModel):\n    tag: Pet2Tag"));
+    assert!(!code.contains("Pet(") && !code.contains("Both") && !code.contains("Kind"));
+    assert_eq!(names, pairs(&[("pet", "Pet2")]));
+    assert_eq!(warnings, ["Pet2.x[]: `uniqueItems` is not checked"]);
+
+    let (code, names, warnings) = only(&["Both"]);
+    assert!(
+        code.contains("class Both(BaseModel):\n    tag: Pet2Tag"),
+        "{code}"
+    );
+    assert!(!code.contains("class Pet2("));
+    assert_eq!(names, pairs(&[("Both", "Both")]));
+    // The same place in the schema, under the name it was found first.
+    assert_eq!(warnings, ["Pet2.x[]: `uniqueItems` is not checked"]);
+
+    let (code, names, warnings) = only(&["Kinds", "Kind"]);
+    check(
+        definitions(&code),
+        "type Kind = Literal[\"a\", \"b\"]\n\ntype Kinds = list[Kind]\n",
+    );
+    assert_eq!(names, pairs(&[("Kind", "Kind"), ("Kinds", "Kinds")]));
+    assert!(warnings.is_empty() && !code.contains("BaseModel"));
+}
+
+#[test]
+fn only_some_paths() {
+    let content = |schema: Value| json!({"content": {"application/json": {"schema": schema}}});
+    let inline = |name: &str| json!({"type": "object", "properties": {name: {"type": "string"}}});
+    let filter = json!({"name": "filter", "in": "query", "schema": inline("f")});
+    let bad = json!({"name": "x", "in": "nowhere"});
+    let document = json!({
+        "openapi": "3.1.0",
+        "components": {
+            "schemas": {"Pet": inline("name"), "Error": inline("text"), "Shop": inline("open")},
+            "responses": {"Failed": content(refer("Error")), "Sold": content(inline("price"))},
+            "parameters": {"Filter": filter},
+        },
+        "paths": {
+            "/pets": {
+                "get": {
+                    "operationId": "listPets",
+                    "parameters": [{"$ref": "#/components/parameters/Filter"}],
+                    "responses": {
+                        "200": content(json!({"type": "array", "items": refer("Pet")})),
+                        "400": {"$ref": "#/components/responses/Failed"},
+                    },
+                },
+            },
+            "/pets/{id}": {
+                "delete": {
+                    "operationId": "sell",
+                    "parameters": [{"name": "id", "in": "path", "schema": {"type": "string"}}],
+                    "responses": {"200": {"$ref": "#/components/responses/Sold"}},
+                },
+            },
+            "/shop": {
+                "get": {"operationId": "shop", "parameters": [bad], "responses": {"200": content(refer("Shop"))}},
+                "put": {"operationId": "build", "requestBody": content(refer("Gone"))},
+            },
+        },
+    })
+    .to_string();
+    let names = |only_paths: &[&str], only: &[&str], operations: bool, parameters: bool| {
+        let options = Options {
+            operations,
+            parameters,
+            only: only.iter().map(ToString::to_string).collect(),
+            only_paths: only_paths.iter().map(ToString::to_string).collect(),
+            ..Options::default()
+        };
+        generate(document.as_bytes(), &options).map(|generated| {
+            let names = generated.names.into_iter().map(|(_, name)| name);
+            (names.collect::<Vec<_>>(), generated.warnings.len())
+        })
+    };
+    let expect = |names: &[&str], warnings| {
+        let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+        (names, warnings)
+    };
+    let pets = ["Pet", "Error", "ListPetsResponse"];
+    assert_eq!(
+        names(&["/pets"], &[], true, false).unwrap(),
+        expect(&pets, 0)
+    );
+    assert_eq!(
+        names(&["/pets/*"], &[], true, true).unwrap(),
+        expect(&["SoldResponse", "SellPath"], 0)
+    );
+    assert_eq!(
+        names(&["/pets"], &["Shop"], false, true).unwrap(),
+        expect(&["Shop", "FilterParameter", "ListPetsQuery"], 0)
+    );
+    // `nowhere` and the schema that is not there.
+    assert_eq!(
+        names(&["/shop"], &[], true, true).unwrap(),
+        expect(&["Shop"], 2)
+    );
+    let key = "#/paths/~1pets~1{id}/delete/parameters/path";
+    assert_eq!(
+        names(&[], &[key], true, true).unwrap(),
+        expect(&["SellPath"], 0)
+    );
+    for error in [
+        names(&["/pet"], &[], true, false),
+        names(&["/pets"], &[], false, false),
+        names(&[], &[key], true, false),
+        names(&[], &["pet"], false, false),
+    ] {
+        assert!(matches!(error, Err(Error::Selection(..))), "{error:?}");
+    }
+}
+
+#[test]
+fn a_selection_of_merged_classes() {
+    let same = json!({"type": "object", "not": {}, "properties": {"a": {"type": "string"}}});
+    let schemas = json!({
+        "First": {"type": "object", "properties": {"x": same}},
+        "Other": {"type": "object", "properties": {"some": same, "b": {"type": "string"}}},
+        "Last": {"type": "object", "properties": {"c": {"type": "string"}}},
+    });
+    let options = Options {
+        merge_classes: true,
+        only: vec!["Other".into()],
+        ..Options::default()
+    };
+    let generated = run(&schemas, &options);
+    let classes = ["class FirstX(", "class Other("];
+    assert!(classes.iter().all(|class| generated.code.contains(class)));
+    assert_eq!(generated.code.matches("class ").count(), 2);
+    assert_eq!(generated.names, pairs(&[("Other", "Other")]));
+    assert!(!generated.warnings.is_empty());
+}

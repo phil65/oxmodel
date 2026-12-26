@@ -59,6 +59,13 @@ struct Args {
     /// Type to import for a string or number format, such as `date-time` (repeatable)
     #[arg(long = "format-type", value_name = "FORMAT=PACKAGE.TYPE", value_parser = pair)]
     format_types: Vec<(String, String)>,
+    /// Generate only this schema and those it uses, with the same keys as `--name` (repeatable)
+    #[arg(long, value_name = "KEY")]
+    only: Vec<String>,
+    /// Generate only the operations or parameters of this path and what they use (repeatable);
+    /// `*` stands for any text
+    #[arg(long = "only-path", value_name = "PATH")]
+    only_paths: Vec<String>,
     /// Give required constants their value as default, so that code doesn't have to pass them
     #[arg(long)]
     constant_defaults: bool,
@@ -137,6 +144,8 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         names: args.names.clone(),
         types: args.types.clone(),
         format_types: args.format_types.clone(),
+        only: args.only.clone(),
+        only_paths: args.only_paths.clone(),
         constant_defaults: args.constant_defaults,
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,

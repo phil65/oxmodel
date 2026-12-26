@@ -243,7 +243,7 @@ impl<'a> Lowerer<'a> {
     }
 }
 
-fn find(ids: &[(String, DefId)], key: &str) -> Option<DefId> {
+pub fn find(ids: &[(String, DefId)], key: &str) -> Option<DefId> {
     let same = |known: &&(String, DefId)| known.0 == key;
     let normalized = normalize_ref(key);
     ids.iter()

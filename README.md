@@ -184,6 +184,21 @@ oxmodel.generate(
 - Two types with the same name, or with one that the generated code needs itself (`Field`), have to be imported from a
   module of yours that calls them something else.
 
+## Only some schemas or paths
+
+```console
+$ oxmodel openapi.yaml --only Pet --only Order
+$ oxmodel openapi.yaml --operations --parameters --only-path /pets --only-path '/pets/*'
+```
+
+- **`--only`** takes the keys of `generated.names` and generates these schemas with all they use.
+- **`--only-path`** goes with `--operations` or `--parameters`: it generates the bodies and responses, or the parameters,
+  of these paths with all they use. `*` stands for any text, also with a `/` in it.
+- With both, all that one of them selects is generated.
+- **Names don't depend on the selection**: everything is read, and what isn't wanted is left out at the end. So
+  `pet` stays `Pet2` if there is a `Pet` as well.
+- There are only warnings about what is generated. A key or path that doesn't exist is an error.
+
 ## Several files
 
 If the input is a file, references may lead to other files, JSON or YAML: `./schemas/pet.yaml`,
@@ -254,6 +269,8 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--name simple-user=User` | `names={...}` | names for the classes of schemas |
 | `--type Money=shop.Money` | `types={...}` | types to import instead of generating a schema, or for a property (`Pet.photo`) |
 | `--format-type date-time=datetime.datetime` | `format_types={...}` | types to import for formats |
+| `--only Pet` | `only=[...]` | only these schemas and those they use |
+| `--only-path '/pets*'` | `only_paths=[...]` | only the operations and parameters of these paths, and what they use |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |

@@ -180,6 +180,7 @@ def main() -> None:
                 "operations": both,
                 "merge_classes": both,
                 "enum_classes": rng.random() < 0.5,
+                "only": list(some)[:1] if rng.random() < 0.2 else (),
             }
             build(oxmodel.generate(text, **options).code)
         except (Exception, BaseException) as error:

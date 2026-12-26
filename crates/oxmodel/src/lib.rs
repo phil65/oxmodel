@@ -21,10 +21,13 @@ mod overlap;
 mod parameters;
 mod pattern;
 mod python;
+mod select;
 mod unicode;
 mod uri;
 
 use std::fmt;
+
+use ir::DefId;
 
 pub use document::Error;
 pub use external::{LoadError, Loaded, Loader};
@@ -53,6 +56,11 @@ pub struct Options {
     pub types: Vec<(String, String)>,
     /// Dotted paths of types for the `format` of texts and numbers.
     pub format_types: Vec<(String, String)>,
+    /// Generate only the schemas with these keys of [`Generated::names`], and those they use.
+    pub only: Vec<String>,
+    /// Generate only the operations or parameters of these paths, and what they use. `*` stands
+    /// for any text.
+    pub only_paths: Vec<String>,
     /// Give required constants (`const`, an `enum` of one value) their value as default.
     pub constant_defaults: bool,
     /// Write descriptions as docstrings and `Field(description=...)`.
@@ -92,6 +100,8 @@ impl Default for Options {
             names: Vec::new(),
             types: Vec::new(),
             format_types: Vec::new(),
+            only: Vec::new(),
+            only_paths: Vec::new(),
             constant_defaults: false,
             descriptions: true,
             snake_case: false,
@@ -172,12 +182,18 @@ fn generate_from<'l>(
     let mut module = lower::lower(&document, &arena, options)?;
     finalize::finalize(&mut module, options);
     let mut order = order::order(&module);
-    order.retain(|id| !module.def(*id).replaced);
-    let defs = &module.defs;
-    module.names.retain(|(_, id)| !defs[id.0].replaced);
     let base = options.base_class.as_deref();
     let base = base.and_then(|path| lower::split_path(path).ok());
     finalize::rename_builtins(&mut module, &order, base.map(|(_, name)| name));
+    let roots = module.roots.as_ref();
+    let used = roots.map(|roots| select::reachable(&module, roots));
+    let is_used = |id: &DefId| used.as_ref().is_none_or(|used| used.contains(id));
+    let defs = &module.defs;
+    let written = |id: &DefId| !defs[id.0].replaced && is_used(id);
+    order.retain(written);
+    module.names.retain(|(_, id)| written(id));
+    let about_used = |ids: &[DefId]| ids.is_empty() || ids.iter().any(is_used);
+    module.warnings.retain(|(_, ids)| about_used(ids));
     let (code, types) = emit::emit(&module, &order, options);
     let names = module.names.into_iter();
     let names = names
@@ -186,7 +202,7 @@ fn generate_from<'l>(
     Ok(Generated {
         code,
         types,
-        warnings: module.warnings,
+        warnings: module.warnings.into_iter().map(|(w, _)| w).collect(),
         names,
     })
 }

@@ -265,6 +265,10 @@ fn merge_classes(module: &mut Module) {
         for (_, id) in &mut module.names {
             *id = target(*id);
         }
+        let warned = module.warnings.iter_mut().flat_map(|(_, ids)| ids);
+        for id in module.roots.iter_mut().flatten().chain(warned) {
+            *id = target(*id);
+        }
         order.retain(|id| !instead.contains_key(id));
         for id in &mut order {
             *id = moved[id.0];
@@ -315,10 +319,10 @@ fn break_alias_cycles(module: &mut Module) {
 
 fn warn(module: &mut Module, id: DefId, path: &str, message: &str) {
     let location = format!("{}{path}", module.def(id).name);
-    module.warnings.push(Warning {
-        location,
-        message: message.into(),
-    });
+    let message = message.into();
+    module
+        .warnings
+        .push((Warning { location, message }, vec![id]));
 }
 
 // ---- patterns
@@ -420,7 +424,7 @@ fn settle_patterns(module: &mut Module) {
     });
 }
 
-fn walk_types<'a>(module: &'a Module, id: DefId, mut f: impl FnMut(&str, &'a Ty)) {
+pub fn walk_types<'a>(module: &'a Module, id: DefId, mut f: impl FnMut(&str, &'a Ty)) {
     match &module.def(id).body {
         Body::Enum(_) => {}
         Body::Alias(ty) => ty.walk(&mut |ty| f("", ty)),
@@ -614,25 +618,32 @@ pub fn rename_builtins(module: &mut Module, order: &[DefId], base: Option<&str>)
 // ---- discriminators
 
 fn set_discriminators(module: &mut Module) {
-    let mut unusable = Vec::new();
     map_types(module, |module, ty| match ty {
         Ty::Union(mut union) => {
             union.discriminator =
                 discriminator(module, &union.members, union.declared_tag.as_deref());
-            if let (Some(tag), None) = (&union.declared_tag, &union.discriminator) {
-                unusable.push(tag.clone());
-            }
             Ty::Union(union)
         }
         ty => ty,
     });
-    for tag in unusable {
+    let mut unusable = Vec::new();
+    for id in ids(module) {
+        walk_types(module, id, |_, ty| {
+            if let Ty::Union(union) = ty
+                && let (Some(tag), None) = (&union.declared_tag, &union.discriminator)
+            {
+                unusable.push((tag.clone(), id));
+            }
+        });
+    }
+    for (tag, id) in unusable {
         let message = "discriminator can't be used (needs a required constant string in every \
                        member): the members are tried instead";
-        module.warnings.push(Warning {
+        let warning = Warning {
             location: format!("discriminator {tag:?}"),
             message: message.into(),
-        });
+        };
+        module.warnings.push((warning, vec![id]));
     }
 }
 
