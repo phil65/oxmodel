@@ -16,7 +16,6 @@ use serde_json::{Map, Number, Value};
 
 use crate::Options;
 use crate::document::{Document, normalize_ref};
-use crate::enums::has_class;
 use crate::external::SIBLINGS;
 use crate::finalize::{python_pattern, satisfies};
 use crate::ir::Constraint;
@@ -204,7 +203,6 @@ pub struct Checker<'a> {
     /// Paths of the own types that stand for schemas, or for those with a format.
     replaced: HashMap<*const Value, String>,
     own_formats: &'a [(String, String)],
-    enum_classes: bool,
     /// Whether the tests of a schema and all it leads to are exact.
     exact: HashMap<*const Value, bool>,
     /// Schemas that lead to themselves for the same value.
@@ -235,7 +233,6 @@ impl<'a> Checker<'a> {
             nodes: HashMap::new(),
             replaced: HashMap::new(),
             own_formats: &options.format_types,
-            enum_classes: options.enum_classes,
             exact: HashMap::new(),
             circular: HashSet::new(),
             by_schema: HashMap::new(),
@@ -402,13 +399,7 @@ impl<'a> Checker<'a> {
         for keyword in ["const", "enum"] {
             let values = values(schema, keyword);
             let typed = values.is_none_or(|values| {
-                // An `IntEnum` takes `true` for 1 as `int` does, and `"1"` as well.
-                let class = self.enum_classes && {
-                    let values = values.iter().filter(|value| !value.is_null());
-                    let values: Vec<Value> = values.cloned().collect();
-                    has_class(&values) && values.iter().all(Value::is_i64)
-                };
-                is_literal(values) && (class || !mixes_booleans(values)) && !is_object(schema)
+                is_literal(values) && !mixes_booleans(values) && !is_object(schema)
             });
             if !typed {
                 add(self, keyword, &mut |this, notes| {

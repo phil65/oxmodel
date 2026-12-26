@@ -148,6 +148,40 @@ def test_true_and_the_enum_class_for_1():
         assert accepts(model, True)
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"enum": [1, 2], "maximum": 1},
+        {"enum": [1, 1]},
+        {"allOf": [{"enum": [1, 2]}, {"enum": [1, 3]}]},
+        {"enum": [1, 2, None], "maximum": 1},
+    ],
+)
+def test_true_and_an_enum_with_one_value_left(schema: dict[str, Any]):
+    """Without a class, `true` is refused as without the option."""
+    models = load(
+        {"A": schema, "B": {"properties": {"a": schema}}}, enum_classes=True, validators=True
+    )
+    for model, wrap in ((models.A, lambda value: value), (models.B, lambda value: {"a": value})):
+        assert takes(model, wrap(1))
+        assert not takes(model, wrap(True))
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"enum": [1, 2, 3], "maximum": 2},
+        {"enum": [1, 2, None]},
+        {"allOf": [{"enum": [1, 2, 3]}, {"enum": [1, 2, 4]}]},
+    ],
+)
+def test_int_enums_have_no_check_for_true(schema: dict[str, Any]):
+    schemas = {"A": schema, "B": {"properties": {"a": schema, "r": ref("A")}}}
+    options: dict[str, Any] = {"enum_classes": True}
+    code = oxmodel.generate(document(schemas), validators=True, **options).code
+    assert code == oxmodel.generate(document(schemas), **options).code
+
+
 def test_checked_enum_classes_next_to_fields_that_convert():
     schemas = {
         "A": {"type": "object", "properties": {"b": {}, "a": {"type": "boolean"}}},

@@ -219,6 +219,19 @@ impl Checks {
         &self.checks[id.0]
     }
 
+    /// Whether a check is nothing but a list with all of some values, and maybe `null`.
+    pub fn only_lists(&self, id: CheckId, values: &[Value]) -> bool {
+        let lists = match &self.get(id).1 {
+            Test::Enum(_) => true,
+            Test::Any(tests) => tests
+                .iter()
+                .all(|test| matches!(test, Test::Enum(_)) || *test == Test::Type(vec!["null"])),
+            _ => false,
+        };
+        let holds = |value| self.hold(&[id], value) == Some(true);
+        lists && values.iter().all(holds)
+    }
+
     /// The tests that these need, those they need themselves first as far as that is possible.
     pub fn functions<'i>(&self, ids: impl IntoIterator<Item = &'i CheckId>) -> Vec<usize> {
         self.called(ids.into_iter().map(|id| &self.get(*id).1))

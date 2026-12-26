@@ -1934,6 +1934,7 @@ impl<'a> Lowerer<'a> {
     /// Make a definition an enum class if it is one. Next to other types, the class gets a name
     /// of its own.
     fn enum_definition(&mut self, ty: Ty, schema: &'a Value, id: DefId) -> Ty {
+        let ty = self.without_enum_checks(ty);
         let (null, inner) = match &ty {
             Ty::Nullable(inner) => (true, &**inner),
             ty => (false, ty),
@@ -1956,13 +1957,36 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Leave out the checks that only keep `true` from being 1 if an `IntEnum` is made of the
+    /// type: it takes `true` for 1 as `int` does, and `"1"` as well.
+    fn without_enum_checks(&self, ty: Ty) -> Ty {
+        match (ty, &self.checker) {
+            (Ty::Nullable(inner), _) => self.without_enum_checks(*inner).nullable(),
+            (Ty::Checked(inner, mut checks), Some(checker)) if self.options.enum_classes => {
+                if let Ty::Literal(values) = &*inner
+                    && has_class(values)
+                    && values.iter().all(Value::is_i64)
+                {
+                    checks.retain(|check| !checker.checks.only_lists(*check, values));
+                }
+                inner.checked(checks)
+            }
+            (ty, _) => ty,
+        }
+    }
+
     /// Replace the `Literal` in the type of some schemas by an enum class. The same schemas have
     /// the same class.
     fn inline_enum(&mut self, ty: Ty, schemas: &[&'a Value], name: &str) -> Ty {
         match ty {
             _ if !self.options.enum_classes => ty,
             Ty::Nullable(inner) => self.inline_enum(*inner, schemas, name).nullable(),
-            Ty::Checked(inner, checks) => self.inline_enum(*inner, schemas, name).checked(checks),
+            Ty::Checked(..) => match self.without_enum_checks(ty) {
+                Ty::Checked(inner, checks) => {
+                    self.inline_enum(*inner, schemas, name).checked(checks)
+                }
+                ty => self.inline_enum(ty, schemas, name),
+            },
             Ty::Union(mut union) => {
                 let members = union.members.into_iter();
                 let members = members.map(|ty| self.inline_enum(ty, schemas, name));
