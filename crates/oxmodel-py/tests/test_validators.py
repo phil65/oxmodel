@@ -429,6 +429,14 @@ def test_checks_stay_with_the_schema_that_asks(schemas: dict[str, Any], valid: d
     assert not accepts(TypeAdapter(models.Restricted), {"b": 1})
 
 
+def test_several_lists_of_required_names():
+    model = adapter({"allOf": [{"required": ["a"]}, {"required": ["b", "a"]}, {"required": ["c"]}]})
+    assert accepts(model, {"a": 1, "b": 2, "c": 3})
+    assert accepts(model, "text")
+    for name in "abc":
+        assert not accepts(model, {key: 1 for key in "abc" if key != name})
+
+
 def test_formats_are_not_decided():
     """Whether `format` is an assertion is open: nothing is refused because of it."""
     schema = {"oneOf": [{"type": "string", "format": "email"}, {"type": "string", "maxLength": 3}]}
