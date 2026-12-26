@@ -173,6 +173,7 @@ def test_own_types_for_formats_of_several_types():
         {
             "Id": {**several, "format": "uuid"},
             "Time": {**several, "format": "date-time"},
+            "Span": {**several, "format": "duration"},
             "Large": {**several, "format": "int64"},
             "Money": {**several, "format": "money"},
             "Model": {"type": "object", "properties": {"x": {**text, "default": "never"}}},
@@ -183,12 +184,13 @@ def test_own_types_for_formats_of_several_types():
         format_types={
             "uuid": "uuid.UUID",
             "date-time": "datetime.datetime",
+            "duration": "datetime.timedelta",
             "int64": "decimal.Decimal",
             "money": "decimal.Decimal",
         },
     )
     types = generated.load()
-    for name, value in [("Id", 42), ("Time", 42), ("Large", "hello")]:
+    for name, value in [("Id", 42), ("Time", 42), ("Span", 42), ("Large", "hello")]:
         assert TypeAdapter(types[name]).validate_python(value) == value
     assert TypeAdapter(types["Large"]).validate_python(3) == Decimal(3)
     assert TypeAdapter(types["Money"]).validate_python("1.5") == Decimal("1.5")

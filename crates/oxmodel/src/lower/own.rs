@@ -27,6 +27,23 @@ const NUMBER_FORMATS: &[&str] = &[
     "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "double",
 ];
 
+/// Formats that only strings have, besides those with a type.
+const TEXT_FORMATS: &[&str] = &[
+    "duration",
+    "email",
+    "idn-email",
+    "hostname",
+    "idn-hostname",
+    "uri-reference",
+    "iri",
+    "iri-reference",
+    "uri-template",
+    "json-pointer",
+    "relative-json-pointer",
+    "regex",
+    "password",
+];
+
 const NO_SCHEMA: &str = "no schema has this key, see `Generated.names`";
 
 /// The types and names of the options, checked.
@@ -251,7 +268,7 @@ impl<'a> Lowerer<'a> {
         if types.iter().any(numeric) && !types.iter().all(numeric) {
             if NUMBER_FORMATS.contains(&format) {
                 types.retain(numeric);
-            } else if atom.is_some() && format != "decimal" {
+            } else if TEXT_FORMATS.contains(&format) || atom.is_some() && format != "decimal" {
                 types.retain(|name| *name == "string");
             }
         }

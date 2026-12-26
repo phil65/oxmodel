@@ -151,7 +151,8 @@ class Pet(BaseModel):
 - **Discriminators are written as `Literal[PetKind.CAT, PetKind.LIGHT_BROWN_DOG]`**: Pydantic doesn't take the class
   itself for a field that tells the members of a union apart. The values are members of the class all the same.
 - **So are enums in a union with types that could take their values**: for `PetTime | dt.time`, Pydantic would turn an
-  enum value `12:30` into the time `12:30:00`. An `Enum` of strings and integers is a `Literal` of its values there.
+  enum value `12:30` into the time `12:30:00`. This goes for `list[PetTime] | list[dt.time]` and classes with such
+  fields, too. An `Enum` of strings and integers is a `Literal` of its values there.
 
 ## Own types and names
 
@@ -174,8 +175,9 @@ oxmodel.generate(
 - **`--type`** imports a type instead of generating the schema, which then isn't in `generated.names`, or uses it for
   one property. This goes for all classes that take over the property, too. A class that `allOf` makes from a schema
   with an own type has its fields, but doesn't derive from the type.
-- **`--format-type`** is for the `format` of strings, integers and numbers, known ones and others. It works with
-  `--no-formats`, too: then all others are `str`.
+- **`--format-type`** is for the `format` of strings, integers and numbers, known ones and others. Of a schema with
+  several types, `uuid` is only about the strings and `int64` about the numbers. It works with `--no-formats`, too: then
+  all others are `str`.
 - **The keys are those of `generated.names`** (`Pet`, `#/paths/~1pets/get/parameters/query`, `common.yaml#/$defs/Money`),
   for properties with a dot and their name. A key that doesn't exist is an error, a format that no schema has is a
   warning.
