@@ -1617,3 +1617,20 @@ type DecimalOrFloat = float | Decimal
 "#,
     );
 }
+
+#[test]
+fn lengths_in_any_order() {
+    let limits = [json!({"maxProperties": 5}), json!({"minProperties": 2})];
+    for (first, second) in [(0, 1), (1, 0)] {
+        let members = [first, second].map(|i| {
+            let mut limit = limits[i].clone();
+            limit["type"] = "object".into();
+            limit
+        });
+        let code = body(&json!({"M": {"type": "object", "properties": {"d": {"allOf": members}}}}));
+        assert!(
+            code.contains("d: Annotated[dict[str, Any], Field("),
+            "{code}"
+        );
+    }
+}

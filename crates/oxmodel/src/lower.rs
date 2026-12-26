@@ -1833,7 +1833,13 @@ fn constant_descriptions(schema: &Value) -> Option<String> {
 
 /// Whether no length is left, as in `minLength: 1, maxLength: 0` for "never set".
 fn impossible(constraints: &[Constraint]) -> bool {
-    matches!(constraints, [Constraint::Length(_, min), Constraint::Length(_, max), ..] if min > max)
+    let length = |name: &str| {
+        constraints.iter().find_map(|constraint| match constraint {
+            Constraint::Length(own, value) if *own == name => Some(value),
+            _ => None,
+        })
+    };
+    matches!((length("min_length"), length("max_length")), (Some(min), Some(max)) if min > max)
 }
 
 fn length(schema: &Value, min: &str, max: &str) -> Vec<Constraint> {
