@@ -255,3 +255,20 @@ fn limits_that_mean_nothing_stay_a_warning() {
     ];
     assert_eq!(warnings(&generated), expected);
 }
+
+#[test]
+fn many_subtypes_of_a_base_that_lists_them() {
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let names: Vec<String> = (0..200).map(|i| format!("S{i}")).collect();
+    let mut schemas = serde_json::Map::new();
+    let members: Vec<Value> = names.iter().map(|name| reference(name)).collect();
+    schemas.insert("Shape".into(), json!({"oneOf": members}));
+    for name in &names {
+        let own = json!({"properties": {name: {"type": "number"}}});
+        schemas.insert(name.clone(), json!({"allOf": [reference("Shape"), own]}));
+    }
+    // If each led to all others for every member, this would never end.
+    let generated = run(&schemas.into());
+    let expected = ["Shape: `oneOf` is not checked: a schema that refers to itself"];
+    assert_eq!(warnings(&generated), expected);
+}

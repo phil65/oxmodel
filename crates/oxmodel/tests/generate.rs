@@ -2109,3 +2109,52 @@ fn unions_that_lead_to_unions_have_an_end() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn unions_with_very_many_classes_have_an_end() {
+    let reference = |name: String| json!({"$ref": format!("#/components/schemas/{name}")});
+    let names = |prefix: &str| (0..12).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>();
+    // Each member of a union is a class with the properties of all that led to it.
+    let member = |name: &String| json!({"allOf": [reference(name.clone()), {"properties": {name.to_lowercase(): {}}}]});
+    let members: Vec<Value> = names("A").iter().map(member).collect();
+    let mut schemas = serde_json::Map::new();
+    for name in names("A") {
+        schemas.insert(name, json!({"oneOf": members}));
+    }
+    let warnings = warnings(&schemas.into());
+    let expected = "#: too many unions to compare: classes may lose properties that only another \
+                    member of the union has";
+    assert!(warnings.contains(&expected.into()), "{warnings:?}");
+}
+
+#[test]
+fn a_default_for_unions_in_unions() {
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let mut schemas = serde_json::Map::new();
+    // 40 ways at each of 6 levels.
+    for level in 0..6 {
+        let next: Vec<Value> = (0..40)
+            .map(|i| reference(&format!("L{}x{i}", level + 1)))
+            .collect();
+        for i in 0..40 {
+            schemas.insert(format!("L{level}x{i}"), json!({"anyOf": next}));
+        }
+    }
+    for i in 0..40 {
+        schemas.insert(format!("L6x{i}"), json!({"type": "integer", "minimum": i}));
+    }
+    let value = |default: Value| {
+        let mut schema = reference("L0x0");
+        schema["default"] = default;
+        schema
+    };
+    schemas.insert(
+        "Model".into(),
+        json!({"properties": {"good": value(json!(5)), "bad": value(json!("text"))}}),
+    );
+    let schemas = schemas.into();
+    let code = body(&schemas);
+    assert!(code.contains("    good: L0x0 = 5\n"), "{code}");
+    let expected = "Model.bad: default \"text\" does not match the type: left out";
+    assert!(warnings(&schemas).contains(&expected.into()));
+}

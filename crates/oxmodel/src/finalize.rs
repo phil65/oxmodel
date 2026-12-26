@@ -869,7 +869,7 @@ fn settle_defaults(module: &mut Module) {
             let Default::Value(value) = &field.default else {
                 continue;
             };
-            let default = match fit(module, &field.ty, value, 0) {
+            let default = match fit(module, &field.ty, value) {
                 Fit::Plain => continue,
                 Fit::Validated => Default::Validated(value.clone()),
                 Fit::No => Default::Missing,
@@ -895,12 +895,32 @@ fn settle_defaults(module: &mut Module) {
 }
 
 /// How well a default from the document matches a type.
-pub fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
+pub fn fit(module: &Module, ty: &Ty, value: &Value) -> Fit {
+    fit_inside(module, ty, value, 0, &mut HashMap::new())
+}
+
+/// The answers of [`fit_inside`]: many ways can lead to a definition.
+type Fits = HashMap<(DefId, *const Value, usize), Fit>;
+
+fn fit_inside(module: &Module, ty: &Ty, value: &Value, depth: usize, known: &mut Fits) -> Fit {
     if depth > 16 {
         return Fit::No;
     }
+    let Ty::Named(id) = ty else {
+        return fit_here(module, ty, value, depth, known);
+    };
+    let key = (*id, std::ptr::from_ref(value), depth);
+    if let Some(fit) = known.get(&key) {
+        return *fit;
+    }
+    let fit = fit_here(module, ty, value, depth, known);
+    known.insert(key, fit);
+    fit
+}
+
+fn fit_here(module: &Module, ty: &Ty, value: &Value, depth: usize, known: &mut Fits) -> Fit {
     let plain = |yes: bool| if yes { Fit::Plain } else { Fit::No };
-    let fit = |ty: &Ty, value: &Value| fit(module, ty, value, depth + 1);
+    let mut fit = |ty: &Ty, value: &Value| fit_inside(module, ty, value, depth + 1, known);
     match ty {
         Ty::Atom(atom) => match atom {
             Atom::Any => Fit::Plain,

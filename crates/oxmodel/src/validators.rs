@@ -9,6 +9,7 @@
 mod checks;
 mod python;
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -105,6 +106,9 @@ const MAX_NESTING: usize = 48;
 /// And so do those that take two tests each, for both sides of what is open: every level doubles
 /// the code.
 const MAX_DOUBLED: usize = 4;
+
+/// Lists of values of a union with more than this many are not compared.
+const MAX_VALUES: usize = 10_000;
 
 /// Keywords that apply other schemas to the same value.
 const IN_PLACE: &[&str] = &[
@@ -212,6 +216,9 @@ pub struct Checker<'a> {
     calls: HashMap<usize, Vec<(usize, bool)>>,
     formats: HashMap<&'static str, usize>,
     names: HashSet<String>,
+    /// By the depth they were asked for, as they end at one.
+    facts: RefCell<HashMap<(*const Value, usize), Facts>>,
+    without_type: RefCell<HashMap<(*const Value, usize), bool>>,
 }
 
 impl<'a> Checker<'a> {
@@ -239,6 +246,8 @@ impl<'a> Checker<'a> {
             calls: HashMap::new(),
             formats: HashMap::new(),
             names: HashSet::new(),
+            facts: RefCell::default(),
+            without_type: RefCell::default(),
         }
     }
 
@@ -246,6 +255,7 @@ impl<'a> Checker<'a> {
     pub fn replace(&mut self, schemas: impl Iterator<Item = *const Value>, path: &str) {
         self.replaced
             .extend(schemas.map(|schema| (schema, path.into())));
+        self.without_type.borrow_mut().clear();
     }
 
     /// The own type that is used instead of a schema: what it accepts is not known.
@@ -529,15 +539,21 @@ impl<'a> Checker<'a> {
         if let Some(values) = listed {
             return !is_literal(values);
         }
+        let key = (std::ptr::from_ref(schema), depth);
+        if let Some(known) = self.without_type.borrow().get(&key) {
+            return *known;
+        }
         let next = |schema: &Value| self.has_no_type(schema, depth + 1);
         let target = reference(schema).map(|_| self.target(schema));
         let all = array(schema, "allOf");
         let unions = ["anyOf", "oneOf"].map(|key| array(schema, key));
-        target.is_none_or(|target| target.is_none_or(next))
+        let has_none = target.is_none_or(|target| target.is_none_or(next))
             && all.iter().all(next)
             && unions
                 .iter()
-                .all(|members| members.is_empty() || members.iter().any(next))
+                .all(|members| members.is_empty() || members.iter().any(next));
+        self.without_type.borrow_mut().insert(key, has_none);
+        has_none
     }
 
     // ---- which schemas are exact
@@ -1318,13 +1334,26 @@ impl<'a> Checker<'a> {
     // ---- facts
 
     fn facts(&self, schema: &'a Value, depth: usize) -> Facts {
+        if depth > 12 || !schema.is_object() {
+            return Facts {
+                kinds: ALL_KINDS,
+                ..Facts::default()
+            };
+        }
+        let key = (std::ptr::from_ref(schema), depth);
+        let known = self.facts.borrow().get(&key).cloned();
+        known.unwrap_or_else(|| {
+            let facts = self.find_facts(schema, depth);
+            self.facts.borrow_mut().insert(key, facts.clone());
+            facts
+        })
+    }
+
+    fn find_facts(&self, schema: &'a Value, depth: usize) -> Facts {
         let mut facts = Facts {
             kinds: ALL_KINDS,
             ..Facts::default()
         };
-        if depth > 12 || !schema.is_object() {
-            return facts;
-        }
         if reference(schema).is_some() {
             if let Some(target) = self.target(schema) {
                 facts = self.facts(target, depth + 1);
@@ -1367,6 +1396,8 @@ impl<'a> Checker<'a> {
             facts.kinds &= members.iter().fold(0, |all, member| all | member.kinds);
             let values = members.into_iter().map(|member| member.values);
             let values: Option<Vec<Vec<Value>>> = values.collect();
+            // Unions in unions multiply them.
+            let values = values.filter(|v| v.iter().map(Vec::len).sum::<usize>() <= MAX_VALUES);
             facts.values = facts.values.or_else(|| values.map(|v| v.concat()));
         }
         if is_nullable(schema) {

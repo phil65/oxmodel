@@ -12,7 +12,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use crate::Warning;
 use crate::ir::{Atom, Body, DefId, Default, Extra, Field, Module, Ty};
+
+/// The work for all unions together, in types that are looked at. Large specifications take about
+/// 100,000.
+const MAX_WORK: usize = 3_000_000;
 
 /// Let the classes keep unknown properties that would lose a part of some values otherwise.
 pub fn keep_properties(module: &mut Module) {
@@ -26,6 +31,7 @@ pub fn keep_properties(module: &mut Module) {
         lossy: HashMap::new(),
         only_aliases: HashMap::new(),
         exclusive: false,
+        left: MAX_WORK,
     };
     overlaps.compare_all(&any_of);
     let lossy = std::mem::take(&mut overlaps.lossy);
@@ -33,6 +39,7 @@ pub fn keep_properties(module: &mut Module) {
     overlaps.exclusive = true;
     overlaps.compared.clear();
     overlaps.compare_all(&one_of);
+    let gave_up = overlaps.left == 0;
     let only_aliases = overlaps.only_aliases;
     for (id, properties) in lossy {
         if let Body::Class(class) = &mut module.defs[id.0].body {
@@ -43,6 +50,15 @@ pub fn keep_properties(module: &mut Module) {
         if let Body::Class(class) = &mut module.defs[id.0].body {
             class.only_aliases = fields;
         }
+    }
+    if gave_up {
+        let message = "too many unions to compare: classes may lose properties that only another \
+                       member of the union has";
+        let warning = Warning {
+            location: "#".into(),
+            message: message.into(),
+        };
+        module.warnings.push((warning, Vec::new()));
     }
 }
 
@@ -59,6 +75,8 @@ struct Overlaps<'a> {
     only_aliases: HashMap<DefId, BTreeSet<String>>,
     /// Whether the unions are `oneOf`s.
     exclusive: bool,
+    /// What is left of [`MAX_WORK`]; 0 if that wasn't enough.
+    left: usize,
 }
 
 /// What tells types apart that can lead back to themselves.
@@ -113,13 +131,14 @@ impl<'a> Overlaps<'a> {
         }
     }
 
-    fn object(&self, ty: &'a Ty) -> Option<Object<'a>> {
+    fn object(&mut self, ty: &'a Ty) -> Option<Object<'a>> {
         match ty {
             Ty::Named(id) if self.module.def(*id).class().is_some() => {
                 let mut fields = IndexMap::new();
                 for field in self.module.lineage(*id).flat_map(|class| &class.fields) {
                     fields.entry(field.wire.as_str()).or_insert(field);
                 }
+                self.left = self.left.saturating_sub(fields.len());
                 let mut extras = self.module.lineage(*id).map(|class| &class.extra);
                 let others = match extras.find(|extra| **extra != Extra::Unspecified) {
                     None | Some(Extra::Unspecified) => Others::Ignored,
@@ -147,15 +166,44 @@ impl<'a> Overlaps<'a> {
         }
     }
 
+    /// The members of a type, without aliases and constraints.
+    fn alternatives(&mut self, ty: &'a Ty) -> Vec<&'a Ty> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![ty];
+        while let Some(ty) = stack.pop() {
+            self.left = self.left.saturating_sub(1);
+            match ty {
+                Ty::Named(id) => match &self.module.def(*id).body {
+                    Body::Class(_) | Body::Enum(_) => out.push(ty),
+                    Body::Alias(target) if seen.insert(id) => stack.push(target),
+                    Body::Alias(_) => {}
+                },
+                Ty::Nullable(inner) => {
+                    out.push(&Ty::Atom(Atom::None));
+                    stack.push(inner);
+                }
+                Ty::Constrained(inner, _) | Ty::Checked(inner, _) => stack.push(inner),
+                Ty::Union(union) => stack.extend(&union.members),
+                _ => out.push(ty),
+            }
+        }
+        out
+    }
+
     /// Whether a value can match both types; `true` if in doubt.
     fn meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
-        let others = alternatives(self.module, b);
-        alternatives(self.module, a)
+        let others = self.alternatives(b);
+        self.alternatives(a)
             .iter()
             .any(|a| others.iter().any(|b| self.members_meet(a, b)))
     }
 
     fn members_meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
+        self.left = self.left.saturating_sub(1);
+        if self.left == 0 {
+            return true;
+        }
         let anything = |ty: &Ty| matches!(ty, Ty::Atom(Atom::Any) | Ty::Own(_, None));
         if anything(a) || anything(b) {
             return true;
@@ -207,11 +255,15 @@ impl<'a> Overlaps<'a> {
     /// Find the classes in two types that lose something of a value that matches both. If they
     /// are `inside` of the members of a union, other things may decide which one is taken.
     fn compare(&mut self, a: &'a Ty, b: &'a Ty, inside: bool) {
-        if same(a, b) {
+        if self.left == 0 || same(a, b) {
             return;
         }
-        let others = alternatives(self.module, b);
-        for a in alternatives(self.module, a) {
+        let others = self.alternatives(b);
+        for a in self.alternatives(a) {
+            self.left = self.left.saturating_sub(others.len());
+            if self.left == 0 {
+                return;
+            }
             for b in &others {
                 let (x, y) = places(a, b);
                 if x != y && self.compared.insert((x, y, inside)) {
@@ -300,30 +352,6 @@ fn same(a: &Ty, b: &Ty) -> bool {
     a == b || (checked && unchecked(a) == unchecked(b))
 }
 
-/// The members of a type, without aliases and constraints.
-fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack = vec![ty];
-    while let Some(ty) = stack.pop() {
-        match ty {
-            Ty::Named(id) => match &module.def(*id).body {
-                Body::Class(_) | Body::Enum(_) => out.push(ty),
-                Body::Alias(target) if seen.insert(id) => stack.push(target),
-                Body::Alias(_) => {}
-            },
-            Ty::Nullable(inner) => {
-                out.push(&Ty::Atom(Atom::None));
-                stack.push(inner);
-            }
-            Ty::Constrained(inner, _) | Ty::Checked(inner, _) => stack.push(inner),
-            Ty::Union(union) => stack.extend(&union.members),
-            _ => out.push(ty),
-        }
-    }
-    out
-}
-
 fn items(ty: &Ty) -> Option<&[Ty]> {
     match ty {
         Ty::Atom(Atom::Any) => Some(std::slice::from_ref(ty)),
@@ -355,7 +383,7 @@ fn kind_of(value: &Value) -> Kind {
     }
 }
 
-/// The kind of what [`alternatives`] gives, except literals, enum classes and `Any`.
+/// The kind of what [`Overlaps::alternatives`] gives, except literals, enum classes and `Any`.
 fn kind(ty: &Ty) -> Kind {
     match ty {
         Ty::Atom(Atom::None) => Kind::Null,

@@ -520,7 +520,7 @@ impl<'a> Emitter<'a> {
             }
             (Ty::Union(union), _) => {
                 let mut members = union.members.iter();
-                let member = members.find(|ty| fit(module, ty, value, 0) == Fit::Plain);
+                let member = members.find(|ty| fit(module, ty, value) == Fit::Plain);
                 member.map_or_else(|| python::value(value), |ty| self.default(ty, value))
             }
             _ => python::value(value),
