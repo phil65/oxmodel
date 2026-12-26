@@ -49,7 +49,8 @@ pub struct Parameters<'a> {
     pub schemas: Vec<Named<'a>>,
     /// Keys for one of the `schemas`, with the key it has there.
     pub same: Vec<(String, String)>,
-    pub warnings: Vec<Warning>,
+    /// With the path they are about.
+    pub warnings: Vec<(String, Warning)>,
 }
 
 struct Parameter<'a> {
@@ -138,10 +139,9 @@ impl Parameters<'_> {
     ) -> Vec<Parameter<'a>> {
         let mut parameters: Vec<Parameter> = Vec::new();
         let mut warn = |message: String| {
-            self.warnings.push(Warning {
-                location: TypeNames::candidate(id),
-                message,
-            });
+            let location = TypeNames::candidate(id);
+            let warning = Warning { location, message };
+            self.warnings.push((path.into(), warning));
         };
         for (of_path, list) in lists {
             for item in list.map(|list| items(document, &list)).unwrap_or_default() {
@@ -241,6 +241,20 @@ fn property<'a>(
             if let Some(value) = entry.value.get(key) {
                 property.insert(key.into(), value.clone());
             }
+        }
+        // Those of the parameter, in which each one of several is an object around the value.
+        let examples = document.get(entry, "examples");
+        let examples = examples.map(|examples| document.entries(&examples));
+        let examples = examples.unwrap_or_default().into_iter();
+        let examples = examples.filter_map(|e| document.get(&last(document, &e), "value"));
+        let mut examples: Vec<Value> = examples.map(|example| example.value.clone()).collect();
+        examples.extend(entry.value.get("example").cloned());
+        if !examples.is_empty() {
+            property.insert("examples".into(), examples.into());
+        }
+        let own = entry.value.as_object().into_iter().flatten();
+        for (key, value) in own.filter(|(key, _)| key.starts_with("x-")) {
+            property.insert(key.clone(), value.clone());
         }
     }
     property

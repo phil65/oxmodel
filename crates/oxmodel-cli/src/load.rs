@@ -4,27 +4,36 @@ use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, io, path};
 
 use oxmodel::{Error, Generated, LoadError, Loaded, Options};
+use ureq::http::header::LOCATION;
+use ureq::http::{Response, Uri};
 use ureq::tls::TlsConfig;
-use ureq::{Agent, ResponseExt};
+use ureq::{Agent, Body, ResponseExt};
+
+use crate::headers::{Fetch, redirected};
 
 /// For a whole request, redirects included.
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BYTES: u64 = 64 << 20;
+const MAX_REDIRECTS: u32 = 5;
 /// Documents could go on referring to new ones for ever.
 const MAX_FETCHED: usize = 1000;
 
 /// Generate models for a document that may refer to others. Files are read if `options.location`
-/// is a file, URLs are fetched if `fetch` is set.
+/// is a file, URLs are fetched if `fetch` is `true` or a [`Fetch`].
 ///
 /// # Errors
 /// As for [`oxmodel::generate`].
-pub fn generate(source: &[u8], options: &Options, fetch: bool) -> Result<Generated, Error> {
+pub fn generate(
+    source: &[u8],
+    options: &Options,
+    fetch: impl Into<Fetch>,
+) -> Result<Generated, Error> {
     let mut web = Web {
-        allowed: fetch,
+        fetch: fetch.into(),
         agent: None,
         fetched: 0,
     };
@@ -143,14 +152,14 @@ fn read(path: &Path) -> Result<Loaded, LoadError> {
 }
 
 struct Web {
-    allowed: bool,
+    fetch: Fetch,
     agent: Option<Agent>,
     fetched: usize,
 }
 
 impl Web {
     fn fetch(&mut self, url: &str) -> Result<Loaded, LoadError> {
-        if !self.allowed {
+        if !self.fetch.wanted {
             let reason = "URLs are only fetched with `--fetch` or `fetch=True`";
             return Err(LoadError::Failed(reason.into()));
         }
@@ -164,14 +173,50 @@ impl Web {
             ureq::Error::StatusCode(404 | 410) => LoadError::Missing,
             error => LoadError::Failed(error.to_string()),
         };
-        let mut response = agent.get(url).call().map_err(failed)?;
-        let location = response.get_uri().to_string();
+        let (mut response, location) = if self.fetch.has_headers() {
+            get_with_headers(agent, url, &self.fetch, failed)?
+        } else {
+            let response = agent.get(url).call().map_err(failed)?;
+            let location = response.get_uri().to_string();
+            (response, location)
+        };
         let body = response.body_mut().with_config().limit(MAX_BYTES);
         Ok(Loaded {
             content: body.read_to_vec().map_err(failed)?,
             location: Some(location),
         })
     }
+}
+
+/// Follow redirects one by one: each may lead to a place that must not get the headers.
+fn get_with_headers(
+    agent: &Agent,
+    url: &str,
+    fetch: &Fetch,
+    failed: impl Fn(ureq::Error) -> LoadError,
+) -> Result<(Response<Body>, String), LoadError> {
+    let end = Instant::now() + TIMEOUT;
+    let uri = url.parse::<Uri>().map_err(ureq::http::Error::from);
+    let mut uri = uri.map_err(|error| failed(ureq::Error::Http(error)))?;
+    for _ in 0..=MAX_REDIRECTS {
+        // Zero would be no limit.
+        let left = end.saturating_duration_since(Instant::now());
+        let left = left.max(Duration::from_millis(1));
+        let request = agent.get(&uri).config();
+        let request = request.max_redirects(0).timeout_global(Some(left));
+        let mut request = request.build();
+        for (name, value) in fetch.headers_for(&uri) {
+            request = request.header(name, value);
+        }
+        let response = request.call().map_err(&failed)?;
+        let target = response.headers().get(LOCATION);
+        let target = target.filter(|_| matches!(response.status().as_u16(), 301..=303 | 307 | 308));
+        let Some(target) = target else {
+            return Ok((response, uri.to_string()));
+        };
+        uri = redirected(&uri, target).ok_or_else(|| failed(ureq::Error::RedirectFailed))?;
+    }
+    Err(failed(ureq::Error::TooManyRedirects))
 }
 
 #[expect(
@@ -184,7 +229,7 @@ fn agent() -> Agent {
     let config = Agent::config_builder()
         .tls_config(tls.build())
         .timeout_global(Some(TIMEOUT))
-        .max_redirects(5)
+        .max_redirects(MAX_REDIRECTS)
         .user_agent(concat!("oxmodel/", env!("CARGO_PKG_VERSION")));
     config.build().new_agent()
 }

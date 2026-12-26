@@ -3,6 +3,9 @@
 //! Pydantic picks one member of a union: the class with the most fields that are set. If another
 //! member has a property that this one doesn't, the class has to keep what it doesn't know.
 //! Members that no value matches together (another constant, another type) need nothing.
+//!
+//! If a member has any properties, one of them may be called like a field of another member is in
+//! Python: that member must not take it for the field.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -13,26 +16,32 @@ use crate::ir::{Atom, Body, DefId, Default, Extra, Field, Module, Ty};
 
 /// Let the classes keep unknown properties that would lose a part of some values otherwise.
 pub fn keep_properties(module: &mut Module) {
-    let unions = std::mem::take(&mut module.any_of);
+    let any_of = std::mem::take(&mut module.any_of);
+    let one_of = std::mem::take(&mut module.one_of);
     let mut overlaps = Overlaps {
         module,
         meeting: HashMap::new(),
         compared: HashSet::new(),
         waiting: Vec::new(),
         lossy: HashMap::new(),
+        only_aliases: HashMap::new(),
+        exclusive: false,
     };
-    for members in &unions {
-        for (i, a) in members.iter().enumerate() {
-            let others = members[i + 1..].iter();
-            others.for_each(|b| overlaps.compare(a, b, false));
-        }
-        while let Some((a, b, inside)) = overlaps.waiting.pop() {
-            overlaps.compare_members(a, b, inside);
-        }
-    }
-    for (id, properties) in overlaps.lossy {
+    overlaps.compare_all(&any_of);
+    let lossy = std::mem::take(&mut overlaps.lossy);
+    // A value matches one member of a `oneOf`, and loses nothing if that is taken.
+    overlaps.exclusive = true;
+    overlaps.compared.clear();
+    overlaps.compare_all(&one_of);
+    let only_aliases = overlaps.only_aliases;
+    for (id, properties) in lossy {
         if let Body::Class(class) = &mut module.defs[id.0].body {
             class.kept = Some(properties);
+        }
+    }
+    for (id, fields) in only_aliases {
+        if let Body::Class(class) = &mut module.defs[id.0].body {
+            class.only_aliases = fields;
         }
     }
 }
@@ -46,6 +55,10 @@ struct Overlaps<'a> {
     waiting: Vec<(&'a Ty, &'a Ty, bool)>,
     /// With the properties of the other members.
     lossy: HashMap<DefId, BTreeSet<String>>,
+    /// The classes that meet a member with any properties, and their fields.
+    only_aliases: HashMap<DefId, BTreeSet<String>>,
+    /// Whether the unions are `oneOf`s.
+    exclusive: bool,
 }
 
 /// What tells types apart that can lead back to themselves.
@@ -88,9 +101,21 @@ impl Object<'_> {
 }
 
 impl<'a> Overlaps<'a> {
+    fn compare_all(&mut self, unions: &'a [Vec<Ty>]) {
+        for members in unions {
+            for (i, a) in members.iter().enumerate() {
+                let others = members[i + 1..].iter();
+                others.for_each(|b| self.compare(a, b, false));
+            }
+            while let Some((a, b, inside)) = self.waiting.pop() {
+                self.compare_members(a, b, inside);
+            }
+        }
+    }
+
     fn object(&self, ty: &'a Ty) -> Option<Object<'a>> {
         match ty {
-            Ty::Named(id) => {
+            Ty::Named(id) if self.module.def(*id).class().is_some() => {
                 let mut fields = IndexMap::new();
                 for field in self.module.lineage(*id).flat_map(|class| &class.fields) {
                     fields.entry(field.wire.as_str()).or_insert(field);
@@ -131,12 +156,17 @@ impl<'a> Overlaps<'a> {
     }
 
     fn members_meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
+        let anything = |ty: &Ty| matches!(ty, Ty::Atom(Atom::Any) | Ty::Own(_, None));
+        if anything(a) || anything(b) {
+            return true;
+        }
+        match (self.module.constants(a), self.module.constants(b)) {
+            (Some(a), Some(b)) => return a.iter().any(|value| b.contains(value)),
+            (Some(values), None) => return values.iter().any(|value| kind_of(value) == kind(b)),
+            (None, Some(values)) => return values.iter().any(|value| kind_of(value) == kind(a)),
+            (None, None) => {}
+        }
         match (a, b) {
-            (Ty::Atom(Atom::Any), _) | (_, Ty::Atom(Atom::Any)) => true,
-            (Ty::Literal(a), Ty::Literal(b)) => a.iter().any(|value| b.contains(value)),
-            (Ty::Literal(values), ty) | (ty, Ty::Literal(values)) => {
-                values.iter().any(|value| kind_of(value) == kind(ty))
-            }
             _ if kind(a) == Kind::Object && kind(b) == Kind::Object => {
                 let key = places(a, b);
                 if let Some(known) = self.meeting.get(&key) {
@@ -177,7 +207,7 @@ impl<'a> Overlaps<'a> {
     /// Find the classes in two types that lose something of a value that matches both. If they
     /// are `inside` of the members of a union, other things may decide which one is taken.
     fn compare(&mut self, a: &'a Ty, b: &'a Ty, inside: bool) {
-        if a == b {
+        if same(a, b) {
             return;
         }
         let others = alternatives(self.module, b);
@@ -210,17 +240,30 @@ impl<'a> Overlaps<'a> {
             || first.fields.iter().any(|(wire, field)| {
                 let same = second.fields.get(wire);
                 same.is_some_and(|same| {
-                    field.ty != same.ty
+                    !self::same(&field.ty, &same.ty)
                         && [&field.ty, &same.ty].iter().any(|ty| {
                             let mut classes = false;
-                            ty.walk(&mut |ty| classes |= matches!(ty, Ty::Named(_)));
+                            ty.walk(&mut |ty| {
+                                classes |= matches!(ty, Ty::Named(_))
+                                    && self.module.enum_class(ty).is_none();
+                            });
                             classes
                         })
                 })
             });
         for (own, other) in [(&first, &second), (&second, &first)] {
-            let loses = matches!(other.others, Others::Kept(_))
-                || (other.has_more_than(own) && (unclear || own.has_more_than(other)));
+            let open = matches!(other.others, Others::Kept(_));
+            if open && let Some(id) = own.class {
+                // Without a required one, a value for the other member doesn't match this one, or
+                // not because of a name.
+                let fields = own
+                    .fields
+                    .iter()
+                    .filter(|(_, field)| !self.exclusive || field.default == Default::Required);
+                let wires = fields.map(|(wire, _)| (*wire).to_string());
+                self.only_aliases.entry(id).or_default().extend(wires);
+            }
+            let loses = open || (other.has_more_than(own) && (unclear || own.has_more_than(other)));
             if let Some(id) = own.class
                 && own.others != Others::Forbidden
                 && loses
@@ -242,6 +285,21 @@ impl<'a> Overlaps<'a> {
     }
 }
 
+/// Whether two types are the same, apart from their checks.
+fn same(a: &Ty, b: &Ty) -> bool {
+    let unchecked = |ty: &Ty| {
+        ty.clone().map(&mut |ty| match ty {
+            Ty::Checked(inner, _) => *inner,
+            ty => ty,
+        })
+    };
+    let mut checked = false;
+    let mut look = |ty: &Ty| checked |= matches!(ty, Ty::Checked(..));
+    a.walk(&mut look);
+    b.walk(&mut look);
+    a == b || (checked && unchecked(a) == unchecked(b))
+}
+
 /// The members of a type, without aliases and constraints.
 fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
     let mut out = Vec::new();
@@ -250,7 +308,7 @@ fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
     while let Some(ty) = stack.pop() {
         match ty {
             Ty::Named(id) => match &module.def(*id).body {
-                Body::Class(_) => out.push(ty),
+                Body::Class(_) | Body::Enum(_) => out.push(ty),
                 Body::Alias(target) if seen.insert(id) => stack.push(target),
                 Body::Alias(_) => {}
             },
@@ -258,7 +316,7 @@ fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
                 out.push(&Ty::Atom(Atom::None));
                 stack.push(inner);
             }
-            Ty::Constrained(inner, _) => stack.push(inner),
+            Ty::Constrained(inner, _) | Ty::Checked(inner, _) => stack.push(inner),
             Ty::Union(union) => stack.extend(&union.members),
             _ => out.push(ty),
         }
@@ -297,7 +355,7 @@ fn kind_of(value: &Value) -> Kind {
     }
 }
 
-/// The kind of what [`alternatives`] gives, except literals and `Any`.
+/// The kind of what [`alternatives`] gives, except literals, enum classes and `Any`.
 fn kind(ty: &Ty) -> Kind {
     match ty {
         Ty::Atom(Atom::None) => Kind::Null,

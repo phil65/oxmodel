@@ -6,6 +6,8 @@ use indexmap::IndexSet;
 use serde_json::{Number, Value};
 
 use crate::Warning;
+use crate::extras::Extras;
+use crate::validators::{CheckId, Checks};
 
 /// Index of a definition in [`Module::defs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -86,9 +88,16 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     Dict(Box<Ty>),
     Named(DefId),
+    /// A `Literal` of all members of an enum class, set by `finalize`.
+    Members(DefId),
+    /// A type of the options, an index of [`Module::own_types`], and what it stands for if that is
+    /// a known format.
+    Own(usize, Option<Atom>),
     Constrained(Box<Ty>, Vec<Constraint>),
     Nullable(Box<Ty>),
     Union(Union),
+    /// With keywords the type itself doesn't express (option `validators`).
+    Checked(Box<Ty>, Vec<CheckId>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -126,6 +135,23 @@ impl Ty {
         }
     }
 
+    /// Add checks, inside of `Nullable`: they have to hold for `null` then.
+    pub fn checked(self, checks: Vec<CheckId>) -> Self {
+        if checks.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Nullable(inner) => inner.checked(checks).nullable(),
+            Self::Checked(inner, mut known) => {
+                known.extend(checks);
+                let mut seen = IndexSet::new();
+                known.retain(|check| seen.insert(*check));
+                Self::Checked(inner, known)
+            }
+            other => Self::Checked(Box::new(other), checks),
+        }
+    }
+
     /// The union of some types: flat, without duplicates, and with `None` outside.
     pub fn union(types: Vec<Self>, tag: Option<String>) -> Self {
         let mut members: IndexSet<Self> = IndexSet::new();
@@ -148,6 +174,8 @@ impl Ty {
                     continue;
                 }
                 Self::Atom(Atom::Any) => return Self::ANY,
+                // The checks are part of those for the union, see `Checker::has_no_type`.
+                ty if ty.is_checked_any() => return Self::ANY,
                 Self::Nullable(inner) => {
                     null = true;
                     *inner
@@ -177,14 +205,43 @@ impl Ty {
         if null { ty.nullable() } else { ty }
     }
 
+    /// Any value that satisfies some checks, or `null`.
+    fn is_checked_any(&self) -> bool {
+        match self {
+            Self::Nullable(inner) => inner.is_checked_any(),
+            Self::Checked(inner, _) => **inner == Self::ANY,
+            _ => false,
+        }
+    }
+
+    /// The type without its checks.
+    pub fn unchecked(&self) -> &Self {
+        match self {
+            Self::Checked(inner, _) => inner,
+            other => other,
+        }
+    }
+
+    pub fn named(&self) -> Option<DefId> {
+        match self {
+            Self::Named(id) => Some(*id),
+            _ => None,
+        }
+    }
+
     /// Call `f` for this type and every type in it, outside in.
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
         f(self);
         match self {
-            Self::Atom(_) | Self::Literal(_) | Self::Named(_) => {}
+            Self::Atom(_)
+            | Self::Literal(_)
+            | Self::Named(_)
+            | Self::Members(_)
+            | Self::Own(..) => {}
             Self::List(inner)
             | Self::Dict(inner)
             | Self::Constrained(inner, _)
+            | Self::Checked(inner, _)
             | Self::Nullable(inner) => inner.walk(f),
             Self::Tuple(items) => items.iter().for_each(|item| item.walk(f)),
             Self::Union(union) => union.members.iter().for_each(|member| member.walk(f)),
@@ -194,10 +251,19 @@ impl Ty {
     /// Rebuild the type inside out.
     pub fn map(self, f: &mut impl FnMut(Self) -> Self) -> Self {
         let mapped = match self {
-            Self::Atom(_) | Self::Literal(_) | Self::Named(_) => self,
+            Self::Atom(_)
+            | Self::Literal(_)
+            | Self::Named(_)
+            | Self::Members(_)
+            | Self::Own(..) => self,
             Self::List(inner) => Self::List(Box::new(inner.map(f))),
             Self::Dict(inner) => Self::Dict(Box::new(inner.map(f))),
             Self::Constrained(inner, c) => Self::Constrained(Box::new(inner.map(f)), c),
+            // They may not hold for `null`, if that is new.
+            Self::Checked(inner, checks) => match inner.map(f) {
+                inner @ Self::Nullable(_) => Self::Checked(Box::new(inner), checks),
+                inner => inner.checked(checks),
+            },
             Self::Nullable(inner) => inner.map(f).nullable(),
             Self::Tuple(items) => Self::Tuple(items.into_iter().map(|t| t.map(f)).collect()),
             Self::Union(union) => {
@@ -241,6 +307,7 @@ pub struct Field {
     pub default: Default,
     pub description: Option<String>,
     pub deprecated: bool,
+    pub extras: Extras,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -251,11 +318,26 @@ pub struct Class {
     /// Properties of other members of an `anyOf` that a value may have too: the class keeps what
     /// it doesn't know, even if its schema says nothing about it. See `overlap`.
     pub kept: Option<BTreeSet<String>>,
+    /// Fields that only their alias may fill: in a union with a member that has any properties,
+    /// one called like the field is another property. See `overlap`.
+    pub only_aliases: BTreeSet<String>,
+    /// Keywords for its properties as a whole; subclasses inherit them.
+    pub checks: Vec<CheckId>,
+    /// Required properties with a default, see [`crate::Options::constant_defaults`].
+    pub constants: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumClass {
+    pub values: Vec<Value>,
+    /// The members, one for each value.
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub enum Body {
     Class(Class),
+    Enum(EnumClass),
     Alias(Ty),
 }
 
@@ -263,27 +345,74 @@ pub enum Body {
 pub struct Def {
     pub name: String,
     pub description: Option<String>,
+    pub extras: Extras,
     /// The schema of a class also allows `null`: every use of the class does.
     pub nullable: bool,
+    /// It has an own type instead: the alias for it is not written.
+    pub replaced: bool,
     pub body: Body,
 }
 
 impl Def {
+    /// The types in it: of an alias, or of the fields of a class in their order and then of its
+    /// other properties.
+    pub fn types(&self) -> Vec<&Ty> {
+        match &self.body {
+            Body::Enum(_) => Vec::new(),
+            Body::Alias(ty) => vec![ty],
+            Body::Class(class) => {
+                let extra = match &class.extra {
+                    Extra::Typed(ty) => Some(ty),
+                    _ => None,
+                };
+                class
+                    .fields
+                    .iter()
+                    .map(|field| &field.ty)
+                    .chain(extra)
+                    .collect()
+            }
+        }
+    }
+
+    /// The same types in the same order.
+    pub fn types_mut(&mut self) -> Vec<&mut Ty> {
+        match &mut self.body {
+            Body::Enum(_) => Vec::new(),
+            Body::Alias(ty) => vec![ty],
+            Body::Class(class) => {
+                let extra = match &mut class.extra {
+                    Extra::Typed(ty) => Some(ty),
+                    _ => None,
+                };
+                let fields = class.fields.iter_mut().map(|field| &mut field.ty);
+                fields.chain(extra).collect()
+            }
+        }
+    }
+
     pub fn class(&self) -> Option<&Class> {
         match &self.body {
             Body::Class(class) => Some(class),
-            Body::Alias(_) => None,
+            Body::Enum(_) | Body::Alias(_) => None,
         }
     }
 }
 
 pub struct Module {
     pub defs: Vec<Def>,
+    /// Dotted paths of the types that are imported because of the options.
+    pub own_types: Vec<String>,
     /// The schemas that have a name in the document.
     pub names: Vec<(String, DefId)>,
-    pub warnings: Vec<Warning>,
+    /// What is wanted with all that it uses; `None`: everything.
+    pub roots: Option<Vec<DefId>>,
+    /// With the definitions they are about; none: the document as a whole.
+    pub warnings: Vec<(Warning, Vec<DefId>)>,
     /// The members of each `anyOf`, until `overlap` has looked at them.
     pub any_of: Vec<Vec<Ty>>,
+    pub one_of: Vec<Vec<Ty>>,
+    pub checks: Checks,
 }
 
 impl Module {
@@ -296,8 +425,8 @@ impl Module {
         for _ in 0..=self.defs.len() {
             match &self.def(id).body {
                 Body::Class(class) => return Some((id, class)),
-                Body::Alias(Ty::Named(target)) => id = *target,
-                Body::Alias(_) => return None,
+                Body::Alias(ty) => id = ty.unchecked().named()?,
+                Body::Enum(_) => return None,
             }
         }
         None

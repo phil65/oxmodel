@@ -35,6 +35,16 @@ pub enum Error {
     BaseClass(String),
     #[error("invalid types module {0:?}: expected a dotted path like `package.module`")]
     TypesModule(String),
+    #[error("invalid {option} {key:?} = {value:?}: {problem}")]
+    Own {
+        /// What it is: a name, a type, ...
+        option: &'static str,
+        key: String,
+        value: String,
+        problem: String,
+    },
+    #[error("can't select {0:?}: {1}")]
+    Selection(String, &'static str),
     #[error("a base class is needed to leave aliases or their settings to it")]
     NoBaseForAliases,
 }
@@ -114,6 +124,11 @@ impl Document {
 
     pub fn root(&self) -> &Value {
         &self.root
+    }
+
+    /// This document and those it refers to.
+    pub fn roots(&self) -> impl Iterator<Item = &Value> {
+        std::iter::once(&self.root).chain(self.links.files.values())
     }
 
     /// The named schemas in document order.

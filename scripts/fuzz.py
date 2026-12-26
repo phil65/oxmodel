@@ -44,7 +44,17 @@ KEYS += [
     "discriminator",
 ]
 KEYS += ["$id", "$anchor", "$defs", "additionalItems", "unevaluatedProperties", "if", "not"]
-KEYS += ["prefixItems", "description", "title", "patternProperties", "deprecated", "multipleOf"]
+KEYS += [
+    "examples",
+    "example",
+    "x-extra",
+    "prefixItems",
+    "description",
+    "title",
+    "patternProperties",
+    "deprecated",
+    "multipleOf",
+]
 ODD: list[Any] = [
     None,
     True,
@@ -133,7 +143,7 @@ def build(code: str) -> None:
     for value in list(vars(module).values()):
         if isinstance(value, TypeAliasType):
             TypeAdapter(value)
-        elif isinstance(value, type) and value.__module__ == module.__name__:
+        elif hasattr(value, "model_rebuild") and value.__module__ == module.__name__:
             value.model_rebuild()
 
 
@@ -142,6 +152,7 @@ def main() -> None:
     parser.add_argument("document", type=Path)
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--validators", action="store_true")
     args = parser.parse_args()
     warnings.simplefilter("ignore")
     document = load(args.document)
@@ -176,7 +187,15 @@ def main() -> None:
         try:
             signal.alarm(20)  # ends the process
             both = rng.random() < 0.5
-            build(oxmodel.generate(text, operations=both, merge_classes=both).code)
+            options: dict[str, Any] = {
+                "operations": both,
+                "merge_classes": both,
+                "enum_classes": rng.random() < 0.5,
+                "schema_extras": rng.random() < 0.5,
+                "validators": args.validators,
+                "only": list(some)[:1] if rng.random() < 0.2 else (),
+            }
+            build(oxmodel.generate(text, **options).code)
         except (Exception, BaseException) as error:
             if isinstance(error, KeyboardInterrupt):
                 raise

@@ -6,7 +6,7 @@ import datetime as dt
 import itertools
 import json
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
@@ -51,10 +51,10 @@ class Generated:
     warnings: list[Warning] = field(default_factory=list)
     """Where the models accept more than the document says."""
     names: dict[str, str] = field(default_factory=dict)
-    """The class or type alias of each named schema; a JSON Schema itself has the name `#`,
-    schemas of operations have their JSON pointer, parameters that of the operation and their place
-    (`#/paths/~1pets/get/parameters/query`), and schemas of other documents the reference that leads
-    to them (`common.yaml#/$defs/Money`)."""
+    """The class or type alias of each named schema, but for those with one of the `types`; a JSON
+    Schema itself has the name `#`, schemas of operations have their JSON pointer, parameters that
+    of the operation and their place (`#/paths/~1pets/get/parameters/query`), and schemas of other
+    documents the reference that leads to them (`common.yaml#/$defs/Money`)."""
     types: str | None = None
     """The source of the module `types_module`, if there is one."""
 
@@ -117,14 +117,23 @@ def generate(
     operations: bool = False,
     parameters: bool = False,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     merge_classes: bool = False,
+    enum_classes: bool = False,
+    names: Mapping[str, str] | None = None,
+    types: Mapping[str, str] | None = None,
+    format_types: Mapping[str, str] | None = None,
+    only: Iterable[str] = (),
+    only_paths: Iterable[str] = (),
     constant_defaults: bool = False,
     descriptions: bool = True,
+    schema_extras: bool = False,
     snake_case: bool = False,
     camel_aliases: bool = False,
     alias_config: bool = True,
     formats: bool = True,
+    validators: bool = False,
     line_length: int = 88,
     types_module: str | None = None,
 ) -> Generated:
@@ -142,13 +151,28 @@ def generate(
         parameters: Whether to generate a class for the query, path, header and cookie parameters
             of each operation
         fetch: Whether to fetch the URLs that the document or its files refer to
+        headers: HTTP headers for fetching, such as `Authorization`. They are only sent to the
+            scheme, host and port of `base`, which has to be a URL then
         base: File, folder or URL that references to other documents are relative to. Without
             it, a path object as `source` can refer to files, and text or a parsed document
             can't
         merge_classes: Whether inline objects that are the same share a class
+        enum_classes: Whether enums with several values are `StrEnum`, `IntEnum` and `Enum`
+            classes instead of `Literal`s
+        names: Names for the classes of schemas, by the keys of `Generated.names`:
+            `{"simple-user": "User"}`
+        types: Dotted paths of types to import instead of generating a schema, or for one of its
+            properties, by the same keys: `{"Money": "shop.Money", "Pet.tag": "shop.Tag"}`
+        format_types: Dotted paths of types to import for string and number formats:
+            `{"date-time": "datetime.datetime"}`
+        only: Keys of `Generated.names`: only these schemas are generated, and those they use
+        only_paths: Paths whose operations and parameters (as far as these are wanted) are
+            generated, with all they use, and no others. `*` stands for any text
         constant_defaults: Whether required constants have their value as default, so that code
             doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
+        schema_extras: Whether to write titles, examples and `x-` extensions as arguments of
+            `Field` and `ConfigDict`, for the JSON Schema that Pydantic makes
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
         camel_aliases: Whether `base_class` has `alias_generator=to_camel` in its config: aliases
             that come from it are left out, which lets every type checker accept the Python names
@@ -157,6 +181,8 @@ def generate(
             `serialize_by_alias`; otherwise `base_class` decides
         formats: Whether string formats (`date-time`, `uuid`, `uri`, ...) become Python types
             instead of `str`
+        validators: Whether to enforce keywords that types can't express (`uniqueItems`, `not`,
+            `if`, ...) with validators, instead of a warning
         line_length: The longest line to aim for
         types_module: Dotted path of a second module for the types that need no class (`Literal`s,
             constrained strings, ...): it can be imported without the models. Its source is
@@ -167,7 +193,8 @@ def generate(
 
     Raises:
         OxmodelError: If the source is neither an OpenAPI document with component schemas nor a
-            JSON Schema, has values JSON doesn't have, or a name is not valid
+            JSON Schema, has values JSON doesn't have, or a name, a key, a path or the path of a
+            type is not valid
         OSError: If the source can't be read or the folder of `base` doesn't exist
     """
     name = None
@@ -183,26 +210,35 @@ def generate(
             name = path.name
             data = path.read_bytes()
             base = path if base is None else base
-    code, warnings, names, types = _generate(
+    code, warnings, found, types_code = _generate(
         data,
         class_name=class_name,
         base_class=base_class,
         operations=operations,
         parameters=parameters,
         fetch=fetch,
+        headers=list((headers or {}).items()),
         base=None if base is None else str(base),
         merge_classes=merge_classes,
+        enum_classes=enum_classes,
+        names=list((names or {}).items()),
+        types=list((types or {}).items()),
+        format_types=list((format_types or {}).items()),
+        only=list(only),
+        only_paths=list(only_paths),
         constant_defaults=constant_defaults,
         descriptions=descriptions,
+        schema_extras=schema_extras,
         snake_case=snake_case,
         camel_aliases=camel_aliases,
         alias_config=alias_config,
         formats=formats,
+        validators=validators,
         line_length=line_length,
         types_module=types_module,
         source_name=name,
     )
-    return Generated(code, [Warning(*warning) for warning in warnings], dict(names), types)
+    return Generated(code, [Warning(*warning) for warning in warnings], dict(found), types_code)
 
 
 @overload
@@ -211,9 +247,11 @@ def load(
     *,
     class_name: str | None = None,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
+    validators: bool = False,
 ) -> type[BaseModel]: ...
 
 
@@ -224,9 +262,11 @@ def load[T: BaseModel](
     base_class: type[T],
     class_name: str | None = None,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
+    validators: bool = False,
 ) -> type[T]: ...
 
 
@@ -236,9 +276,11 @@ def load(
     base_class: type[BaseModel] | None = None,
     class_name: str | None = None,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
+    validators: bool = False,
 ) -> type[BaseModel]:
     """The Pydantic model of a JSON Schema, at runtime.
 
@@ -250,9 +292,11 @@ def load(
         base_class: Class to derive the models from, instead of `pydantic.BaseModel`
         class_name: Name of the class, instead of the title of the schema
         fetch: Whether to fetch the URLs that the schema refers to
+        headers: HTTP headers for fetching, only sent to the scheme, host and port of `base`
         base: File, folder or URL that references to other documents are relative to
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
         formats: Whether string formats become Python types instead of `str`
+        validators: Whether to enforce keywords that types can't express
 
     Raises:
         OxmodelError: If the source is no JSON Schema, or not one of an object with properties
@@ -263,9 +307,11 @@ def load(
         class_name=class_name,
         base_class=None if base_class is None else f"{_BASE_MODULE}.{_BASE}",
         fetch=fetch,
+        headers=headers,
         base=base,
         snake_case=snake_case,
         formats=formats,
+        validators=validators,
     )
     # The class may be local to a function: it is handed over, not imported.
     code = generated.code.replace(f"from {_BASE_MODULE} import {_BASE}\n", "", 1)

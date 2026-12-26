@@ -44,6 +44,7 @@ pub fn inline_schemas(document: &Document) -> Vec<Named<'_>> {
         document,
         schemas: Vec::new(),
         seen: HashSet::new(),
+        wherever: false,
     };
     for (kind, suffix) in [("requestBodies", "Body"), ("responses", "Response")] {
         // Swagger 2.0 has only `responses`, at the top.
@@ -58,16 +59,27 @@ pub fn inline_schemas(document: &Document) -> Vec<Named<'_>> {
             found.contents(&parameter, &with_suffix(parameter.key, "Body"));
         }
     }
-    let paths = PATHS.iter().filter_map(|key| document.map(&[key]));
-    for item in paths.flatten() {
-        if let Some(parameters) = document.get(&item, "parameters") {
-            found.parameters(&parameters, item.key);
-        }
-        for operation in operations(document, &item) {
-            found.operation(&operation.entry, &operation.id);
-        }
-    }
+    found.paths(|_| true);
     found.schemas
+}
+
+/// The schemas of bodies and responses in some paths, wherever these are. They have the pointers
+/// that `inline_schemas` gives them.
+pub fn schemas_of_paths(document: &Document, wanted: impl Fn(&str) -> bool) -> Vec<Named<'_>> {
+    let mut found = Found {
+        document,
+        schemas: Vec::new(),
+        seen: HashSet::new(),
+        wherever: true,
+    };
+    found.paths(wanted);
+    found.schemas
+}
+
+/// Whether there is a path like this.
+pub fn has_path(document: &Document, wanted: impl Fn(&str) -> bool) -> bool {
+    let paths = PATHS.iter().filter_map(|key| document.map(&[key]));
+    paths.flatten().any(|item| wanted(item.key))
 }
 
 struct Found<'a> {
@@ -75,9 +87,24 @@ struct Found<'a> {
     schemas: Vec<Named<'a>>,
     /// Pointers of bodies and responses.
     seen: HashSet<String>,
+    /// Whether those in `components` count where they are referred to.
+    wherever: bool,
 }
 
 impl<'a> Found<'a> {
+    fn paths(&mut self, wanted: impl Fn(&str) -> bool) {
+        let document = self.document;
+        let paths = PATHS.iter().filter_map(|key| document.map(&[key]));
+        for item in paths.flatten().filter(|item| wanted(item.key)) {
+            if let Some(parameters) = document.get(&item, "parameters") {
+                self.parameters(&parameters, item.key);
+            }
+            for operation in operations(document, &item) {
+                self.operation(&operation.entry, &operation.id);
+            }
+        }
+    }
+
     fn operation(&mut self, operation: &Entry<'a>, id: &str) {
         if let Some(body) = self.document.get(operation, "requestBody") {
             self.body(&body, &format!("{id} Body"), "Body");
@@ -120,7 +147,7 @@ impl<'a> Found<'a> {
             return;
         };
         let target = layers.last().expect("there is a first");
-        if !target.pointer.starts_with('#') {
+        if self.wherever || !target.pointer.starts_with('#') {
             let name = name_there(self.document, &first.pointer);
             self.contents(target, &with_suffix(&name, suffix));
         }

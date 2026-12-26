@@ -151,9 +151,9 @@ impl Writer {
         // A plain name is never put in parentheses, however long it is.
         let name = matches!(left, Expr::Atom(_));
         let fits = column + left.width() + start <= self.limit;
-        // After one, the right side gets them if it then fits in a line.
+        // After one, the right side gets them if no line of it is then too long.
         let wrap = matches!(right, Some(right @ Expr::Group { .. })
-            if indent + INDENT + right.width() <= self.limit)
+            if self.fits_broken(right, indent + INDENT))
             && column + left.width() + 4 <= self.limit;
         if let Some(right) = right
             && (fits || (name && !wrap))
@@ -211,6 +211,15 @@ impl Writer {
         self.out.push('\n');
     }
 
+    /// Whether each line of an expression that starts a line fits.
+    fn fits_broken(&self, expr: &Expr, indent: usize) -> bool {
+        let mut writer = Self::new(self.limit);
+        writer.newline_indent(indent);
+        writer.write(expr, indent, indent, 0);
+        let mut lines = writer.out.lines();
+        lines.all(|line| line.chars().count() <= self.limit)
+    }
+
     /// Write an expression that starts at `column`, with `trail` characters to follow it.
     fn write(&mut self, expr: &Expr, indent: usize, column: usize, trail: usize) {
         if column + expr.width() + trail <= self.limit {
@@ -248,7 +257,9 @@ impl Writer {
                     self.out.push('\n');
                     let inner = indent + INDENT;
                     let width: usize = items.iter().map(|item| item.width() + 2).sum();
-                    if inner + width - 2 <= self.limit {
+                    // Lists and dicts have each item in a line of its own.
+                    let literal = open == "[" || open == "{";
+                    if inner + width - 2 <= self.limit && !literal {
                         self.newline_indent(inner);
                         for (i, item) in items.iter().enumerate() {
                             if i > 0 {

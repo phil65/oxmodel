@@ -64,6 +64,7 @@ def main() -> None:
     parser.add_argument("--draft", type=int, choices=DRAFTS, default=2020)
     parser.add_argument("--show", type=int, default=40)
     parser.add_argument("--loose", action="store_true", help="show what is accepted silently")
+    parser.add_argument("--validators", action="store_true")
     args = parser.parse_args()
     counts: Counter[str] = Counter()
     problems = []
@@ -76,7 +77,7 @@ def main() -> None:
             schema = {"$schema": DRAFTS[args.draft], **schema}
             counts["schemas"] += 1
             try:
-                generated = oxmodel.generate(schema, class_name="Root")
+                generated = oxmodel.generate(schema, class_name="Root", validators=args.validators)
                 module = ModuleType("suite_models")
                 sys.modules[module.__name__] = module
                 exec(generated.code, module.__dict__)

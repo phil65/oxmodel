@@ -148,6 +148,13 @@ fn combine(key: &str, a: &Value, b: &Value, lost: &mut Vec<String>) -> Value {
             }
             _ => b.clone(),
         },
+        "required" => match (a.as_array(), b.as_array()) {
+            (Some(a), Some(b)) => {
+                let more = b.iter().filter(|name| !a.contains(name));
+                a.iter().chain(more).cloned().collect()
+            }
+            _ => b.clone(),
+        },
         "uniqueItems" => json!(a == &Value::Bool(true) || b == &Value::Bool(true)),
         _ => b.clone(),
     }

@@ -181,6 +181,30 @@ fn is_shorthand(atom: &str) -> bool {
     )
 }
 
+/// `$` as `\Z`; `None` if it may stand for the end of a line.
+pub fn very_end(pattern: &str) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len() + 1);
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        let flags = rest.strip_prefix("(?");
+        let flags = flags.and_then(|flags| flags.split_once([':', ')']));
+        if flags.is_some_and(|(flags, _)| {
+            flags.contains('m') && flags.bytes().all(|b| b.is_ascii_lowercase())
+        }) {
+            return None;
+        }
+        let length = if rest.starts_with('[') {
+            class_end(rest)?
+        } else {
+            atom(rest).len()
+        };
+        let part = &rest[..length];
+        out.push_str(if part == "$" { r"\Z" } else { part });
+        rest = &rest[length..];
+    }
+    Some(out)
+}
+
 /// Whether Python's `re` compiles a pattern that `fancy_regex` reads, and takes it for the same;
 /// `false` if in doubt.
 pub fn python_reads(pattern: &str) -> bool {
