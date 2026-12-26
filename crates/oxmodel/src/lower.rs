@@ -71,6 +71,7 @@ const CONDITIONAL: &[&str] = &[
     "$recursiveRef",
 ];
 
+const OBJECTS_NOT_CHECKED: &str = "`enum` with arrays or objects is not checked";
 const COUNT_NOT_CHECKED: &str = "the number of properties is not checked";
 
 /// The name of the document's own schema in [`Module::names`].
@@ -1050,6 +1051,17 @@ impl<'a> Lowerer<'a> {
                 Ty::ANY
             }
             (true, false) => {
+                let mut constants = parts
+                    .iter()
+                    .zip(&expanded)
+                    // Definitions have warnings of their own.
+                    .filter(|(part, _)| {
+                        !matches!(part, Part::Full(v) if reference(v).is_some() && self.plain_ref(v))
+                    })
+                    .flat_map(|(_, e)| &e.own);
+                if constants.any(|v| v.get("const").or_else(|| v.get("enum")).is_some()) {
+                    self.warn(OBJECTS_NOT_CHECKED);
+                }
                 let plan = match self.plan_object(parts, &expanded) {
                     ObjectPlan::Dict(mut shape)
                         if matches!(target, Target::Def(_)) && shape.has_no_properties(&own) =>
@@ -1115,6 +1127,7 @@ impl<'a> Lowerer<'a> {
             for branch in branches {
                 if is_substantive(branch) || has_combinators(branch) || reference(branch).is_some()
                 {
+                    self.check_member(branch);
                     parts.push(Part::Full(branch));
                 }
             }
@@ -1426,6 +1439,9 @@ impl<'a> Lowerer<'a> {
         }
         self.path.push(path.into());
         let name = format!("{}{name}", self.target_name(target));
+        for schema in schemas {
+            self.check_member(schema);
+        }
         let parts = schemas
             .iter()
             .filter(|s| !s.is_boolean())
@@ -1531,9 +1547,14 @@ impl<'a> Lowerer<'a> {
         }
         // Members of `allOf` become a part of this type; those with a name have their own warnings.
         for member in array(schema, "allOf") {
-            if reference(member).is_none() || !self.plain_ref(member) {
-                self.check_keywords(member);
-            }
+            self.check_member(member);
+        }
+    }
+
+    /// Check a schema that becomes a part of a type; one with a name has warnings of its own.
+    fn check_member(&mut self, schema: &Value) {
+        if reference(schema).is_none() || !self.plain_ref(schema) {
+            self.check_keywords(schema);
         }
     }
 
@@ -1633,7 +1654,7 @@ impl<'a> Lowerer<'a> {
                     return None;
                 }
                 Value::Array(_) | Value::Object(_) => {
-                    self.warn("`enum` with arrays or objects is not checked");
+                    self.warn(OBJECTS_NOT_CHECKED);
                     return None;
                 }
                 other => other.clone(),

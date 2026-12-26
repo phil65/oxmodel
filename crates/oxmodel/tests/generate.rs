@@ -1736,3 +1736,40 @@ class Range(Low):
 "#,
     );
 }
+
+#[test]
+fn constants_that_are_objects() {
+    let message = "`enum` with arrays or objects is not checked";
+    for own in [
+        json!({"type": "object", "const": {"a": 1}}),
+        json!({"type": "object", "enum": [{"a": 1}, {"a": 2}]}),
+        json!({"properties": {"a": {"type": "integer"}}, "const": {"a": 1}}),
+        json!({"type": ["object", "null"], "enum": [{"a": 1}, null]}),
+        json!({"allOf": [{"type": "object", "const": {"a": 1}}, {"properties": {"b": {}}}]}),
+    ] {
+        // The reference has a warning at what it refers to.
+        let child = json!({"allOf": [
+            {"$ref": "#/components/schemas/M"}, {"type": "object", "properties": {"c": {}}},
+        ]});
+        assert_eq!(
+            warnings(&json!({"M": own, "Child": child})),
+            [format!("M: {message}")]
+        );
+    }
+}
+
+#[test]
+fn keywords_next_to_others_are_a_warning_too() {
+    let branch = |name: &str| json!({"type": "object", "properties": {name: {}}, "not": {"required": ["c"]}});
+    let text = |value: &str| json!({"type": "object", "properties": {"t": {"type": "string", "not": {"const": value}}}});
+    assert_eq!(
+        warnings(&json!({
+            "Union": {"type": "object", "properties": {"c": {}}, "anyOf": [branch("a"), branch("b")]},
+            "Twice": {"allOf": [text("a"), text("b")]},
+        })),
+        [
+            "Union: `not` is not checked",
+            "Twice.t: `not` is not checked"
+        ]
+    );
+}
