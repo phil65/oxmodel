@@ -86,6 +86,8 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     Dict(Box<Ty>),
     Named(DefId),
+    /// A `Literal` of all members of an enum class, set by `finalize`.
+    Members(DefId),
     Constrained(Box<Ty>, Vec<Constraint>),
     Nullable(Box<Ty>),
     Union(Union),
@@ -181,7 +183,7 @@ impl Ty {
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
         f(self);
         match self {
-            Self::Atom(_) | Self::Literal(_) | Self::Named(_) => {}
+            Self::Atom(_) | Self::Literal(_) | Self::Named(_) | Self::Members(_) => {}
             Self::List(inner)
             | Self::Dict(inner)
             | Self::Constrained(inner, _)
@@ -194,7 +196,7 @@ impl Ty {
     /// Rebuild the type inside out.
     pub fn map(self, f: &mut impl FnMut(Self) -> Self) -> Self {
         let mapped = match self {
-            Self::Atom(_) | Self::Literal(_) | Self::Named(_) => self,
+            Self::Atom(_) | Self::Literal(_) | Self::Named(_) | Self::Members(_) => self,
             Self::List(inner) => Self::List(Box::new(inner.map(f))),
             Self::Dict(inner) => Self::Dict(Box::new(inner.map(f))),
             Self::Constrained(inner, c) => Self::Constrained(Box::new(inner.map(f)), c),
@@ -253,9 +255,17 @@ pub struct Class {
     pub kept: Option<BTreeSet<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumClass {
+    pub values: Vec<Value>,
+    /// The members, one for each value.
+    pub names: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Body {
     Class(Class),
+    Enum(EnumClass),
     Alias(Ty),
 }
 
@@ -272,7 +282,7 @@ impl Def {
     pub fn class(&self) -> Option<&Class> {
         match &self.body {
             Body::Class(class) => Some(class),
-            Body::Alias(_) => None,
+            Body::Enum(_) | Body::Alias(_) => None,
         }
     }
 }
@@ -297,7 +307,7 @@ impl Module {
             match &self.def(id).body {
                 Body::Class(class) => return Some((id, class)),
                 Body::Alias(Ty::Named(target)) => id = *target,
-                Body::Alias(_) => return None,
+                Body::Enum(_) | Body::Alias(_) => return None,
             }
         }
         None

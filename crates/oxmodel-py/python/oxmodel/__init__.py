@@ -119,6 +119,7 @@ def generate(
     fetch: bool = False,
     base: str | os.PathLike[str] | None = None,
     merge_classes: bool = False,
+    enum_classes: bool = False,
     constant_defaults: bool = False,
     descriptions: bool = True,
     snake_case: bool = False,
@@ -146,6 +147,8 @@ def generate(
             it, a path object as `source` can refer to files, and text or a parsed document
             can't
         merge_classes: Whether inline objects that are the same share a class
+        enum_classes: Whether enums with several values are `StrEnum`, `IntEnum` and `Enum`
+            classes instead of `Literal`s
         constant_defaults: Whether required constants have their value as default, so that code
             doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
@@ -192,6 +195,7 @@ def generate(
         fetch=fetch,
         base=None if base is None else str(base),
         merge_classes=merge_classes,
+        enum_classes=enum_classes,
         constant_defaults=constant_defaults,
         descriptions=descriptions,
         snake_case=snake_case,

@@ -133,7 +133,7 @@ def build(code: str) -> None:
     for value in list(vars(module).values()):
         if isinstance(value, TypeAliasType):
             TypeAdapter(value)
-        elif isinstance(value, type) and value.__module__ == module.__name__:
+        elif hasattr(value, "model_rebuild") and value.__module__ == module.__name__:
             value.model_rebuild()
 
 
@@ -176,7 +176,12 @@ def main() -> None:
         try:
             signal.alarm(20)  # ends the process
             both = rng.random() < 0.5
-            build(oxmodel.generate(text, operations=both, merge_classes=both).code)
+            options: dict[str, Any] = {
+                "operations": both,
+                "merge_classes": both,
+                "enum_classes": rng.random() < 0.5,
+            }
+            build(oxmodel.generate(text, **options).code)
         except (Exception, BaseException) as error:
             if isinstance(error, KeyboardInterrupt):
                 raise

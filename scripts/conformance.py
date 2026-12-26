@@ -549,6 +549,7 @@ def main() -> None:
     parser.add_argument("--operations", action="store_true")
     parser.add_argument("--parameters", action="store_true")
     parser.add_argument("--merge-classes", action="store_true")
+    parser.add_argument("--enum-classes", action="store_true")
     parser.add_argument(
         "--levels", type=int, default=99, help="skip deeper payloads (jsonschema can be slow)"
     )
@@ -558,6 +559,7 @@ def main() -> None:
         key: getattr(args, key) for key in ("levels", "snake_case", "operations", "parameters")
     }
     options["merge_classes"] = args.merge_classes
+    options["enum_classes"] = args.enum_classes
     bad = check(args.document, args.seconds, args.seed, args.show, **options)
     sys.exit(1 if bad else 0)
 

@@ -6,6 +6,7 @@
 
 mod document;
 mod emit;
+mod enums;
 mod external;
 mod finalize;
 mod ir;
@@ -42,6 +43,9 @@ pub struct Options {
     pub parameters: bool,
     /// Use one class for inline objects that are the same.
     pub merge_classes: bool,
+    /// Write `StrEnum`, `IntEnum` and `Enum` classes for enums with several values, instead of
+    /// `Literal`s.
+    pub enum_classes: bool,
     /// Give required constants (`const`, an `enum` of one value) their value as default.
     pub constant_defaults: bool,
     /// Write descriptions as docstrings and `Field(description=...)`.
@@ -77,6 +81,7 @@ impl Default for Options {
             operations: false,
             parameters: false,
             merge_classes: false,
+            enum_classes: false,
             constant_defaults: false,
             descriptions: true,
             snake_case: false,

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::enums::{settle_tags, settle_union};
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
 use crate::lower::integer_bound;
 use crate::names::{TypeNames, field_name, is_builtin};
@@ -24,6 +25,12 @@ pub fn finalize(module: &mut Module, options: &Options) {
         ty => ty,
     });
     keep_properties(module);
+    if options.enum_classes {
+        map_types(module, |module, ty| match ty {
+            Ty::Union(union) => settle_union(module, union),
+            ty => ty,
+        });
+    }
     map_types(module, |module, ty| match ty {
         Ty::Union(union) => Ty::Union(separate_numbers(
             module,
@@ -35,6 +42,7 @@ pub fn finalize(module: &mut Module, options: &Options) {
     settle_patterns(module);
     name_fields(module, options);
     set_discriminators(module);
+    settle_tags(module);
     settle_defaults(module);
     if options.constant_defaults {
         constant_defaults(module);
@@ -52,6 +60,7 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     module.any_of.iter().flatten().for_each(&mut map);
     for def in &module.defs {
         match &def.body {
+            Body::Enum(_) => {}
             Body::Alias(ty) => map(ty),
             Body::Class(class) => {
                 class.fields.iter().for_each(|field| map(&field.ty));
@@ -67,6 +76,7 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     module.any_of.iter_mut().flatten().for_each(&mut set);
     for def in &mut module.defs {
         match &mut def.body {
+            Body::Enum(_) => {}
             Body::Alias(ty) => set(ty),
             Body::Class(class) => {
                 class.fields.iter_mut().for_each(|field| set(&mut field.ty));
@@ -146,6 +156,7 @@ fn separate_numbers(module: &Module, mut union: Union) -> Union {
     let has_decimal = union.members.iter().any(decimal);
     let literal = |ty: &Ty| match behind_aliases(module, ty) {
         Ty::Literal(values) => Some(values.iter().any(|value| !value.is_string())),
+        Ty::Members(_) => Some(module.constants(ty)?.iter().any(|value| !value.is_string())),
         Ty::Atom(Atom::Bool) if has_decimal => Some(true),
         _ => None,
     };
@@ -180,12 +191,12 @@ fn separate_numbers(module: &Module, mut union: Union) -> Union {
 }
 
 /// The type that aliases without a type of their own stand for.
-fn behind_aliases<'a>(module: &'a Module, mut ty: &'a Ty) -> &'a Ty {
+pub fn behind_aliases<'a>(module: &'a Module, mut ty: &'a Ty) -> &'a Ty {
     for _ in 0..=module.defs.len() {
         match ty {
             Ty::Named(id) => match &module.def(*id).body {
                 Body::Alias(target) => ty = target,
-                Body::Class(_) => return ty,
+                Body::Class(_) | Body::Enum(_) => return ty,
             },
             _ => return ty,
         }
@@ -193,7 +204,7 @@ fn behind_aliases<'a>(module: &'a Module, mut ty: &'a Ty) -> &'a Ty {
     ty
 }
 
-/// Replace inline classes that are the same as another one. The shortest name stays, or that of
+/// Replace inline classes and enums that are the same as another one. The shortest name stays, or that of
 /// a schema with a name in the document.
 fn merge_classes(module: &mut Module) {
     let named: HashSet<DefId> = module.names.iter().map(|(_, id)| *id).collect();
@@ -205,8 +216,8 @@ fn merge_classes(module: &mut Module) {
         let mut instead: HashMap<DefId, DefId> = HashMap::new();
         for id in &order {
             let def = module.def(*id);
-            if let Some(class) = def.class() {
-                let content = format!("{:?}", (&def.description, def.nullable, class));
+            if !matches!(def.body, Body::Alias(_)) {
+                let content = format!("{:?}", (&def.description, def.nullable, &def.body));
                 match known.get(&content) {
                     Some(same) if !named.contains(id) => {
                         instead.insert(*id, *same);
@@ -262,7 +273,12 @@ fn break_alias_cycles(module: &mut Module) {
             Ty::Named(id) => out.push(*id),
             Ty::Nullable(inner) | Ty::Constrained(inner, _) => direct(inner, out),
             Ty::Union(union) => union.members.iter().for_each(|m| direct(m, out)),
-            Ty::Atom(_) | Ty::Literal(_) | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_) => {}
+            Ty::Atom(_)
+            | Ty::Literal(_)
+            | Ty::Members(_)
+            | Ty::List(_)
+            | Ty::Tuple(_)
+            | Ty::Dict(_) => {}
         }
     }
     for id in ids(module) {
@@ -398,6 +414,7 @@ fn settle_patterns(module: &mut Module) {
 
 fn walk_types<'a>(module: &'a Module, id: DefId, mut f: impl FnMut(&str, &'a Ty)) {
     match &module.def(id).body {
+        Body::Enum(_) => {}
         Body::Alias(ty) => ty.walk(&mut |ty| f("", ty)),
         Body::Class(class) => {
             for field in &class.fields {
@@ -439,7 +456,7 @@ fn families(module: &Module) -> Vec<Family> {
                 Ty::List(_) => "list",
                 Ty::Tuple(_) => "tuple",
                 Ty::Dict(_) => "dict",
-                Ty::Named(id) => &module.def(*id).name,
+                Ty::Named(id) | Ty::Members(id) => &module.def(*id).name,
                 Ty::Constrained(_, constraints)
                     if constraints
                         .iter()
@@ -622,9 +639,7 @@ fn discriminator(module: &Module, members: &[Ty], declared: Option<&str>) -> Opt
         let mut name = None;
         for id in &classes {
             let field = module.field(*id, wire)?;
-            let Ty::Literal(values) = &field.ty else {
-                return None;
-            };
+            let values = module.constants(&field.ty)?;
             let same_name = *name.get_or_insert(&field.name) == &field.name;
             if field.default != Default::Required || !same_name {
                 return None;
@@ -650,7 +665,7 @@ fn discriminator(module: &Module, members: &[Ty], declared: Option<&str>) -> Opt
 // ---- defaults
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Fit {
+pub enum Fit {
     No,
     Validated,
     Plain,
@@ -716,7 +731,7 @@ fn settle_defaults(module: &mut Module) {
 }
 
 /// How well a default from the document matches a type.
-fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
+pub fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
     if depth > 16 {
         return Fit::No;
     }
@@ -754,6 +769,7 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             }),
         },
         Ty::Literal(values) => plain(values.contains(value)),
+        Ty::Members(_) => plain(module.constants(ty).is_some_and(|all| all.contains(value))),
         Ty::Constrained(inner, constraints) => {
             let decimal = matches!(**inner, Ty::Atom(Atom::Decimal | Atom::NumberDecimal));
             if constraints.iter().all(|constraint| match constraint {
@@ -806,6 +822,7 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             .unwrap_or(Fit::No),
         Ty::Named(id) => match (&module.def(*id).body, value) {
             (Body::Alias(ty), _) => fit(ty, value),
+            (Body::Enum(class), _) => plain(class.values.contains(value)),
             (Body::Class(_), Value::Object(map)) => {
                 let fields = module.lineage(*id).flat_map(|class| &class.fields);
                 let mut extra = module.lineage(*id).map(|class| &class.extra);

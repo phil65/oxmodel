@@ -160,7 +160,7 @@ pub fn is_builtin(name: &str) -> bool {
 
 /// The form in which Python knows an identifier: `µs` with the micro sign is the same name as with
 /// the Greek letter.
-fn normalize(name: String) -> String {
+pub fn normalize(name: String) -> String {
     if name.is_ascii() {
         name
     } else {

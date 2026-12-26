@@ -11,8 +11,11 @@ use serde_json::{Map, Value};
 use typed_arena::Arena;
 
 use crate::document::{Document, Named, document_name, is_inside_schema, normalize_ref, unescape};
+use crate::enums::{self, given_names, has_class};
 use crate::external::SIBLINGS;
-use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
+use crate::ir::{
+    Atom, Body, Class, Constraint, Def, DefId, Default, EnumClass, Extra, Field, Module, Ty,
+};
 use crate::merge::{count, is_valid, merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
 use crate::{Error, Options, Warning};
@@ -127,6 +130,7 @@ pub fn lower<'a>(
         slots: Vec::new(),
         by_ref: HashMap::new(),
         memo: HashMap::new(),
+        enums: HashMap::new(),
         bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
         any_of: Vec::new(),
@@ -134,6 +138,11 @@ pub fn lower<'a>(
         path: Vec::new(),
         depth: 0,
     };
+    if options.enum_classes {
+        for base in enums::BASES {
+            lowerer.names.reserve(base);
+        }
+    }
     let names = lowerer.register()?;
     let mut next = 0;
     // References to other places in the document add definitions while this runs.
@@ -324,6 +333,8 @@ struct Lowerer<'a> {
     by_ref: HashMap<String, DefId>,
     /// Types of inline schemas, so that a property reached twice gives one class.
     memo: HashMap<Vec<PartKey>, Ty>,
+    /// The enum classes of schemas, or of several for one property.
+    enums: HashMap<(Vec<*const Value>, Vec<Value>), DefId>,
     /// The references of schemas where they have siblings, as schemas of their own.
     bare_refs: HashMap<*const Value, &'a Value>,
     warnings: IndexSet<Warning>,
@@ -684,10 +695,11 @@ impl<'a> Lowerer<'a> {
         slot.state = State::Running;
         let outer = std::mem::replace(&mut self.path, vec![slot.def.name.clone()]);
         let ty = self.lower(schema, &Target::Def(id));
+        let ty = self.enum_definition(ty, schema, id);
         let def = &mut self.slots[id.0].def;
         match ty {
             Ty::Named(own) if own == id => {
-                if def.class().is_none() {
+                if matches!(def.body, Body::Alias(_)) {
                     self.warn("refers only to itself: accepts anything");
                 }
             }
@@ -705,7 +717,7 @@ impl<'a> Lowerer<'a> {
             match &self.slots[id.0].def.body {
                 Body::Class(_) => return Some(id),
                 Body::Alias(Ty::Named(target)) => id = *target,
-                Body::Alias(_) => return None,
+                Body::Enum(_) | Body::Alias(_) => return None,
             }
         }
         None
@@ -1449,7 +1461,8 @@ impl<'a> Lowerer<'a> {
     fn lower_inner(&mut self, schema: &'a Value, target: &Target, name: &str, path: &str) -> Ty {
         self.path.push(path.into());
         let name = format!("{}{name}", self.target_name(target));
-        let ty = self.lower(schema, &Target::Inline(name));
+        let ty = self.lower(schema, &Target::Inline(name.clone()));
+        let ty = self.inline_enum(ty, &[schema], &name);
         self.path.pop();
         ty
     }
@@ -1469,7 +1482,9 @@ impl<'a> Lowerer<'a> {
             .filter(|s| !s.is_boolean())
             .map(|s| Part::Full(s))
             .collect();
-        let ty = self.lower_parts(parts, schemas[schemas.len() - 1], &Target::Inline(name));
+        let whole = schemas[schemas.len() - 1];
+        let ty = self.lower_parts(parts, whole, &Target::Inline(name.clone()));
+        let ty = self.inline_enum(ty, schemas, &name);
         self.path.pop();
         if schemas.iter().all(|s| allows_null(s)) {
             ty.nullable()
@@ -1512,6 +1527,94 @@ impl<'a> Lowerer<'a> {
                 .find_map(|schema| self.description(schema)),
             deprecated: last("deprecated") == Some(&Value::Bool(true)),
         }
+    }
+
+    // ---- enum classes
+
+    /// Make a definition an enum class if it is one. Next to other types, the class gets a name
+    /// of its own.
+    fn enum_definition(&mut self, ty: Ty, schema: &'a Value, id: DefId) -> Ty {
+        let (null, values) = match &ty {
+            Ty::Literal(values) => (false, values),
+            Ty::Nullable(inner) if let Ty::Literal(values) = &**inner => (true, values),
+            _ => {
+                let name = format!("{}Enum", self.slots[id.0].def.name);
+                return self.inline_enum(ty, &[schema], &name);
+            }
+        };
+        let key = (vec![std::ptr::from_ref(schema)], values.clone());
+        if !self.options.enum_classes || !has_class(values) || self.enums.contains_key(&key) {
+            return self.inline_enum(ty, &[schema], "");
+        }
+        let class = EnumClass::new(values.clone(), &given_names(self.enum_schemas(&[schema])));
+        self.slots[id.0].def.body = Body::Enum(class);
+        self.enums.insert(key, id);
+        if null {
+            Ty::Named(id).nullable()
+        } else {
+            Ty::Named(id)
+        }
+    }
+
+    /// Replace the `Literal` in the type of some schemas by an enum class. The same schemas have
+    /// the same class.
+    fn inline_enum(&mut self, ty: Ty, schemas: &[&'a Value], name: &str) -> Ty {
+        match ty {
+            _ if !self.options.enum_classes => ty,
+            Ty::Nullable(inner) => self.inline_enum(*inner, schemas, name).nullable(),
+            Ty::Union(mut union) => {
+                let members = union.members.into_iter();
+                let members = members.map(|ty| self.inline_enum(ty, schemas, name));
+                union.members = members.collect();
+                Ty::Union(union)
+            }
+            Ty::Literal(values) if has_class(&values) => {
+                let pointers = schemas.iter().map(|schema| std::ptr::from_ref(*schema));
+                let key = (pointers.collect(), values);
+                if let Some(known) = self.enums.get(&key) {
+                    return Ty::Named(*known);
+                }
+                let schemas = self.enum_schemas(schemas);
+                // All values of an enum that is referred to: no class of its own.
+                let known = schemas.iter().find_map(|schema| {
+                    let id = *self.by_ref.get(&normalize_ref(reference(schema)?))?;
+                    let Body::Enum(class) = &self.slots[id.0].def.body else {
+                        return None;
+                    };
+                    let same = class.values.len() == key.1.len()
+                        && key.1.iter().all(|value| class.values.contains(value));
+                    same.then_some(id)
+                });
+                let id = known.unwrap_or_else(|| {
+                    let class = EnumClass::new(key.1.clone(), &given_names(schemas));
+                    let name = self.names.take(name);
+                    let id = self.add_slot(None, name);
+                    self.slots[id.0].def.body = Body::Enum(class);
+                    id
+                });
+                self.enums.insert(key, id);
+                Ty::Named(id)
+            }
+            ty => ty,
+        }
+    }
+
+    /// Some schemas and those that their values may come from.
+    fn enum_schemas(&self, schemas: &[&'a Value]) -> Vec<&'a Value> {
+        let mut found: Vec<&Value> = schemas.to_vec();
+        let mut next = 0;
+        while let Some(schema) = found.get(next).copied() {
+            let combined = ["allOf", "anyOf", "oneOf"].iter();
+            let combined = combined.flat_map(|key| array(schema, key));
+            let referred = reference(schema).and_then(|target| self.document.resolve(target));
+            for schema in combined.chain(referred) {
+                if !found.iter().any(|known| std::ptr::eq(*known, schema)) {
+                    found.push(schema);
+                }
+            }
+            next += 1;
+        }
+        found
     }
 
     // ---- everything else
@@ -1780,7 +1883,7 @@ impl<'a> Lowerer<'a> {
 
 // ---- questions about single schemas
 
-fn array<'a>(schema: &'a Value, key: &str) -> &'a [Value] {
+pub fn array<'a>(schema: &'a Value, key: &str) -> &'a [Value] {
     schema
         .get(key)
         .and_then(Value::as_array)

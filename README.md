@@ -66,7 +66,7 @@ class Pet(BaseModel):
   discriminated, whether the document declares it or not. If a value can match several members of an `anyOf`, and
   each knows properties that the others don't, these classes have `extra="allow"`: Pydantic picks one of them, and
   the rest of the value stays in its `model_extra`.
-- **Enums are `Literal`s.**
+- **Enums are `Literal`s**, or [classes](#enum-classes) if you want.
 - **Names** that Python or Pydantic can't use (`_links`, `+1`, `class`, `schema`, or `Config: Config`) get an
   alias, which is also used for serialization. `Pet(links=...)` works too, except in classes that allow
   additional properties: there, `links` would be another property.
@@ -128,6 +128,30 @@ class ListPetsHeaders(BaseModel):
 - `Accept`, `Content-Type` and `Authorization` are left out as header parameters, as OpenAPI 3 says.
 - The form fields of Swagger 2.0 (`in: formData`) become `UploadFileBody`.
 - In `generated.names` they are `#/paths/~1pets/get/parameters/query` (`path`, `header`, `cookie`, `formData`).
+
+## Enum classes
+
+With `--enum-classes`, enums with several values are classes: `StrEnum` for strings, `IntEnum` for integers, and
+`Enum` for both together. Enums written inline are called like inline objects (`PetKind`).
+
+```python
+class PetKind(StrEnum):
+    CAT = "cat"
+    LIGHT_BROWN_DOG = "light-brown-dog"
+
+
+class Pet(BaseModel):
+    kind: PetKind = PetKind.CAT
+```
+
+- **The members** are called like `x-enum-varnames` or `x-enumNames` say, else after the values, in capitals: `+1` is
+  `PLUS_1`, `2fa` is `VALUE_2FA`, and an empty text is `EMPTY`.
+- **Some enums stay a `Literal`**: those of a single value, those with booleans (for Python, `True` is the same as `1`),
+  and those with integers beyond 64 bits.
+- **Discriminators are written as `Literal[PetKind.CAT, PetKind.LIGHT_BROWN_DOG]`**: Pydantic doesn't take the class
+  itself for a field that tells the members of a union apart. The values are members of the class all the same.
+- **So are enums in a union with types that could take their values**: for `PetTime | dt.time`, Pydantic would turn an
+  enum value `12:30` into the time `12:30:00`. An `Enum` of strings and integers is a `Literal` of its values there.
 
 ## Several files
 
@@ -195,6 +219,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--fetch` | `fetch=True` | fetch the URLs that are referred to |
 | `--base specs/` | `base=` | file, folder or URL that references are relative to, instead of the input file |
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
+| `--enum-classes` | `enum_classes=True` | `StrEnum`, `IntEnum` and `Enum` classes instead of `Literal`s with several values |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |
@@ -224,7 +249,7 @@ oxmodel is young and does one thing. If you need more,
 
 - Only Pydantic v2 `BaseModel`: no dataclasses, `TypedDict` or `msgspec`.
 - One module; schema names with dots (`billing.alert`) don't become packages.
-- No `Enum` classes, no templates, no hooks for own types or names.
+- No templates, no hooks for own types or names.
 - `title`, `examples`, `readOnly` / `writeOnly` and `x-*` extensions are not in the models.
 
 **Validation: where the models accept more than the schema**

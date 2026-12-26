@@ -45,6 +45,9 @@ struct Args {
     /// Use one class for inline objects that are the same
     #[arg(long)]
     merge_classes: bool,
+    /// Write `StrEnum`, `IntEnum` and `Enum` classes instead of `Literal`s with several values
+    #[arg(long)]
+    enum_classes: bool,
     /// Give required constants their value as default, so that code doesn't have to pass them
     #[arg(long)]
     constant_defaults: bool,
@@ -113,6 +116,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         operations: args.operations,
         parameters: args.parameters,
         merge_classes: args.merge_classes,
+        enum_classes: args.enum_classes,
         constant_defaults: args.constant_defaults,
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,

@@ -27,7 +27,7 @@ type Parts = (
 );
 
 #[pyfunction]
-#[pyo3(signature = (source, *, class_name, base_class, operations, parameters, fetch, base, merge_classes, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, types_module, source_name))]
+#[pyo3(signature = (source, *, class_name, base_class, operations, parameters, fetch, base, merge_classes, enum_classes, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, types_module, source_name))]
 #[expect(clippy::too_many_arguments, reason = "keyword arguments in Python")]
 fn generate(
     py: Python<'_>,
@@ -39,6 +39,7 @@ fn generate(
     fetch: bool,
     base: Option<OsString>,
     merge_classes: bool,
+    enum_classes: bool,
     constant_defaults: bool,
     descriptions: bool,
     snake_case: bool,
@@ -59,6 +60,7 @@ fn generate(
         operations,
         parameters,
         merge_classes,
+        enum_classes,
         constant_defaults,
         descriptions,
         snake_case,

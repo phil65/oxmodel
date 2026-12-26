@@ -12,6 +12,7 @@ def generate(
     fetch: bool,
     base: str | None,
     merge_classes: bool,
+    enum_classes: bool,
     constant_defaults: bool,
     descriptions: bool,
     snake_case: bool,
