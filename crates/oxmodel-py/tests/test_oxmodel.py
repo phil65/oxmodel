@@ -742,7 +742,7 @@ def test_number_decimal_leaves_other_members_of_a_union_alone(other, values, bou
     ("fmt", "text"),
     [
         ("date-time", "1700000000"),
-        ("duration", "12:30"),
+        ("time", "12:30"),
         ("date", "0"),
         ("decimal", " 1 "),
         ("byte", "1.2.3.4"),
@@ -801,6 +801,14 @@ def test_values_that_match_several_members_of_any_of():
     # One member is still what it was.
     assert type(TypeAdapter(module.Refs).validate_python({"b": "2"})) is module.B
     assert module.A(a="1", x_={"p": "3"}).model_dump(by_alias=True)["_x"] == {"p": "3"}
+
+
+@pytest.mark.parametrize("value", ["P1M", "P1Y2M3DT4H5M6S", "P365D", "PT0.1234567S", "P1W"])
+def test_durations_stay_the_same(value: str):
+    model = oxmodel.load(
+        {"title": "M", "properties": {"v": {"type": "string", "format": "duration"}}}
+    )
+    assert json.loads(model.model_validate({"v": value}).model_dump_json()) == {"v": value}
 
 
 def test_all_of_with_lengths_and_additional_properties():

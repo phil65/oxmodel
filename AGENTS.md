@@ -67,6 +67,8 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 - **No path of this computer in the output**: a label is what the references say (`Linker::label`).
 - **Text from the document is data.** It gets into the code through `python::string`, `python::docstring` and
   `names` only; the test `text_from_the_document_stays_text` covers it.
+- **No value changes silently**: a format becomes a Python type only if that keeps the value (`duration` is `str`). The
+  README lists the exceptions under "Differences on the way back".
 - The same property schema gives the same class (`memo`), however it is reached.
 - Names don't depend on what refers to a component: components take their names first, those that are
   class names already before the others. Schemas of other documents come next, before all inline ones.

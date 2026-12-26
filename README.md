@@ -249,8 +249,14 @@ oxmodel is young and does one thing. If you need more,
   name (`links` next to `_links`), it ends up in the field. Classes that declare `additionalProperties` don't have
   this problem.
 
-**Differences on the way back**: `AnyUrl`, `AwareDatetime` and similar types may be written in another
-spelling than they came in (`https://a.example` → `https://a.example/`); `--no-formats` avoids it.
+**Differences on the way back** (`--no-formats` avoids them)
+
+- `AnyUrl`, `AwareDatetime` and similar types may be written in another spelling than they came in
+  (`https://a.example` → `https://a.example/`).
+- `date-time` and `time` have microseconds in Python: further digits, as Go writes them, are cut off
+  (`04:05:06.123456789` → `04:05:06.123456`).
+- `duration` is `str` and not `timedelta` for this reason: that has no months and years, and Pydantic would send `P1M`
+  back as `P30D`, and `P365D` as `P1Y`.
 
 ## License
 

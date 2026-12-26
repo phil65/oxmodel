@@ -1947,3 +1947,13 @@ fn keywords_next_to_others_are_a_warning_too() {
         ]
     );
 }
+
+#[test]
+fn durations_stay_text() {
+    // `timedelta` has no months, and Pydantic writes 365 days as a year.
+    let code = body(&json!({"Period": {"type": "string", "format": "duration", "minLength": 3}}));
+    check(
+        &code,
+        "\ntype Period = Annotated[str, Field(min_length=3)]\n",
+    );
+}

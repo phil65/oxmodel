@@ -191,8 +191,8 @@ fn known_format(format: &Value) -> Option<&str> {
     match format.as_str()? {
         "uuid4" => Some("uuid"),
         "url" => Some("uri"),
-        format @ ("date-time" | "date" | "time" | "duration" | "uuid" | "uri" | "ipv4" | "ipv6"
-        | "byte" | "binary" | "decimal") => Some(format),
+        format @ ("date-time" | "date" | "time" | "uuid" | "uri" | "ipv4" | "ipv6" | "byte"
+        | "binary" | "decimal") => Some(format),
         _ => None,
     }
 }

@@ -42,7 +42,7 @@ TEXTS = {
     "date-time": ["2024-02-03T04:05:06Z", "2020-12-31T23:59:59+02:00"],
     "date": ["2024-02-03"],
     "time": ["04:05:06"],
-    "duration": ["P1DT2H"],
+    "duration": ["P1DT2H", "P1M", "P365D"],
     "uuid": ["7d444840-9dc0-11d1-b245-5ffdce74fad2"],
     "uri": ["https://example.com/a?b=c"],
     "url": ["https://example.com/a"],
@@ -52,7 +52,7 @@ TEXTS = {
     "decimal": ["12.5"],
 }
 # These come back in another spelling.
-FORMATS = {"date-time", "time", "duration", "uri", "url", "decimal", "ipv6", "byte"}
+FORMATS = {"date-time", "time", "uri", "url", "decimal", "ipv6", "byte"}
 
 
 def formats() -> jsonschema.FormatChecker:

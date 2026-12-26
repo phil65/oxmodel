@@ -1700,7 +1700,6 @@ impl<'a> Lowerer<'a> {
                 "date-time" => Atom::DateTime,
                 "date" => Atom::Date,
                 "time" => Atom::Time,
-                "duration" => Atom::Duration,
                 "uuid" | "uuid4" => Atom::Uuid,
                 "uri" | "url" => Atom::Url,
                 "ipv4" => Atom::Ipv4,

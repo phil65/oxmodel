@@ -79,7 +79,7 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
 }
 
 /// In JSON mode, Pydantic tries union members left to right and string-format types like
-/// `AwareDatetime` or `dt.timedelta` also accept plain strings (`"1700000000"`, `"12:30"`).
+/// `AwareDatetime` or `dt.time` also accept plain strings (`"1700000000"`, `"12:30"`).
 /// Putting `str` members before string-format members keeps plain strings unchanged and matches
 /// Python validation. Likewise, `float` comes before `Decimal` so JSON integers stay numbers.
 fn order_string_formats(module: &Module, mut union: Union) -> Union {
@@ -111,7 +111,6 @@ fn order_string_formats(module: &Module, mut union: Union) -> Union {
                 Atom::Date
                     | Atom::DateTime
                     | Atom::Time
-                    | Atom::Duration
                     | Atom::Uuid
                     | Atom::Url
                     | Atom::Ipv4
@@ -745,7 +744,6 @@ fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             | Atom::Date
             | Atom::DateTime
             | Atom::Time
-            | Atom::Duration
             | Atom::Uuid
             | Atom::Ipv4
             | Atom::Ipv6
@@ -927,7 +925,6 @@ fn looks_valid(atom: Atom, text: &str) -> bool {
         Atom::Date => DATE.into(),
         Atom::Time => TIME.into(),
         Atom::DateTime => format!(r"{DATE}T{TIME}(Z|[+-]([01]\d|2[0-3]):[0-5]\d)"),
-        Atom::Duration => r"P(\d{1,3}D(T(\d{1,3}H)?(\d{1,3}M)?\d{1,3}S)?|T\d{1,3}[HMS])".into(),
         Atom::Uuid => "[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}".into(),
         _ => return false,
     };
@@ -1015,8 +1012,6 @@ mod tests {
             (Atom::Url, "https://api.example.com/v1?x=1", true),
             (Atom::Url, "http://localhost:8080", true),
             (Atom::Url, "http://1.2.3.999", false),
-            (Atom::Duration, "PT1H", true),
-            (Atom::Duration, "P1DT", false),
         ] {
             assert_eq!(looks_valid(atom, text), valid, "{text}");
         }
