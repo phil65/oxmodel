@@ -10,6 +10,7 @@ def generate(
     operations: bool,
     parameters: bool,
     fetch: bool,
+    headers: list[tuple[str, str]],
     base: str | None,
     merge_classes: bool,
     enum_classes: bool,

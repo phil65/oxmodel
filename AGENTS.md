@@ -31,6 +31,7 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `order`: definitions after those they use; bases always first.
   - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings. With `types_module`, two modules.
 - `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel). `load`: reads files and fetches URLs.
+  `headers`: which place gets the headers for it.
 - `crates/oxmodel-py/`: PyO3 bindings, PyPI `oxmodel`; the wheel has the command as well.
 - `scripts/conformance.py`: the check that matters most, see below.
 
@@ -68,6 +69,8 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
   the family (`finalize::families`).
 - **A document from the web never makes oxmodel read a file**, and neither does one without a location
   (`Source::is_local` in `external`; tests `the_web_never_leads_to_a_file`).
+- **Headers are secrets**: `Fetch` sends them to one scheme, host and port, checked at every redirect, and no message has
+  them, not even that about a wrong argument (`crates/oxmodel-cli/tests/headers.rs`).
 - **No path of this computer in the output**: a label is what the references say (`Linker::label`).
 - **Names don't depend on a selection** (`--only`), and nothing that is generated loses its warnings by one.
 - **Names and paths in the options are checked** before they get into the code (`lower/own`), and none can collide with

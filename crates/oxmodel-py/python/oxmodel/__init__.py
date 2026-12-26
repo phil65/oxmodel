@@ -117,6 +117,7 @@ def generate(
     operations: bool = False,
     parameters: bool = False,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     merge_classes: bool = False,
     enum_classes: bool = False,
@@ -148,6 +149,8 @@ def generate(
         parameters: Whether to generate a class for the query, path, header and cookie parameters
             of each operation
         fetch: Whether to fetch the URLs that the document or its files refer to
+        headers: HTTP headers for fetching, such as `Authorization`. They are only sent to the
+            scheme, host and port of `base`, which has to be a URL then
         base: File, folder or URL that references to other documents are relative to. Without
             it, a path object as `source` can refer to files, and text or a parsed document
             can't
@@ -208,6 +211,7 @@ def generate(
         operations=operations,
         parameters=parameters,
         fetch=fetch,
+        headers=list((headers or {}).items()),
         base=None if base is None else str(base),
         merge_classes=merge_classes,
         enum_classes=enum_classes,
@@ -235,6 +239,7 @@ def load(
     *,
     class_name: str | None = None,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
@@ -248,6 +253,7 @@ def load[T: BaseModel](
     base_class: type[T],
     class_name: str | None = None,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
@@ -260,6 +266,7 @@ def load(
     base_class: type[BaseModel] | None = None,
     class_name: str | None = None,
     fetch: bool = False,
+    headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
     snake_case: bool = False,
     formats: bool = True,
@@ -274,6 +281,7 @@ def load(
         base_class: Class to derive the models from, instead of `pydantic.BaseModel`
         class_name: Name of the class, instead of the title of the schema
         fetch: Whether to fetch the URLs that the schema refers to
+        headers: HTTP headers for fetching, only sent to the scheme, host and port of `base`
         base: File, folder or URL that references to other documents are relative to
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
         formats: Whether string formats become Python types instead of `str`
@@ -287,6 +295,7 @@ def load(
         class_name=class_name,
         base_class=None if base_class is None else f"{_BASE_MODULE}.{_BASE}",
         fetch=fetch,
+        headers=headers,
         base=base,
         snake_case=snake_case,
         formats=formats,

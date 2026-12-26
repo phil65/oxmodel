@@ -8,7 +8,9 @@ import subprocess
 import sys
 from decimal import Decimal
 from enum import IntEnum, StrEnum
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import oxmodel
@@ -156,6 +158,45 @@ def test_only_some_schemas(tmp_path: Path):
     assert code == oxmodel.generate(path, only=("Fish", "Mixed")).code
     schema = {"properties": {"a": {"type": "integer"}}, "$defs": {"Unused": {"type": "string"}}}
     assert oxmodel.generate(schema, only=["#"]).names == {"#": "Model"}
+
+
+def test_headers():
+    asked: list[tuple[str, str | None]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            asked.append((self.path, self.headers["X-Key"]))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"type": "integer"}')
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    source = {"properties": {"a": {"$ref": "a.json"}}}
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_port}/api.json"
+        options: dict[str, Any] = {"headers": {"X-Key": "s3cr3t"}, "base": base}
+        generated = oxmodel.generate(source, fetch=True, **options)
+        model = oxmodel.load(source, fetch=True, **options)
+        server.shutdown()
+        thread.join()
+    assert asked == [("/a.json", "s3cr3t")] * 2
+    assert "s3cr3t" not in repr(generated)
+    assert model(a=1).model_dump() == {"a": 1}
+    mistakes: list[dict[str, Any]] = [
+        {},
+        {"fetch": True, "base": None},
+        {"fetch": True, "headers": {"s3cr3t: x": "y"}},
+        {"fetch": True, "headers": {"X-Key": "s3cr3t\n"}, "base": "."},
+        {"fetch": True, "headers": {"X-Key": "s3cr3t\nX: y"}},
+    ]
+    for wrong in mistakes:
+        with pytest.raises(oxmodel.OxmodelError) as error:
+            oxmodel.generate(source, **(options | wrong))
+        assert "s3cr3t" not in str(error.value)
 
 
 def test_code_with_options_is_formatted_like_ruff(tmp_path: Path):

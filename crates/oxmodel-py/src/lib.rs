@@ -27,7 +27,7 @@ type Parts = (
 );
 
 #[pyfunction]
-#[pyo3(signature = (source, *, class_name, base_class, operations, parameters, fetch, base, merge_classes, enum_classes, names, types, format_types, only, only_paths, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, types_module, source_name))]
+#[pyo3(signature = (source, *, class_name, base_class, operations, parameters, fetch, headers, base, merge_classes, enum_classes, names, types, format_types, only, only_paths, constant_defaults, descriptions, snake_case, camel_aliases, alias_config, formats, line_length, types_module, source_name))]
 #[expect(clippy::too_many_arguments, reason = "keyword arguments in Python")]
 fn generate(
     py: Python<'_>,
@@ -37,6 +37,7 @@ fn generate(
     operations: bool,
     parameters: bool,
     fetch: bool,
+    headers: Vec<(String, String)>,
     base: Option<OsString>,
     merge_classes: bool,
     enum_classes: bool,
@@ -82,6 +83,15 @@ fn generate(
         source_name,
         location: location.transpose()?,
     };
+    let fetch = match (fetch, headers.is_empty()) {
+        (fetch, true) => Ok(fetch.into()),
+        (false, false) => Err("`headers` are only for `fetch=True`".into()),
+        (true, false) => {
+            let location = options.location.as_deref();
+            oxmodel_cli::Fetch::with_headers(headers, location)
+        }
+    };
+    let fetch = fetch.map_err(OxmodelError::new_err)?;
     let generated = py
         .detach(|| oxmodel_cli::generate(source, &options, fetch))
         .map_err(|error| OxmodelError::new_err(error.to_string()))?;

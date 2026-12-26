@@ -31,6 +31,7 @@ use ir::DefId;
 
 pub use document::Error;
 pub use external::{LoadError, Loaded, Loader};
+pub use uri::resolve as resolve_uri;
 
 /// What the generated code looks like.
 #[derive(Debug, Clone)]

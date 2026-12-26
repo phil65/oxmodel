@@ -1,5 +1,6 @@
 //! The command line, as a library: the Python wheel has the same command.
 
+mod headers;
 mod load;
 
 use std::ffi::OsString;
@@ -10,6 +11,7 @@ use std::{error, fs};
 use clap::Parser;
 use oxmodel::Options;
 
+pub use headers::Fetch;
 pub use load::{generate, location};
 
 /// Generate Pydantic v2 models from an OpenAPI document or a JSON Schema.
@@ -39,6 +41,11 @@ struct Args {
     /// Fetch the URLs that the input or its files refer to
     #[arg(long)]
     fetch: bool,
+    /// Header for fetching (repeatable), only sent to the scheme, host and port of `--base`. In
+    /// double quotes, the shell puts variables in: `--header "Authorization: Bearer $TOKEN"`
+    // Checked later, as errors of the parser show the value.
+    #[arg(long = "header", value_name = "NAME: VALUE", requires = "fetch")]
+    headers: Vec<String>,
     /// File, folder or URL that references are relative to, instead of the input file
     #[arg(long, value_name = "PATH|URL")]
     base: Option<PathBuf>,
@@ -107,8 +114,20 @@ fn pair(text: &str) -> Result<(String, String), &'static str> {
 
 /// Run the command with its arguments (the program name first) and return the exit code.
 pub fn main_with(args: impl IntoIterator<Item = OsString>) -> u8 {
+    let args: Vec<OsString> = args.into_iter().collect();
+    let is_header = |arg: &OsString| arg.to_string_lossy().starts_with("--header");
+    let secret = args.iter().any(is_header);
     let args = match Args::try_parse_from(args) {
         Ok(args) => args,
+        // Without quotes, parts of a header are arguments of their own.
+        Err(error) if secret && error.use_stderr() => {
+            eprintln!(
+                "error: {} (not shown, as it may be part of a header: these need quotes, \
+                 `--header 'Name: value'`)",
+                error.kind()
+            );
+            return 2;
+        }
         Err(error) => {
             let _ = error.print();
             return u8::try_from(error.exit_code()).unwrap_or(2);
@@ -122,12 +141,27 @@ pub fn main_with(args: impl IntoIterator<Item = OsString>) -> u8 {
 
 fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
     let stdin = args.input == Path::new("-");
+    let fetch = if args.headers.is_empty() {
+        args.fetch.into()
+    } else {
+        let headers = args.headers.iter();
+        let headers = headers.map(|header| header.split_once(':').unwrap_or_default());
+        let base = args.base.as_ref().map(|base| base.to_string_lossy());
+        Fetch::with_headers(headers, base.as_deref())?
+    };
     let source = if stdin {
         let mut source = Vec::new();
         io::stdin().read_to_end(&mut source)?;
         source
     } else {
-        fs::read(&args.input).map_err(|e| format!("{}: {e}", args.input.display()))?
+        fs::read(&args.input).map_err(|e| {
+            // Without quotes, it may be the value of a header.
+            if args.headers.is_empty() {
+                format!("{}: {e}", args.input.display())
+            } else {
+                format!("the input file: {e}")
+            }
+        })?
     };
     let name = args.input.file_name().filter(|_| !stdin);
     let base = args.base.as_ref().or((!stdin).then_some(&args.input));
@@ -157,7 +191,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         source_name: name.map(|name| name.to_string_lossy().into_owned()),
         location: base.transpose()?,
     };
-    let generated = generate(&source, &options, args.fetch)?;
+    let generated = generate(&source, &options, fetch)?;
     if !args.quiet {
         for warning in &generated.warnings {
             eprintln!("warning: {warning}");

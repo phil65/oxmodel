@@ -215,9 +215,19 @@ components.
   `common.yaml#/components/schemas/Money`.
 - **URLs are not fetched**, unless you ask for it with `--fetch`: then all that the documents refer to, `http` and
   `https`, up to 64 MB and 30 seconds each. A document from the web can't refer to files.
+- **Headers** for fetching, such as a token, are only sent to the scheme, host and port of `--base`, which has to be a
+  URL then: not to others that a document refers to or a redirect leads to. They are in no output and no message.
 - Text, standard input and `dict`s have no place of their own. Say what they are relative to:
   `--base specs/openapi.yaml`, a folder, or a URL.
 - **What can't be read** is `Any`, with a warning that has the reason. `--strict` makes it an error.
+
+```console
+$ read -rs TOKEN    # type or paste it; or: TOKEN=$(pass show my-api)
+$ oxmodel openapi.yaml --fetch --base https://api.example.com/openapi.yaml --header "Authorization: Bearer $TOKEN"
+```
+
+The shell's history has `$TOKEN` then, not its value. Other users of the computer may still see the arguments of a
+running command; in Python, `headers={"Authorization": f"Bearer {os.environ['TOKEN']}"}` avoids that.
 
 ## JSON Schema
 
@@ -263,6 +273,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--operations` | `operations=True` | also generate the schemas written inline in request bodies and responses |
 | `--parameters` | `parameters=True` | also generate classes for the parameters of operations |
 | `--fetch` | `fetch=True` | fetch the URLs that are referred to |
+| `--header 'Name: value'` | `headers={...}` | send this when fetching, only to the host of `--base` |
 | `--base specs/` | `base=` | file, folder or URL that references are relative to, instead of the input file |
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
 | `--enum-classes` | `enum_classes=True` | `StrEnum`, `IntEnum` and `Enum` classes instead of `Literal`s with several values |
@@ -292,7 +303,7 @@ oxmodel is young and does one thing. If you need more,
 - No models for contents other than JSON and forms, for response headers and callbacks, nor for `in: querystring` of
   OpenAPI 3.2.
 - In OpenAPI documents, `$id` and `$anchor` are only used for references between files.
-- No authentication for `--fetch`, and only the certificates of the usual authorities.
+- `--fetch` only knows the certificates of the usual authorities.
 - JSON Schema: no draft 3, and no `$dynamicRef` / `$recursiveRef` (with a warning).
 - No GraphQL, Avro, Protobuf or example data.
 
