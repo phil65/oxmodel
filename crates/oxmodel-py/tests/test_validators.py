@@ -441,6 +441,43 @@ def test_formats_are_not_decided():
     model.validate_python("a@b.example")
 
 
+@pytest.mark.parametrize(
+    ("schema", "keyword", "valid", "invalid"),
+    [
+        ({"type": "number", "not": {"format": "int8"}}, "not", [1.5, 200], [1]),
+        ({"type": "integer", "not": {"format": "uint8"}}, "not", [-1, 256], [1]),
+        ({"not": {"format": "int64"}}, "not", [0.5, 2**63], [1, "x"]),
+        (
+            {"oneOf": [{"type": "integer", "format": "int8"}, {"type": "integer", "minimum": 0}]},
+            "oneOf",
+            [-5, 200],
+            [5],
+        ),
+    ],
+)
+def test_formats_of_integers(
+    schema: dict[str, Any], keyword: str, valid: list[Any], invalid: list[Any]
+):
+    """A fraction is no `int8`; whether 200 is one is as open as with other formats."""
+    generated = oxmodel.generate({"$schema": DRAFT, **schema}, class_name="Root", validators=True)
+    (warning,) = generated.warnings
+    assert warning.message.startswith(f'`{keyword}` is not checked for format "')
+    model = TypeAdapter(generated.load()["#"])
+    assert [value for value in valid if not accepts(model, value)] == []
+    assert [value for value in invalid if accepts(model, value)] == []
+
+
+def test_nullable_is_no_keyword_of_json_schema():
+    schema = {"type": "array", "contains": {"type": "string", "nullable": True}}
+    generated = oxmodel.generate({"$schema": DRAFT, **schema}, class_name="Root", validators=True)
+    assert [w.message for w in generated.warnings] == ["`contains` is not checked for `nullable`"]
+    model = TypeAdapter(generated.load()["#"])
+    assert accepts(model, [None])
+    assert not accepts(model, [1])
+    models = load({"A": schema}, "3.0.0", validators=True)
+    assert accepts(TypeAdapter(models.A), [None])
+
+
 def test_very_deep_payloads():
     """What nests too deeply for the tests is left to Pydantic."""
     schema = {"type": "array", "uniqueItems": True, "contains": {"not": {"type": "null"}}}

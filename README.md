@@ -158,12 +158,13 @@ class Pet(BaseModel):
 - **What can't be decided is not refused, and still a warning**: whether `format` is an assertion
   (`` `oneOf` is not checked for format "uri" ``: it only refuses what is wrong in any case), schemas in `not` or `oneOf` with
   keywords that are not supported, and documents with a `$schema` that oxmodel doesn't know.
-- What the types let through on purpose stays: `null` for optional properties, `"1"` for an integer.
+- What the types let through on purpose stays: `null` for optional properties, `"1"` and `true` for an integer. What
+  Pydantic makes of them is not checked again: `{"type": "integer", "not": {"const": 1}}` refuses `1`, but not `"1"`.
 - **Properties that only another member of a `oneOf` knows are unknown** if the checks leave one member, and unknown
   properties are ignored as everywhere.
 - `model_validate_json(..., strict=True)` doesn't work for dates, UUIDs, enum classes and the like inside a checked type
   or class: after a check, Pydantic reads the value like one from Python, where a string is no date.
-- **With `--enum-classes`**, a class with 1 among its values takes `true` for it, as `int` does. A named enum with a check of
+- **With `--enum-classes`**, an `IntEnum` with the value 1 takes `true` for it, as `int` does. A named enum with a check of
   its own is an alias for the class, which is then called `SizeEnum`. In Python, members are not plain JSON, see above.
 - **With own types** (`--type`, `--format-type`), what their values are is up to them: no check refuses one, and
   keywords that would have to know it are a warning. This is also so for `patternProperties` that match such a

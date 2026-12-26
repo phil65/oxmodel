@@ -389,10 +389,11 @@ impl<'a> Checker<'a> {
         for keyword in ["const", "enum"] {
             let values = values(schema, keyword);
             let typed = values.is_none_or(|values| {
-                // An enum class takes `true` for 1 as `int` does, and `"1"` as well.
+                // An `IntEnum` takes `true` for 1 as `int` does, and `"1"` as well.
                 let class = self.enum_classes && {
                     let values = values.iter().filter(|value| !value.is_null());
-                    has_class(&values.cloned().collect::<Vec<_>>())
+                    let values: Vec<Value> = values.cloned().collect();
+                    has_class(&values) && values.iter().all(Value::is_i64)
                 };
                 is_literal(values) && (class || !mixes_booleans(values)) && !is_object(schema)
             });
@@ -691,12 +692,27 @@ impl<'a> Checker<'a> {
             && (looks.is_some() || IN_PLACE.iter().any(has) || !self.knows(keyword))
     }
 
+    /// The own type for a value of a schema, also through references, `allOf` and unions.
+    fn leads_to_own_type(&self, schema: &Value, seen: &mut HashSet<*const Value>) -> Option<&str> {
+        if !seen.insert(schema) {
+            return None;
+        }
+        self.own_type(schema).or_else(|| {
+            let members = ["allOf", "anyOf", "oneOf"].map(|key| array(schema, key));
+            let mut next = self
+                .target(schema)
+                .into_iter()
+                .chain(members.into_iter().flatten());
+            next.find_map(|schema| self.leads_to_own_type(schema, seen))
+        })
+    }
+
     /// The own type of a property that `patternProperties` are about as well.
     fn own_property_with_pattern(&self, schema: &Value) -> Option<&str> {
         let map = |key: &str| schema.get(key).and_then(Value::as_object);
         let patterns = map("patternProperties")?;
         map("properties")?.iter().find_map(|(name, property)| {
-            let own = self.own_type(property)?;
+            let own = self.leads_to_own_type(property, &mut HashSet::new())?;
             let name = Value::from(name.as_str());
             let matches =
                 |pattern: &String| satisfies(&Constraint::Pattern(pattern.clone()), &name);
@@ -852,12 +868,16 @@ impl<'a> Checker<'a> {
             }
         }
         let test = Test::all(tests);
-        self.or_null(schema, test, side)
+        self.or_null(schema, test, side, notes)
     }
 
     /// Allow `null` for a schema that is `nullable`.
-    fn or_null(&self, schema: &Value, test: Test, side: Side) -> Test {
-        if is_nullable(schema) && (self.is_surely_nullable(schema) || side == Side::May) {
+    fn or_null(&self, schema: &Value, test: Test, side: Side, notes: &mut Notes) -> Test {
+        let sure = self.is_surely_nullable(schema);
+        if is_nullable(schema) && !sure {
+            notes.open.insert("`nullable`".into());
+        }
+        if is_nullable(schema) && (sure || side == Side::May) {
             Test::any(vec![Test::Type(vec!["null"]), test])
         } else {
             test
@@ -981,7 +1001,7 @@ impl<'a> Checker<'a> {
                     limit("string", Constraint::PythonPattern(pattern))
                 })
             }
-            "format" => self.format(format_of(schema), side, notes),
+            "format" => self.format(schema, side, notes),
             "uniqueItems" => {
                 if child("uniqueItems") == Some(&Value::Bool(true)) {
                     Test::Unique
@@ -1161,8 +1181,8 @@ impl<'a> Checker<'a> {
 
     /// Formats may be assertions or not: only a text in the usual spelling is of the format for
     /// sure.
-    fn format(&mut self, format: Option<&str>, side: Side, notes: &mut Notes) -> Test {
-        let Some(format) = format else {
+    fn format(&mut self, schema: &Value, side: Side, notes: &mut Notes) -> Test {
+        let Some(format) = format_of(schema) else {
             return Test::Anything;
         };
         let integers = match format {
@@ -1182,7 +1202,20 @@ impl<'a> Checker<'a> {
             }
             let limits = [("ge", min), ("le", max)];
             let limits = limits.map(|(name, n)| Test::Limit("number", Constraint::Number(name, n)));
-            return Test::all(limits.into());
+            notes.open.insert(format!("format {format:?}"));
+            let mut tests = limits.to_vec();
+            // Next to such a format, a fraction is none of its integers.
+            let types = schema.get("type").map(type_names);
+            if types.is_none_or(|types| types.contains(&"number")) {
+                let others = KINDS
+                    .iter()
+                    .filter(|kind| !matches!(**kind, "integer" | "number"));
+                tests.push(Test::any(vec![
+                    Test::Type(others.copied().collect()),
+                    Test::Whole,
+                ]));
+            }
+            return Test::all(tests);
         }
         let known = FORMATS.iter().find(|(name, ..)| *name == format);
         if side == Side::Must || known.is_some() {

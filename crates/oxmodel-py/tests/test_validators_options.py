@@ -133,6 +133,21 @@ def test_checked_enum_classes_next_to_types_that_take_their_values():
     assert not takes(models.When, "noon")
 
 
+def test_true_and_the_enum_class_for_1():
+    """An `IntEnum` takes what `int` takes, but an `Enum` doesn't take `true` instead of `1`."""
+    both = {"anyOf": [{"enum": [1, "1"]}, {"type": "string"}]}
+    model = adapter(both, enum_classes=True)
+    assert not accepts(model, True)
+    assert accepts(model, 1)
+    assert accepts(model, "1")
+    assert accepts(adapter({"enum": [1, 2]}, enum_classes=True), True)
+    # What a value is converted to is not checked again, as without a class.
+    for enum in ({"enum": [1, 2]}, {"type": "integer"}):
+        model = adapter({**enum, "not": {"const": 1}}, enum_classes=True)
+        assert not accepts(model, 1)
+        assert accepts(model, True)
+
+
 # ---- own types
 
 
@@ -189,6 +204,32 @@ def test_checks_leave_values_to_own_types():
     assert not takes(models["X"], {"all": []})
     money = Money(1)
     assert models["X"](photo=money, list=[money, money]).list_ == [money, money]
+
+
+@pytest.mark.parametrize(
+    "price",
+    [
+        ref("Money"),
+        ref("Alias"),
+        {"allOf": [ref("Money")], "description": "What it costs"},
+        {"anyOf": [{"type": "integer"}, ref("Alias")]},
+    ],
+)
+def test_own_types_behind_references_next_to_patterns(price: dict[str, Any]):
+    schemas = {
+        "Money": {"type": "string"},
+        "Alias": ref("Money"),
+        "Pet": {
+            "type": "object",
+            "properties": {"price": price},
+            "patternProperties": {"^p": {"type": "string", "maxLength": 2}},
+        },
+    }
+    generated = oxmodel.generate(document(schemas), types={"Money": OWN}, validators=True)
+    assert [(warning.location, warning.message) for warning in generated.warnings] == [
+        ("Pet", f"`patternProperties` is not checked: the type {OWN}")
+    ]
+    assert takes(generated.load()["Pet"], {"price": "long text"})
 
 
 @pytest.mark.parametrize("path", ["shop._check", "shop.Callable", "shop.Fraction"])
