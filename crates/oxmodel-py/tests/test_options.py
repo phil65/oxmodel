@@ -129,15 +129,32 @@ def test_enum_classes_in_parts_of_unions():
         assert found.x == "12:30"
 
 
+DATE = {"type": "string", "format": "date"}
+BOOLEAN = {"type": "boolean"}
+
+
 @pytest.mark.parametrize("union", ["oneOf", "anyOf"])
 @pytest.mark.parametrize(
-    ("converted", "value"), [({"type": "boolean"}, 0), ({"type": "integer"}, "1")]
+    ("converted", "kept", "value"),
+    [
+        (BOOLEAN, {}, 0),
+        ({"type": "integer"}, {}, "1"),
+        (DATE, {"type": "string"}, "2020-01-01"),
+        (DATE, {"const": "2020-01-01"}, "2020-01-01"),
+        (BOOLEAN, {"const": 0}, 0),
+        (BOOLEAN, ref("Level"), 1),
+        (BOOLEAN, {"type": "array", "items": {"enum": ["true", "x"]}}, ["true"]),
+    ],
 )
-def test_enum_classes_next_to_fields_that_convert(union: str, converted: Any, value: Any):
-    """`False` is no `0`: only the class with the enum is for the value."""
+def test_enum_classes_next_to_fields_that_convert(
+    union: str, converted: Any, kept: Any, value: Any
+):
+    """`False` is no `0`: the class with the enum has what the other one would change."""
+    if "items" in kept:
+        converted = {"type": "array", "items": converted}
     schemas = {
         "A": {"type": "object", "properties": {"b": {}, "a": converted}},
-        "B": {"type": "object", "properties": {"class": ref("Level"), "a": {}}},
+        "B": {"type": "object", "properties": {"class": ref("Level"), "a": kept}},
         "Level": {"enum": [1, 2]},
         "Either": {union: [ref("A"), ref("B")]},
     }

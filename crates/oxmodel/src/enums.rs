@@ -333,11 +333,12 @@ impl<'a> Rivals<'a> {
                 Atom::Bool => has(&[Atom::Any, Atom::Int, Atom::Float, Atom::Str]),
                 Atom::Int | Atom::Float => has(&[Atom::Any, Atom::Bool, Atom::Str]),
                 Atom::Str | Atom::None | Atom::Any => false,
-                _ => has(&[Atom::Any, Atom::Int, Atom::Float]),
+                // Formats: a text may look like one.
+                _ => has(&[Atom::Any, Atom::Int, Atom::Float, Atom::Str]),
             })
     }
 
-    /// The simple types in a type, without those in classes.
+    /// The simple types in a type, also those of constants, without those in classes.
     fn atoms(&self, ty: &Ty) -> HashSet<Atom> {
         let mut atoms = HashSet::new();
         let mut seen = HashSet::new();
@@ -345,9 +346,12 @@ impl<'a> Rivals<'a> {
         while let Some(ty) = open.pop() {
             ty.walk(&mut |ty| match ty {
                 Ty::Atom(atom) => _ = atoms.insert(*atom),
-                Ty::Named(id) if seen.insert(*id) => {
-                    if let Body::Alias(target) = &self.module.def(*id).body {
-                        open.push(target);
+                Ty::Literal(values) => atoms.extend(values.iter().map(atom_of)),
+                Ty::Named(id) | Ty::Members(id) if seen.insert(*id) => {
+                    match &self.module.def(*id).body {
+                        Body::Alias(target) => open.push(target),
+                        Body::Enum(class) => atoms.extend(class.values.iter().map(atom_of)),
+                        Body::Class(_) => {}
                     }
                 }
                 _ => {}
@@ -442,6 +446,17 @@ pub fn settle_tags(module: &mut Module) {
         if let Body::Class(class) = &mut module.defs[id.0].body {
             class.fields[index].ty = Ty::Members(tag);
         }
+    }
+}
+
+/// The type of a constant.
+fn atom_of(value: &Value) -> Atom {
+    match value {
+        Value::Null => Atom::None,
+        Value::Bool(_) => Atom::Bool,
+        Value::Number(number) if number.is_f64() => Atom::Float,
+        Value::Number(_) => Atom::Int,
+        _ => Atom::Str,
     }
 }
 
