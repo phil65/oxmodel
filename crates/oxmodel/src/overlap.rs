@@ -90,7 +90,7 @@ impl Object<'_> {
 impl<'a> Overlaps<'a> {
     fn object(&self, ty: &'a Ty) -> Option<Object<'a>> {
         match ty {
-            Ty::Named(id) => {
+            Ty::Named(id) if self.module.def(*id).class().is_some() => {
                 let mut fields = IndexMap::new();
                 for field in self.module.lineage(*id).flat_map(|class| &class.fields) {
                     fields.entry(field.wire.as_str()).or_insert(field);
@@ -131,12 +131,17 @@ impl<'a> Overlaps<'a> {
     }
 
     fn members_meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
+        let anything = |ty: &Ty| matches!(ty, Ty::Atom(Atom::Any) | Ty::Own(_, None));
+        if anything(a) || anything(b) {
+            return true;
+        }
+        match (self.module.constants(a), self.module.constants(b)) {
+            (Some(a), Some(b)) => return a.iter().any(|value| b.contains(value)),
+            (Some(values), None) => return values.iter().any(|value| kind_of(value) == kind(b)),
+            (None, Some(values)) => return values.iter().any(|value| kind_of(value) == kind(a)),
+            (None, None) => {}
+        }
         match (a, b) {
-            (Ty::Atom(Atom::Any), _) | (_, Ty::Atom(Atom::Any)) => true,
-            (Ty::Literal(a), Ty::Literal(b)) => a.iter().any(|value| b.contains(value)),
-            (Ty::Literal(values), ty) | (ty, Ty::Literal(values)) => {
-                values.iter().any(|value| kind_of(value) == kind(ty))
-            }
             _ if kind(a) == Kind::Object && kind(b) == Kind::Object => {
                 let key = places(a, b);
                 if let Some(known) = self.meeting.get(&key) {
@@ -213,7 +218,10 @@ impl<'a> Overlaps<'a> {
                     !self::same(&field.ty, &same.ty)
                         && [&field.ty, &same.ty].iter().any(|ty| {
                             let mut classes = false;
-                            ty.walk(&mut |ty| classes |= matches!(ty, Ty::Named(_)));
+                            ty.walk(&mut |ty| {
+                                classes |= matches!(ty, Ty::Named(_))
+                                    && self.module.enum_class(ty).is_none();
+                            });
                             classes
                         })
                 })
@@ -265,7 +273,7 @@ fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
     while let Some(ty) = stack.pop() {
         match ty {
             Ty::Named(id) => match &module.def(*id).body {
-                Body::Class(_) => out.push(ty),
+                Body::Class(_) | Body::Enum(_) => out.push(ty),
                 Body::Alias(target) if seen.insert(id) => stack.push(target),
                 Body::Alias(_) => {}
             },
@@ -312,7 +320,7 @@ fn kind_of(value: &Value) -> Kind {
     }
 }
 
-/// The kind of what [`alternatives`] gives, except literals and `Any`.
+/// The kind of what [`alternatives`] gives, except literals, enum classes and `Any`.
 fn kind(ty: &Ty) -> Kind {
     match ty {
         Ty::Atom(Atom::None) => Kind::Null,

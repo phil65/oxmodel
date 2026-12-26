@@ -300,13 +300,13 @@ const fn helper(
     }
 }
 
-/// Names the code of the helpers imports, which no class can have then.
-pub const IMPORTED: &[&str] = &[
-    "BeforeValidator",
-    "Callable",
-    "Fraction",
-    "ValidationInfo",
-    "model_validator",
+/// Names the code of the helpers imports, with their modules: no class can have them then.
+pub const IMPORTED: &[(&str, &str)] = &[
+    ("pydantic", "BeforeValidator"),
+    ("collections.abc", "Callable"),
+    ("fractions", "Fraction"),
+    ("pydantic", "ValidationInfo"),
+    ("pydantic", "model_validator"),
 ];
 
 /// Python functions, in the order they are written in. All statements fit in a line of 88

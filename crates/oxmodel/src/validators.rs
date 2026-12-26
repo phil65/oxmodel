@@ -14,9 +14,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use indexmap::IndexMap;
 use serde_json::{Map, Number, Value};
 
+use crate::Options;
 use crate::document::{Document, normalize_ref};
+use crate::enums::has_class;
 use crate::external::SIBLINGS;
-use crate::finalize::python_pattern;
+use crate::finalize::{python_pattern, satisfies};
 use crate::ir::Constraint;
 use crate::lower::{array, bounds, is_null, is_object, items, length, reference};
 use crate::merge::{is_valid, type_names};
@@ -189,6 +191,10 @@ pub struct Checker<'a> {
     has_nullable: bool,
     pub checks: Checks,
     nodes: HashMap<*const Value, Node>,
+    /// Paths of the own types that stand for schemas, or for those with a format.
+    replaced: HashMap<*const Value, String>,
+    own_formats: &'a [(String, String)],
+    enum_classes: bool,
     /// Whether the tests of a schema and all it leads to are exact.
     exact: HashMap<*const Value, bool>,
     /// Schemas that lead to themselves for the same value.
@@ -199,7 +205,7 @@ pub struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    pub fn new(document: &'a Document) -> Self {
+    pub fn new(document: &'a Document, options: &'a Options) -> Self {
         let is_30 = |root: &Value| {
             let version = root.get("openapi").map(ToString::to_string);
             root.get("swagger").is_some()
@@ -215,12 +221,38 @@ impl<'a> Checker<'a> {
             has_nullable: is_30(document.root()),
             checks: Checks::default(),
             nodes: HashMap::new(),
+            replaced: HashMap::new(),
+            own_formats: &options.format_types,
+            enum_classes: options.enum_classes,
             exact: HashMap::new(),
             circular: HashSet::new(),
             by_schema: HashMap::new(),
             formats: HashMap::new(),
             names: HashSet::new(),
         }
+    }
+
+    /// Leave some schemas to an own type.
+    pub fn replace(&mut self, schemas: impl Iterator<Item = *const Value>, path: &str) {
+        self.replaced
+            .extend(schemas.map(|schema| (schema, path.into())));
+    }
+
+    /// The own type that is used instead of a schema: what it accepts is not known.
+    fn own_type(&self, schema: &Value) -> Option<&str> {
+        if let Some(path) = self.replaced.get(&std::ptr::from_ref(schema)) {
+            return Some(path);
+        }
+        let format = schema
+            .get("format")
+            .filter(|_| !self.own_formats.is_empty())?;
+        let (_, path) = self.own_formats.iter().find(|(name, _)| format == name)?;
+        let types = schema.get("type").map(type_names)?;
+        let formatted = types
+            .iter()
+            .any(|name| matches!(*name, "string" | "integer" | "number"));
+        let listed = ["const", "enum"].iter().find_map(|key| values(schema, key));
+        (formatted && !listed.is_some_and(is_literal)).then_some(path)
     }
 
     /// Whether a keyword means something in all drafts the documents are written in.
@@ -357,7 +389,12 @@ impl<'a> Checker<'a> {
         for keyword in ["const", "enum"] {
             let values = values(schema, keyword);
             let typed = values.is_none_or(|values| {
-                is_literal(values) && !mixes_booleans(values) && !is_object(schema)
+                // An enum class takes `true` for 1 as `int` does, and `"1"` as well.
+                let class = self.enum_classes && {
+                    let values = values.iter().filter(|value| !value.is_null());
+                    has_class(&values.cloned().collect::<Vec<_>>())
+                };
+                is_literal(values) && (class || !mixes_booleans(values)) && !is_object(schema)
             });
             if !typed {
                 add(self, keyword, &mut |this, notes| {
@@ -472,6 +509,9 @@ impl<'a> Checker<'a> {
     fn has_no_type(&self, schema: &Value, depth: usize) -> bool {
         if schema.is_boolean() {
             return true;
+        }
+        if self.own_type(schema).is_some() {
+            return false;
         }
         let has = |key: &str| schema.get(key).is_some();
         let listed = ["const", "enum"].iter().find_map(|key| values(schema, key));
@@ -602,6 +642,7 @@ impl<'a> Checker<'a> {
             return false;
         }
         if !schema.is_object()
+            || self.own_type(schema).is_some()
             || self.circular.contains(&std::ptr::from_ref(schema))
             || (reference(schema).is_some() && self.target(schema).is_none())
             || (is_nullable(schema) && !self.is_surely_nullable(schema))
@@ -648,6 +689,19 @@ impl<'a> Checker<'a> {
         others.is_none()
             && schema.get(keyword).is_some_and(|v| v != &Value::Bool(true))
             && (looks.is_some() || IN_PLACE.iter().any(has) || !self.knows(keyword))
+    }
+
+    /// The own type of a property that `patternProperties` are about as well.
+    fn own_property_with_pattern(&self, schema: &Value) -> Option<&str> {
+        let map = |key: &str| schema.get(key).and_then(Value::as_object);
+        let patterns = map("patternProperties")?;
+        map("properties")?.iter().find_map(|(name, property)| {
+            let own = self.own_type(property)?;
+            let name = Value::from(name.as_str());
+            let matches =
+                |pattern: &String| satisfies(&Constraint::Pattern(pattern.clone()), &name);
+            patterns.keys().any(matches).then_some(own)
+        })
     }
 
     /// What is open about a group of keywords, apart from the schemas in it.
@@ -704,6 +758,9 @@ impl<'a> Checker<'a> {
                 let mut patterns = patterns.into_iter().flat_map(Map::keys);
                 if let Some(bad) = patterns.find(|pattern| python_pattern(pattern).is_none()) {
                     return unknown(format!("pattern {bad:?}"));
+                }
+                if let Some(own) = self.own_property_with_pattern(schema) {
+                    return unknown(format!("the type {own}"));
                 }
                 self.leaves_unevaluated(schema, "unevaluatedProperties")
                     .then_some(Doubt::Sides)
@@ -769,12 +826,19 @@ impl<'a> Checker<'a> {
             Value::Object(_) => {}
             _ => return Self::unsure(side, "something that is no schema", notes),
         }
+        if let Some(own) = self.own_type(schema) {
+            return Self::unsure(side, format!("the type {own}"), notes);
+        }
         let mut tests = Vec::new();
         if let Some(target) = reference(schema) {
             tests.push(if self.circular.contains(&std::ptr::from_ref(schema)) {
                 Self::unsure(side, "a schema that refers to itself", notes)
             } else {
                 match self.target(schema) {
+                    // Not a function that only says that it doesn't know.
+                    Some(schema) if self.own_type(schema).is_some() => {
+                        self.test(schema, side, notes)
+                    }
                     Some(schema) => self.call(schema, target, side),
                     None => Self::unsure(side, self.document.problem(target), notes),
                 }

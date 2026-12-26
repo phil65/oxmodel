@@ -43,12 +43,13 @@ impl Sorter<'_> {
         let mut used = Vec::new();
         let mut collect = |ty: &Ty| {
             ty.walk(&mut |ty| {
-                if let Ty::Named(id) = ty {
+                if let Ty::Named(id) | Ty::Members(id) = ty {
                     used.push(*id);
                 }
             });
         };
         match &module.def(id).body {
+            Body::Enum(_) => {}
             Body::Alias(ty) => collect(ty),
             Body::Class(class) => {
                 class.fields.iter().for_each(|field| collect(&field.ty));

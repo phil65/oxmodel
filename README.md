@@ -66,7 +66,7 @@ class Pet(BaseModel):
   discriminated, whether the document declares it or not. If a value can match several members of an `anyOf`, and
   each knows properties that the others don't, these classes have `extra="allow"`: Pydantic picks one of them, and
   the rest of the value stays in its `model_extra`.
-- **Enums are `Literal`s.**
+- **Enums are `Literal`s**, or [classes](#enum-classes) if you want.
 - **Names** that Python or Pydantic can't use (`_links`, `+1`, `class`, `schema`, or `Config: Config`) get an
   alias, which is also used for serialization. `Pet(links=...)` works too, except in classes that allow
   additional properties: there, `links` would be another property.
@@ -159,10 +159,107 @@ class Pet(BaseModel):
   (`` `oneOf` is not checked for format "uri" ``: it only refuses what is wrong in any case), schemas in `not` or `oneOf` with
   keywords that are not supported, and documents with a `$schema` that oxmodel doesn't know.
 - What the types let through on purpose stays: `null` for optional properties, `"1"` for an integer.
-- `model_validate_json(..., strict=True)` doesn't work for dates, UUIDs and the like inside a checked type or class:
-  after a check, Pydantic reads the value like one from Python, where a string is no date.
+- **Properties that only another member of a `oneOf` knows are unknown** if the checks leave one member, and unknown
+  properties are ignored as everywhere.
+- `model_validate_json(..., strict=True)` doesn't work for dates, UUIDs, enum classes and the like inside a checked type
+  or class: after a check, Pydantic reads the value like one from Python, where a string is no date.
+- **With `--enum-classes`**, a class with 1 among its values takes `true` for it, as `int` does. A named enum with a check of
+  its own is an alias for the class, which is then called `SizeEnum`. In Python, members are not plain JSON, see above.
+- **With own types** (`--type`, `--format-type`), what their values are is up to them: no check refuses one, and
+  keywords that would have to know it are a warning. This is also so for `patternProperties` that match such a
+  property. Names of own types can't start with `_`, or be one that the checks import (`Callable`) from another
+  module.
 - Members of a `oneOf` that can't match together (other types, another constant) need no check. The others are written down
   a second time as tests: GitHub's module gets 39 % more lines, that of Stripe 0.3 %.
+
+## Enum classes
+
+With `--enum-classes`, enums with several values are classes: `StrEnum` for strings, `IntEnum` for integers, and
+`Enum` for both together. Enums written inline are called like inline objects (`PetKind`).
+
+```python
+class PetKind(StrEnum):
+    CAT = "cat"
+    LIGHT_BROWN_DOG = "light-brown-dog"
+
+
+class Pet(BaseModel):
+    kind: PetKind = PetKind.CAT
+```
+
+- **The members** are called like `x-enum-varnames` or `x-enumNames` say, else after the values, in capitals: `+1` is
+  `PLUS_1`, `2fa` is `VALUE_2FA`, and an empty text is `EMPTY`.
+- **Some enums stay a `Literal`**: those of a single value, those with booleans (for Python, `True` is the same as `1`),
+  and those with integers beyond 64 bits.
+- **Discriminators are written as `Literal[PetKind.CAT, PetKind.LIGHT_BROWN_DOG]`**: Pydantic doesn't take the class
+  itself for a field that tells the members of a union apart. The values are members of the class all the same.
+- **So are enums in a union with types that could take their values**: for `PetTime | dt.time`, Pydantic would turn an
+  enum value `12:30` into the time `12:30:00`. This goes for `list[PetTime] | list[dt.time]` and classes with such
+  fields, too. An `Enum` of strings and integers is a `Literal` of its values there.
+
+## Own types and names
+
+```console
+$ oxmodel openapi.yaml --name simple-user=User --type Money=shop.Money --type Pet.photo=pathlib.Path \
+    --format-type date-time=datetime.datetime
+```
+
+```python
+oxmodel.generate(
+    Path("openapi.yaml"),
+    names={"simple-user": "User"},
+    types={"Money": "shop.Money", "Pet.photo": "pathlib.Path"},
+    format_types={"date-time": "datetime.datetime"},
+)
+```
+
+- **`--name`** gives the class or alias of a schema another name, and with it the inline classes in it. If another schema
+  is called like this already, that one gets a number.
+- **`--type`** imports a type instead of generating the schema, which then isn't in `generated.names`, or uses it for
+  one property. This goes for all classes that take over the property, too. A class that `allOf` makes from a schema
+  with an own type has its fields, but doesn't derive from the type.
+- **`--format-type`** is for the `format` of strings, integers and numbers, known ones and others. Of a schema with
+  several types, `uuid` is only about the strings and `int64` about the numbers. It works with `--no-formats`, too: then
+  all others are `str`.
+- **The keys are those of `generated.names`** (`Pet`, `#/paths/~1pets/get/parameters/query`, `common.yaml#/$defs/Money`),
+  for properties with a dot and their name. A key that doesn't exist is an error, a format that no schema has is a
+  warning.
+- **The type has to be one that Pydantic can validate.** What it accepts is up to it, and so are limits next to the
+  format (with a warning) and whether defaults are valid. Only `| None` still comes from the schema.
+- Two types with the same name, or with one that the generated code needs itself (`Field`), have to be imported from a
+  module of yours that calls them something else.
+
+## Only some schemas or paths
+
+```console
+$ oxmodel openapi.yaml --only Pet --only Order
+$ oxmodel openapi.yaml --operations --parameters --only-path /pets --only-path '/pets/*'
+```
+
+- **`--only`** takes the keys of `generated.names` and generates these schemas with all they use.
+- **`--only-path`** goes with `--operations` or `--parameters`: it generates the bodies and responses, or the parameters,
+  of these paths with all they use. `*` stands for any text, also with a `/` in it.
+- With both, all that one of them selects is generated.
+- **Names don't depend on the selection**: everything is read, and what isn't wanted is left out at the end. So
+  `pet` stays `Pet2` if there is a `Pet` as well.
+- There are only warnings about what is generated. A key or path that doesn't exist is an error.
+
+## Titles, examples and extensions
+
+With `--schema-extras`, `title`, `examples` (`example`) and the `x-` extensions of the schemas are in the models, and so
+in the JSON Schema that Pydantic makes from them:
+
+```python
+class Pet(BaseModel):
+    model_config = ConfigDict(title="A pet", json_schema_extra={"x-table": "pets"})
+
+    name: str = Field(title="Name", examples=["Rex"], json_schema_extra={"x-order": 1})
+```
+
+- `deprecated` of whole schemas is there as well. Using them gives no warning, unlike deprecated properties.
+- Enum classes have no place for it. Properties of such a type still have their own.
+- `--parameters` takes the examples and extensions of the parameters, too.
+- With `--merge-classes`, inline objects that differ in this stay two classes.
 
 ## Several files
 
@@ -180,9 +277,19 @@ components.
   `common.yaml#/components/schemas/Money`.
 - **URLs are not fetched**, unless you ask for it with `--fetch`: then all that the documents refer to, `http` and
   `https`, up to 64 MB and 30 seconds each. A document from the web can't refer to files.
+- **Headers** for fetching, such as a token, are only sent to the scheme, host and port of `--base`, which has to be a
+  URL then: not to others that a document refers to or a redirect leads to. They are in no output and no message.
 - Text, standard input and `dict`s have no place of their own. Say what they are relative to:
   `--base specs/openapi.yaml`, a folder, or a URL.
 - **What can't be read** is `Any`, with a warning that has the reason. `--strict` makes it an error.
+
+```console
+$ read -rs TOKEN    # type or paste it; or: TOKEN=$(pass show my-api)
+$ oxmodel openapi.yaml --fetch --base https://api.example.com/openapi.yaml --header "Authorization: Bearer $TOKEN"
+```
+
+The shell's history has `$TOKEN` then, not its value. Other users of the computer may still see the arguments of a
+running command; in Python, `headers={"Authorization": f"Bearer {os.environ['TOKEN']}"}` avoids that.
 
 ## JSON Schema
 
@@ -229,8 +336,16 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--operations` | `operations=True` | also generate the schemas written inline in request bodies and responses |
 | `--parameters` | `parameters=True` | also generate classes for the parameters of operations |
 | `--fetch` | `fetch=True` | fetch the URLs that are referred to |
+| `--header 'Name: value'` | `headers={...}` | send this when fetching, only to the host of `--base` |
 | `--base specs/` | `base=` | file, folder or URL that references are relative to, instead of the input file |
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
+| `--enum-classes` | `enum_classes=True` | `StrEnum`, `IntEnum` and `Enum` classes instead of `Literal`s with several values |
+| `--name simple-user=User` | `names={...}` | names for the classes of schemas |
+| `--type Money=shop.Money` | `types={...}` | types to import instead of generating a schema, or for a property (`Pet.photo`) |
+| `--format-type date-time=datetime.datetime` | `format_types={...}` | types to import for formats |
+| `--only Pet` | `only=[...]` | only these schemas and those they use |
+| `--only-path '/pets*'` | `only_paths=[...]` | only the operations and parameters of these paths, and what they use |
+| `--schema-extras` | `schema_extras=True` | `title`, `examples` and `x-` extensions in the models |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |
@@ -253,7 +368,7 @@ oxmodel is young and does one thing. If you need more,
 - No models for contents other than JSON and forms, for response headers and callbacks, nor for `in: querystring` of
   OpenAPI 3.2.
 - In OpenAPI documents, `$id` and `$anchor` are only used for references between files.
-- No authentication for `--fetch`, and only the certificates of the usual authorities.
+- `--fetch` only knows the certificates of the usual authorities.
 - JSON Schema: no draft 3, and no `$dynamicRef` / `$recursiveRef` (with a warning).
 - No GraphQL, Avro, Protobuf or example data.
 
@@ -261,8 +376,8 @@ oxmodel is young and does one thing. If you need more,
 
 - Only Pydantic v2 `BaseModel`: no dataclasses, `TypedDict` or `msgspec`.
 - One module; schema names with dots (`billing.alert`) don't become packages.
-- No `Enum` classes, no templates, no hooks for own types or names.
-- `title`, `examples`, `readOnly` / `writeOnly` and `x-*` extensions are not in the models.
+- No templates.
+- `readOnly` and `writeOnly` are not in the models.
 
 **Validation: where the models accept more than the schema**
 

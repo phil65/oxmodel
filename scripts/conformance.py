@@ -629,6 +629,8 @@ def main() -> None:
     parser.add_argument("--parameters", action="store_true")
     parser.add_argument("--merge-classes", action="store_true")
     parser.add_argument("--validators", action="store_true")
+    parser.add_argument("--enum-classes", action="store_true")
+    parser.add_argument("--schema-extras", action="store_true")
     parser.add_argument(
         "--levels", type=int, default=99, help="skip deeper payloads (jsonschema can be slow)"
     )
@@ -639,6 +641,8 @@ def main() -> None:
     }
     options["merge_classes"] = args.merge_classes
     options["validators"] = args.validators
+    options["enum_classes"] = args.enum_classes
+    options["schema_extras"] = args.schema_extras
     bad = check(args.document, args.seconds, args.seed, args.show, **options)
     sys.exit(1 if bad else 0)
 

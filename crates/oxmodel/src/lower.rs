@@ -11,12 +11,23 @@ use serde_json::{Map, Value};
 use typed_arena::Arena;
 
 use crate::document::{Document, Named, document_name, is_inside_schema, normalize_ref, unescape};
+use crate::enums::{self, given_names, has_class};
 use crate::external::SIBLINGS;
-use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
+use crate::extras::Extras;
+use crate::ir::{
+    Atom, Body, Class, Constraint, Def, DefId, Default, EnumClass, Extra, Field, Module, Ty,
+};
 use crate::merge::{count, is_valid, merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
+use crate::operations::{PATHS, has_path, schemas_of_paths};
+use crate::select::{Selection, matches};
 use crate::validators::{self, CheckId, Checker, Checks, is_nullable};
 use crate::{Error, Options, Warning};
+
+mod own;
+
+use own::Own;
+pub use own::class_of_path;
 
 /// Unions next to other keywords are multiplied out up to this many combinations.
 const MAX_COMBINATIONS: usize = 64;
@@ -126,23 +137,28 @@ pub fn lower<'a>(
         arena,
         options,
         names: TypeNames::new(base.transpose()?),
+        own: Own::new(options)?,
+        selection: Selection::new(options)?,
         slots: Vec::new(),
         by_ref: HashMap::new(),
         memo: HashMap::new(),
+        enums: HashMap::new(),
         bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
         any_of: Vec::new(),
+        heard: Vec::new(),
+        elsewhere: HashSet::new(),
         reported: HashSet::new(),
         path: Vec::new(),
         depth: 0,
-        checker: (options.validators && foreign.is_none()).then(|| Checker::new(document)),
+        checker: (options.validators && foreign.is_none()).then(|| Checker::new(document, options)),
         given: Vec::new(),
         wholes: HashMap::new(),
     };
     if options.validators {
         validators::IMPORTED
             .iter()
-            .for_each(|name| lowerer.names.reserve(name));
+            .for_each(|(_, name)| lowerer.names.reserve(name));
         if let Some(name) = foreign {
             lowerer.warnings.insert(Warning {
                 location: "$schema".into(),
@@ -150,7 +166,15 @@ pub fn lower<'a>(
             });
         }
     }
+    if options.enum_classes {
+        for base in enums::BASES {
+            lowerer.names.reserve(base);
+        }
+    }
+    lowerer.reserve_names()?;
     let names = lowerer.register()?;
+    lowerer.apply_own(&names)?;
+    let roots = lowerer.roots(&names)?;
     let mut next = 0;
     // References to other places in the document add definitions while this runs.
     while next < lowerer.slots.len() {
@@ -158,12 +182,26 @@ pub fn lower<'a>(
         next += 1;
     }
     lowerer.report_unresolved();
+    lowerer.report_unused_formats();
 
+    let mut warnings: Vec<_> = lowerer.warnings.into_iter().map(|w| (w, vec![])).collect();
+    for (i, slot) in lowerer.slots.iter().enumerate() {
+        for warning in &slot.warned {
+            warnings[*warning].1.push(DefId(i));
+        }
+    }
+    let mut index = 0..warnings.len();
+    warnings.retain(|(_, ids)| {
+        let index = index.next().expect("one for each");
+        !ids.is_empty() || !lowerer.elsewhere.contains(&index)
+    });
     let defs = lowerer.slots.into_iter().map(|slot| slot.def).collect();
     Ok(Module {
         defs,
+        own_types: lowerer.own.paths,
         names,
-        warnings: lowerer.warnings.into_iter().collect(),
+        roots,
+        warnings,
         any_of: lowerer.any_of,
         checks: lowerer.checker.map_or_else(Checks::default, |c| c.checks),
     })
@@ -191,6 +229,8 @@ struct Slot<'a> {
     schema: Option<&'a Value>,
     state: State,
     def: Def,
+    /// Numbers of the warnings about it.
+    warned: Vec<usize>,
 }
 
 /// Something a value has to satisfy.
@@ -337,15 +377,25 @@ struct Lowerer<'a> {
     arena: &'a Arena<Value>,
     options: &'a Options,
     names: TypeNames,
+    own: Own<'a>,
+    /// `None`: everything.
+    selection: Option<Selection<'a>>,
     slots: Vec<Slot<'a>>,
     by_ref: HashMap<String, DefId>,
     /// Types of inline schemas, so that a property reached twice gives one class.
-    memo: HashMap<Vec<PartKey>, Ty>,
+    memo: HashMap<Vec<PartKey>, (Ty, Vec<usize>)>,
+    /// The enum classes of schemas, or of several for one property.
+    enums: HashMap<(Vec<*const Value>, Vec<Value>), DefId>,
     /// The references of schemas where they have siblings, as schemas of their own.
     bare_refs: HashMap<*const Value, &'a Value>,
     warnings: IndexSet<Warning>,
     /// The members of each `anyOf`.
     any_of: Vec<Vec<Ty>>,
+    /// Numbers of the warnings since something was begun, from outside in: a type from the `memo`
+    /// has them again wherever it is used.
+    heard: Vec<Vec<usize>>,
+    /// Numbers of the warnings about paths that are not selected.
+    elsewhere: HashSet<usize>,
     /// The references that lead nowhere and have a warning.
     reported: HashSet<usize>,
     path: Vec<String>,
@@ -355,7 +405,7 @@ struct Lowerer<'a> {
     /// Checks that the caller of `lower_parts` adds itself.
     given: Vec<CheckId>,
     /// The types of schemas whose class has more checks than its parts ask for.
-    wholes: HashMap<*const Value, Ty>,
+    wholes: HashMap<*const Value, (Ty, Vec<usize>)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -372,7 +422,12 @@ impl<'a> Lowerer<'a> {
             let found = crate::parameters::schemas(self.document, self.arena);
             parameters = found.schemas;
             same = found.same;
-            self.warnings.extend(found.warnings);
+            let selection = self.selection;
+            let warnings = found
+                .warnings
+                .into_iter()
+                .filter(|(path, _)| selection.is_none_or(|selection| selection.touches_path(path)));
+            self.warnings.extend(warnings.map(|(_, warning)| warning));
         }
         let mut schemas = match self.document.schemas() {
             Err(_)
@@ -405,6 +460,12 @@ impl<'a> Lowerer<'a> {
             // A name that was asked for goes first, others after those of the definitions.
             let name = self.options.class_name.as_deref();
             names.push(name.map(|name| self.names.take(name)));
+        }
+        // One with an own type needs no name, so another can have it.
+        for (named, name) in schemas.iter().zip(&mut names) {
+            if self.options.types.iter().any(|(key, _)| *key == named.key) {
+                *name = Some(TypeNames::candidate(&named.name));
+            }
         }
         // Schemas whose name is a class name already keep it, whatever the others are called.
         for exact in [true, false] {
@@ -441,8 +502,13 @@ impl<'a> Lowerer<'a> {
         // What operations only refer to is usually there already.
         for named in references {
             self.path = vec![TypeNames::candidate(&named.name)];
+            self.heard.push(Vec::new());
             reference(named.schema).map(|target| self.resolve(target));
             self.path.clear();
+            let heard = self.heard.pop().unwrap_or_default();
+            if self.selection.is_some_and(|s| !s.touches_place(&named.key)) {
+                self.elsewhere.extend(heard);
+            }
         }
         // Or the document is only a reference to one of its definitions.
         if self.document.is_schema
@@ -577,7 +643,10 @@ impl<'a> Lowerer<'a> {
     /// Warn about the references to other documents that no type is made from.
     fn report_unresolved(&mut self) {
         for (i, unresolved) in self.document.unresolved().iter().enumerate() {
-            if !self.reported.contains(&i) {
+            let wanted = self
+                .selection
+                .is_none_or(|s| s.touches_place(&unresolved.place));
+            if wanted && !self.reported.contains(&i) {
                 self.warnings.insert(Warning {
                     location: unresolved.place.clone(),
                     message: format!("{}: left out", unresolved.message()),
@@ -640,18 +709,47 @@ impl<'a> Lowerer<'a> {
         let def = Def {
             name,
             description,
+            extras: self.extras(schema),
             nullable: false,
+            replaced: false,
             body: Body::Alias(Ty::ANY),
         };
-        self.slots.push(Slot { schema, state, def });
+        self.slots.push(Slot {
+            schema,
+            state,
+            def,
+            warned: Vec::new(),
+        });
         DefId(self.slots.len() - 1)
     }
 
     fn warn(&mut self, message: impl Into<String>) {
-        self.warnings.insert(Warning {
+        let (index, _) = self.warnings.insert_full(Warning {
             location: self.path.concat(),
             message: message.into(),
         });
+        if let Some(heard) = self.heard.last_mut() {
+            heard.push(index);
+        }
+    }
+
+    /// The warnings since the last `push` to `heard`, which are also some of what is around it.
+    fn heard(&mut self) -> Vec<usize> {
+        let mut heard = self.heard.pop().unwrap_or_default();
+        heard.sort_unstable();
+        heard.dedup();
+        if let Some(outer) = self.heard.last_mut() {
+            outer.extend(&heard);
+        }
+        heard
+    }
+
+    fn extras<'v>(&self, schemas: impl IntoIterator<Item = &'v Value>) -> Extras {
+        if self.options.schema_extras {
+            Extras::new(schemas)
+        } else {
+            Extras::default()
+        }
     }
 
     fn description(&self, schema: &Value) -> Option<String> {
@@ -666,6 +764,43 @@ impl<'a> Lowerer<'a> {
             .chain(constant_descriptions(schema))
             .collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// The definitions that are selected.
+    fn roots(&self, ids: &[(String, DefId)]) -> Result<Option<Vec<DefId>>, Error> {
+        let Some(selection) = self.selection else {
+            return Ok(None);
+        };
+        let mut roots = Vec::new();
+        for key in selection.keys() {
+            let problem = "no schema has this key, see `Generated.names`";
+            let id = own::find(ids, key);
+            roots.push(id.ok_or_else(|| Error::Selection(key.clone(), problem))?);
+        }
+        for pattern in selection.paths() {
+            if !has_path(self.document, |path| matches(pattern, path)) {
+                return Err(Error::Selection(pattern.clone(), "no path is like this"));
+            }
+        }
+        if self.options.operations {
+            for named in schemas_of_paths(self.document, |path| selection.has_path(path)) {
+                let id = own::find(ids, &named.key).or_else(|| {
+                    let target = reference(named.schema).map(normalize_ref)?;
+                    self.by_ref.get(&target).copied()
+                });
+                roots.extend(id);
+            }
+        }
+        for (key, id) in ids {
+            let mut tokens = key.strip_prefix("#/").unwrap_or_default().split('/');
+            let kind = tokens.next().unwrap_or_default();
+            let path = tokens.next().filter(|_| PATHS.contains(&kind));
+            let is_parameters = tokens.nth(1) == Some("parameters") && tokens.count() == 1;
+            if is_parameters && path.is_some_and(|path| selection.has_path(&unescape(path))) {
+                roots.push(*id);
+            }
+        }
+        Ok(Some(roots))
     }
 
     // ---- references
@@ -705,18 +840,30 @@ impl<'a> Lowerer<'a> {
             return;
         };
         slot.state = State::Running;
+        if let Some(ty) = self.own_type(&[schema]) {
+            let slot = &mut self.slots[id.0];
+            slot.def.body = Body::Alias(ty);
+            slot.def.replaced = true;
+            slot.state = State::Done;
+            return;
+        }
+        let slot = &mut self.slots[id.0];
         let outer = std::mem::replace(&mut self.path, vec![slot.def.name.clone()]);
+        self.heard.push(Vec::new());
         let ty = self.lower(schema, &Target::Def(id));
+        let ty = self.enum_definition(ty, schema, id);
         let def = &mut self.slots[id.0].def;
         match ty {
             Ty::Named(own) if own == id => {
-                if def.class().is_none() {
+                if matches!(def.body, Body::Alias(_)) {
                     self.warn("refers only to itself: accepts anything");
                 }
             }
             Ty::Nullable(inner) if *inner == Ty::Named(id) => def.nullable = true,
             other => def.body = Body::Alias(other),
         }
+        let heard = self.heard.pop().unwrap_or_default();
+        self.slots[id.0].warned.extend(heard);
         self.slots[id.0].state = State::Done;
         self.path = outer;
     }
@@ -728,6 +875,7 @@ impl<'a> Lowerer<'a> {
             match &self.slots[id.0].def.body {
                 Body::Class(_) => return Some(id),
                 Body::Alias(ty) => id = ty.unchecked().named()?,
+                Body::Enum(_) => return None,
             }
         }
         None
@@ -938,14 +1086,19 @@ impl<'a> Lowerer<'a> {
 
     fn lower(&mut self, schema: &'a Value, target: &Target) -> Ty {
         let first = self.slots.len();
+        let heard;
         let ty = match schema {
             Value::Bool(true) => return Ty::ANY,
             Value::Object(_) => {
                 self.check_keywords(schema);
-                if let Some(known) = self.wholes.get(&std::ptr::from_ref(schema)) {
+                if let Some((known, warnings)) = self.wholes.get(&std::ptr::from_ref(schema)) {
+                    if let Some(heard) = self.heard.last_mut() {
+                        heard.extend(warnings);
+                    }
                     return known.clone();
                 }
-                if is_null(schema) {
+                self.heard.push(Vec::new());
+                let ty = if is_null(schema) {
                     Ty::Atom(Atom::None)
                 } else {
                     let mut parts = self.parts(schema);
@@ -953,7 +1106,9 @@ impl<'a> Lowerer<'a> {
                         parts = self.without_self(parts, *id);
                     }
                     self.lower_parts(parts, schema, target)
-                }
+                };
+                heard = self.heard();
+                ty
             }
             _ => {
                 if let Some(checker) = &mut self.checker
@@ -975,7 +1130,7 @@ impl<'a> Lowerer<'a> {
             return ty;
         }
         let ty = self.with_checks(ty, missing, first, target);
-        self.wholes.insert(schema, ty.clone());
+        self.wholes.insert(schema, (ty.clone(), heard));
         ty
     }
 
@@ -998,10 +1153,14 @@ impl<'a> Lowerer<'a> {
             return self.resolve(reference).map_or(Ty::ANY, Ty::Named);
         }
         let key: Vec<PartKey> = parts.iter().map(Part::key).collect();
-        if let Some(known) = self.memo.get(&key) {
+        if let Some((known, warnings)) = self.memo.get(&key) {
+            if let Some(heard) = self.heard.last_mut() {
+                heard.extend(warnings);
+            }
             return known.clone();
         }
         self.depth += 1;
+        self.heard.push(Vec::new());
         let ty = match parts[..] {
             [Part::Full(part)] => self.lower(part, target),
             [Part::Own(own)] if !is_object(own) => self.lower_simple(own, target),
@@ -1022,7 +1181,8 @@ impl<'a> Lowerer<'a> {
         self.depth -= 1;
         let missing = self.missing(&ty, &parts, &given, target);
         let ty = self.with_checks(ty, missing, first, target);
-        self.memo.insert(key, ty.clone());
+        let heard = self.heard();
+        self.memo.insert(key, (ty.clone(), heard));
         ty
     }
 
@@ -1432,6 +1592,7 @@ impl<'a> Lowerer<'a> {
             }
             ObjectPlan::Class { base, shape } => (base, shape),
         };
+        self.heard.push(Vec::new());
         let mut checks = self.unexpressed(&[] as &[&str], &shape.count);
         let class = Class {
             base: base.as_ref().map(|(id, _)| *id),
@@ -1447,12 +1608,13 @@ impl<'a> Lowerer<'a> {
                 let name = self.names.take(name);
                 let id = self.add_slot(None, name);
                 self.slots[id.0].def.description = self.description(whole);
+                self.slots[id.0].def.extras = self.extras([whole]);
                 id
             }
         };
         self.slots[id.0].def.body = Body::Class(class.clone());
         // Known before its fields, which may lead back here.
-        self.memo.insert(key.to_vec(), Ty::Named(id));
+        self.memo.insert(key.to_vec(), (Ty::Named(id), Vec::new()));
         let target = Target::Inline(self.slots[id.0].def.name.clone());
 
         let fields = shape.props.iter().map(|(name, own)| {
@@ -1492,6 +1654,8 @@ impl<'a> Lowerer<'a> {
             checks,
             ..class
         });
+        let heard = self.heard();
+        self.slots[id.0].warned.extend(heard);
         Ty::Named(id)
     }
 
@@ -1630,9 +1794,13 @@ impl<'a> Lowerer<'a> {
                 }
                 found.unwrap_or_default()
             }
-            Ty::Atom(_) | Ty::Literal(_) | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_) => {
-                HashSet::new()
-            }
+            Ty::Atom(_)
+            | Ty::Literal(_)
+            | Ty::Members(_)
+            | Ty::Own(..)
+            | Ty::List(_)
+            | Ty::Tuple(_)
+            | Ty::Dict(_) => HashSet::new(),
         }
     }
 
@@ -1675,7 +1843,7 @@ impl<'a> Lowerer<'a> {
                 };
                 class.checks.extend(checks);
                 // Others with the same parts need not have these checks.
-                self.memo.retain(|_, known| *known != ty);
+                self.memo.retain(|_, (known, _)| *known != ty);
                 ty
             }
             ty => ty.checked(checks),
@@ -1686,7 +1854,8 @@ impl<'a> Lowerer<'a> {
     fn lower_inner(&mut self, schema: &'a Value, target: &Target, name: &str, path: &str) -> Ty {
         self.path.push(path.into());
         let name = format!("{}{name}", self.target_name(target));
-        let ty = self.lower(schema, &Target::Inline(name));
+        let ty = self.lower(schema, &Target::Inline(name.clone()));
+        let ty = self.inline_enum(ty, &[schema], &name);
         self.path.pop();
         ty
     }
@@ -1706,7 +1875,9 @@ impl<'a> Lowerer<'a> {
             .filter(|s| !s.is_boolean())
             .map(|s| Part::Full(s))
             .collect();
-        let ty = self.lower_parts(parts, schemas[schemas.len() - 1], &Target::Inline(name));
+        let whole = schemas[schemas.len() - 1];
+        let ty = self.lower_parts(parts, whole, &Target::Inline(name.clone()));
+        let ty = self.inline_enum(ty, schemas, &name);
         self.path.pop();
         if schemas.iter().all(|s| allows_null(s)) {
             ty.nullable()
@@ -1724,7 +1895,10 @@ impl<'a> Lowerer<'a> {
     ) -> Field {
         let name = pascal_case(wire);
         let name = if name.is_empty() { "Field" } else { &name };
-        let ty = self.lower_all(schemas, target, name, &format!(".{wire}"));
+        let ty = match self.own_type(schemas) {
+            Some(ty) => ty,
+            None => self.lower_all(schemas, target, name, &format!(".{wire}")),
+        };
         // "Never set": the field can only be left out.
         let ty = match ty {
             Ty::Constrained(_, constraints) if !required && impossible(&constraints) => {
@@ -1748,7 +1922,97 @@ impl<'a> Lowerer<'a> {
                 .rev()
                 .find_map(|schema| self.description(schema)),
             deprecated: last("deprecated") == Some(&Value::Bool(true)),
+            extras: self.extras(schemas.iter().copied()),
         }
+    }
+
+    // ---- enum classes
+
+    /// Make a definition an enum class if it is one. Next to other types, the class gets a name
+    /// of its own.
+    fn enum_definition(&mut self, ty: Ty, schema: &'a Value, id: DefId) -> Ty {
+        let (null, inner) = match &ty {
+            Ty::Nullable(inner) => (true, &**inner),
+            ty => (false, ty),
+        };
+        let Ty::Literal(values) = inner else {
+            let name = format!("{}Enum", self.slots[id.0].def.name);
+            return self.inline_enum(ty, &[schema], &name);
+        };
+        let key = (vec![std::ptr::from_ref(schema)], values.clone());
+        if !self.options.enum_classes || !has_class(values) || self.enums.contains_key(&key) {
+            return self.inline_enum(ty, &[schema], "");
+        }
+        let class = EnumClass::new(values.clone(), &given_names(self.enum_schemas(&[schema])));
+        self.slots[id.0].def.body = Body::Enum(class);
+        self.enums.insert(key, id);
+        if null {
+            Ty::Named(id).nullable()
+        } else {
+            Ty::Named(id)
+        }
+    }
+
+    /// Replace the `Literal` in the type of some schemas by an enum class. The same schemas have
+    /// the same class.
+    fn inline_enum(&mut self, ty: Ty, schemas: &[&'a Value], name: &str) -> Ty {
+        match ty {
+            _ if !self.options.enum_classes => ty,
+            Ty::Nullable(inner) => self.inline_enum(*inner, schemas, name).nullable(),
+            Ty::Checked(inner, checks) => self.inline_enum(*inner, schemas, name).checked(checks),
+            Ty::Union(mut union) => {
+                let members = union.members.into_iter();
+                let members = members.map(|ty| self.inline_enum(ty, schemas, name));
+                union.members = members.collect();
+                Ty::Union(union)
+            }
+            Ty::Literal(values) if has_class(&values) => {
+                let pointers = schemas.iter().map(|schema| std::ptr::from_ref(*schema));
+                let key = (pointers.collect(), values);
+                if let Some(known) = self.enums.get(&key) {
+                    return Ty::Named(*known);
+                }
+                let schemas = self.enum_schemas(schemas);
+                // All values of an enum that is referred to: no class of its own.
+                let known = schemas.iter().find_map(|schema| {
+                    let id = *self.by_ref.get(&normalize_ref(reference(schema)?))?;
+                    let Body::Enum(class) = &self.slots[id.0].def.body else {
+                        return None;
+                    };
+                    let same = class.values.len() == key.1.len()
+                        && key.1.iter().all(|value| class.values.contains(value));
+                    same.then_some(id)
+                });
+                let id = known.unwrap_or_else(|| {
+                    let class = EnumClass::new(key.1.clone(), &given_names(schemas));
+                    let name = self.names.take(name);
+                    let id = self.add_slot(None, name);
+                    self.slots[id.0].def.body = Body::Enum(class);
+                    id
+                });
+                self.enums.insert(key, id);
+                Ty::Named(id)
+            }
+            ty => ty,
+        }
+    }
+
+    /// Some schemas and those that their values may come from.
+    fn enum_schemas(&self, schemas: &[&'a Value]) -> Vec<&'a Value> {
+        let mut found: Vec<&Value> = schemas.to_vec();
+        let mut next = 0;
+        while let Some(schema) = found.get(next).copied() {
+            let combined = ["allOf", "anyOf", "oneOf"].iter();
+            let combined = combined.flat_map(|key| array(schema, key));
+            let referred = reference(schema).and_then(|target| self.document.resolve(target));
+            for schema in combined.chain(referred) {
+                if !found.iter().any(|known| std::ptr::eq(*known, schema)) {
+                    found.push(schema);
+                }
+            }
+            next += 1;
+        }
+        found
     }
 
     // ---- everything else
@@ -1757,6 +2021,7 @@ impl<'a> Lowerer<'a> {
         let Some(map) = schema.as_object() else {
             return;
         };
+        self.check_replaced(schema);
         if let Some(checker) = &mut self.checker
             && (reference(schema).is_none() || checker.has_siblings(schema))
         {
@@ -1889,7 +2154,17 @@ impl<'a> Lowerer<'a> {
             let checks = checker.map(|checker| checker.without_type(schema, None));
             return Ty::ANY.checked(checks.unwrap_or_default());
         }
-        let types = types.iter().map(|name| match *name {
+        let own = self.format_type(schema, &types);
+        let types = types.iter().map(|name| match &own {
+            Some((own, formatted)) if formatted.contains(name) => own.clone(),
+            _ => self.lower_type(name, schema, target),
+        });
+        let types = types.collect();
+        Ty::union(types, None)
+    }
+
+    fn lower_type(&mut self, name: &str, schema: &'a Value, target: &Target) -> Ty {
+        match name {
             "string" => self.lower_string(schema),
             "integer" => {
                 let mut checks = Vec::new();
@@ -1937,9 +2212,7 @@ impl<'a> Lowerer<'a> {
                 self.warn(format!("unknown type {other:?}: accepts anything"));
                 Ty::ANY
             }
-        });
-        let types = types.collect();
-        Ty::union(types, None)
+        }
     }
 
     /// `None` if the values can't be a `Literal`; then the type around them is used.
@@ -1982,19 +2255,7 @@ impl<'a> Lowerer<'a> {
     fn lower_string(&mut self, schema: &Value) -> Ty {
         let format = schema.get("format").and_then(Value::as_str);
         let atom = match format {
-            Some(format) if self.options.formats => match format {
-                "date-time" => Atom::DateTime,
-                "date" => Atom::Date,
-                "time" => Atom::Time,
-                "uuid" | "uuid4" => Atom::Uuid,
-                "uri" | "url" => Atom::Url,
-                "ipv4" => Atom::Ipv4,
-                "ipv6" => Atom::Ipv6,
-                "byte" => Atom::Base64,
-                "binary" => Atom::Bytes,
-                "decimal" => Atom::Decimal,
-                _ => Atom::Str,
-            },
+            Some(format) if self.options.formats => format_atom(format).unwrap_or(Atom::Str),
             Some("binary") => Atom::Bytes,
             _ => Atom::Str,
         };
@@ -2219,6 +2480,23 @@ fn constant_descriptions(schema: &Value) -> Option<String> {
         lines.push(format!("- {}: {text}", values.join(", ")));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The type for the `format` of a string.
+fn format_atom(format: &str) -> Option<Atom> {
+    Some(match format {
+        "date-time" => Atom::DateTime,
+        "date" => Atom::Date,
+        "time" => Atom::Time,
+        "uuid" | "uuid4" => Atom::Uuid,
+        "uri" | "url" => Atom::Url,
+        "ipv4" => Atom::Ipv4,
+        "ipv6" => Atom::Ipv6,
+        "byte" => Atom::Base64,
+        "binary" => Atom::Bytes,
+        "decimal" => Atom::Decimal,
+        _ => return None,
+    })
 }
 
 /// Whether no length is left, as in `minLength: 1, maxLength: 0` for "never set".

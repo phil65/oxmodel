@@ -6,7 +6,9 @@
 
 mod document;
 mod emit;
+mod enums;
 mod external;
+mod extras;
 mod finalize;
 mod ir;
 mod json_schema;
@@ -20,14 +22,18 @@ mod overlap;
 mod parameters;
 mod pattern;
 mod python;
+mod select;
 mod unicode;
 mod uri;
 mod validators;
 
 use std::fmt;
 
+use ir::DefId;
+
 pub use document::Error;
 pub use external::{LoadError, Loaded, Loader};
+pub use uri::resolve as resolve_uri;
 
 /// What the generated code looks like.
 #[derive(Debug, Clone)]
@@ -43,10 +49,27 @@ pub struct Options {
     pub parameters: bool,
     /// Use one class for inline objects that are the same.
     pub merge_classes: bool,
+    /// Write `StrEnum`, `IntEnum` and `Enum` classes for enums with several values, instead of
+    /// `Literal`s.
+    pub enum_classes: bool,
+    /// Names for the classes and aliases of schemas, by the key they have in [`Generated::names`].
+    pub names: Vec<(String, String)>,
+    /// Dotted paths of types to use instead of schemas (`Pet`) or their properties (`Pet.tag`),
+    /// with the keys of [`Generated::names`].
+    pub types: Vec<(String, String)>,
+    /// Dotted paths of types for the `format` of texts and numbers.
+    pub format_types: Vec<(String, String)>,
+    /// Generate only the schemas with these keys of [`Generated::names`], and those they use.
+    pub only: Vec<String>,
+    /// Generate only the operations or parameters of these paths, and what they use. `*` stands
+    /// for any text.
+    pub only_paths: Vec<String>,
     /// Give required constants (`const`, an `enum` of one value) their value as default.
     pub constant_defaults: bool,
     /// Write descriptions as docstrings and `Field(description=...)`.
     pub descriptions: bool,
+    /// Write titles, examples and `x-` extensions as arguments of `Field` and `ConfigDict`.
+    pub schema_extras: bool,
     /// Rename all fields to `snake_case` (with an alias for the name in the document).
     pub snake_case: bool,
     /// The base class has `alias_generator=to_camel`: leave out the aliases that come from it.
@@ -80,8 +103,15 @@ impl Default for Options {
             operations: false,
             parameters: false,
             merge_classes: false,
+            enum_classes: false,
+            names: Vec::new(),
+            types: Vec::new(),
+            format_types: Vec::new(),
+            only: Vec::new(),
+            only_paths: Vec::new(),
             constant_defaults: false,
             descriptions: true,
+            schema_extras: false,
             snake_case: false,
             camel_aliases: false,
             alias_config: true,
@@ -118,7 +148,8 @@ pub struct Generated {
     pub types: Option<String>,
     /// Where the models accept more than the document says, in document order.
     pub warnings: Vec<Warning>,
-    /// The class or type alias of each named schema: (schema name, Python name). A JSON Schema
+    /// The class or type alias of each named schema: (schema name, Python name), but for those
+    /// with an own type. A JSON Schema
     /// itself has the name `#`, schemas of operations have their pointer, parameters that of the
     /// operation and their place (`#/paths/~1pets/get/parameters/query`). Those of other documents
     /// have the reference that leads to them from the input (`common.yaml#/$defs/Money`).
@@ -159,10 +190,19 @@ fn generate_from<'l>(
     let arena = typed_arena::Arena::new();
     let mut module = lower::lower(&document, &arena, options)?;
     finalize::finalize(&mut module, options);
-    let order = order::order(&module);
+    let mut order = order::order(&module);
     let base = options.base_class.as_deref();
     let base = base.and_then(|path| lower::split_path(path).ok());
     finalize::rename_builtins(&mut module, &order, base.map(|(_, name)| name));
+    let roots = module.roots.as_ref();
+    let used = roots.map(|roots| select::reachable(&module, roots));
+    let is_used = |id: &DefId| used.as_ref().is_none_or(|used| used.contains(id));
+    let defs = &module.defs;
+    let written = |id: &DefId| !defs[id.0].replaced && is_used(id);
+    order.retain(written);
+    module.names.retain(|(_, id)| written(id));
+    let about_used = |ids: &[DefId]| ids.is_empty() || ids.iter().any(is_used);
+    module.warnings.retain(|(_, ids)| about_used(ids));
     let (code, types) = emit::emit(&module, &order, options);
     let names = module.names.into_iter();
     let names = names
@@ -171,7 +211,7 @@ fn generate_from<'l>(
     Ok(Generated {
         code,
         types,
-        warnings: module.warnings,
+        warnings: module.warnings.into_iter().map(|(w, _)| w).collect(),
         names,
     })
 }

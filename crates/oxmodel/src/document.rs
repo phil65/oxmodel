@@ -35,6 +35,16 @@ pub enum Error {
     BaseClass(String),
     #[error("invalid types module {0:?}: expected a dotted path like `package.module`")]
     TypesModule(String),
+    #[error("invalid {option} {key:?} = {value:?}: {problem}")]
+    Own {
+        /// What it is: a name, a type, ...
+        option: &'static str,
+        key: String,
+        value: String,
+        problem: String,
+    },
+    #[error("can't select {0:?}: {1}")]
+    Selection(String, &'static str),
     #[error("a base class is needed to leave aliases or their settings to it")]
     NoBaseForAliases,
 }
