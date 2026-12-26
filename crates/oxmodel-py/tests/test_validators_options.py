@@ -148,6 +148,24 @@ def test_true_and_the_enum_class_for_1():
         assert accepts(model, True)
 
 
+def test_checked_enum_classes_next_to_fields_that_convert():
+    schemas = {
+        "A": {"type": "object", "properties": {"b": {}, "a": {"type": "boolean"}}},
+        "B": {"type": "object", "properties": {"class": ref("Level"), "a": {}}},
+        "Level": {"enum": [1, 2], "not": {"const": 1}},
+        "Either": {"oneOf": [ref("A"), ref("B")]},
+    }
+    models = load(schemas, enum_classes=True, validators=True)
+    data = {"b": "x", "class": 2, "a": 0}
+    for either in (
+        TypeAdapter(models.Either).validate_python(data),
+        TypeAdapter(models.Either).validate_json(json.dumps(data)),
+    ):
+        assert isinstance(either, models.B)
+        assert either.class_ is models.LevelEnum.VALUE_2
+    assert not takes(models.Level, 1)
+
+
 # ---- own types
 
 

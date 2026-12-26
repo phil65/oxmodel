@@ -165,6 +165,23 @@ def test_enum_classes_next_to_fields_that_convert(
     assert found.a == value
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_aliases_of_enum_classes_next_to_fields_that_convert(nested: bool):
+    kind = {"type": "array", "items": ref("Alias")} if nested else ref("Alias")
+    schemas = {
+        "A": {"type": "object", "properties": {"b": {}, "a": BOOLEAN}},
+        "B": {"type": "object", "properties": {"class": kind, "a": {}}},
+        "Alias": ref("Level"),
+        "Level": {"enum": [1, 2]},
+        "Either": {"oneOf": [ref("A"), ref("B")]},
+    }
+    models = load(schemas, enum_classes=True)
+    data = {"b": "x", "class": [2] if nested else 2, "a": 0}
+    found = TypeAdapter(models.Either).validate_python(data)
+    assert isinstance(found, models.B)
+    assert found.class_ == data["class"]
+
+
 def test_names_of_enum_classes_behind_aliases():
     """A field called like the class must not hide it."""
     models = load(

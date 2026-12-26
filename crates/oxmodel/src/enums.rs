@@ -360,15 +360,22 @@ impl<'a> Rivals<'a> {
         atoms
     }
 
-    /// Write the members of all enum classes in a type.
+    /// Write the members of all enum classes in a type, and in the aliases it uses.
     fn find_enums(&mut self, place: Place, ty: &Ty) {
-        ty.walk(&mut |ty| {
-            if let Ty::Named(id) = ty
-                && let Body::Enum(_) = &self.module.def(*id).body
-            {
-                self.found.insert((place, *id));
-            }
-        });
+        let module = self.module;
+        let mut seen = HashSet::new();
+        let mut open = vec![(place, ty)];
+        while let Some((place, ty)) = open.pop() {
+            ty.walk(&mut |ty| {
+                if let Ty::Named(id) = ty {
+                    match &module.def(*id).body {
+                        Body::Enum(_) => _ = self.found.insert((place, *id)),
+                        Body::Alias(target) if seen.insert(*id) => open.push(((*id, 0), target)),
+                        Body::Alias(_) | Body::Class(_) => {}
+                    }
+                }
+            });
+        }
     }
 
     /// The fields of a class by property, inherited ones included, and the type of other
