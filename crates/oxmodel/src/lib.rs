@@ -155,6 +155,9 @@ fn generate_from<'l>(
     let mut module = lower::lower(&document, &arena, options)?;
     finalize::finalize(&mut module, options);
     let order = order::order(&module);
+    let base = options.base_class.as_deref();
+    let base = base.and_then(|path| lower::split_path(path).ok());
+    finalize::rename_builtins(&mut module, &order, base.map(|(_, name)| name));
     let (code, types) = emit::emit(&module, &order, options);
     let names = module.names.into_iter();
     let names = names

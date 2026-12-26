@@ -1,5 +1,6 @@
 //! The typed representation between schemas and Python code.
 
+use indexmap::IndexSet;
 use serde_json::{Number, Value};
 
 use crate::Warning;
@@ -66,7 +67,7 @@ impl Atom {
 }
 
 /// A keyword argument of `Field` that restricts a type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Constraint {
     Number(&'static str, Number),
     Length(&'static str, u64),
@@ -75,7 +76,7 @@ pub enum Constraint {
     PythonPattern(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     Atom(Atom),
     /// Strings, integers and booleans only.
@@ -90,7 +91,7 @@ pub enum Ty {
     Union(Union),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Union {
     pub members: Vec<Ty>,
     /// Name of the tag property the document gives.
@@ -127,28 +128,18 @@ impl Ty {
 
     /// The union of some types: flat, without duplicates, and with `None` outside.
     pub fn union(types: Vec<Self>, tag: Option<String>) -> Self {
-        let mut members: Vec<Self> = Vec::new();
+        let mut members: IndexSet<Self> = IndexSet::new();
+        // One `Literal` for all values, at the place of the first.
+        let mut literal: Option<(usize, IndexSet<Value>)> = None;
         let mut null = false;
         let mut add = |ty: Self| match ty {
-            Self::Literal(values) => {
-                // One `Literal` for all values, at the place of the first.
-                let known = members.iter_mut().find_map(|m| match m {
-                    Self::Literal(known) => Some(known),
-                    _ => None,
-                });
-                match known {
-                    Some(known) => {
-                        for value in values {
-                            if !known.contains(&value) {
-                                known.push(value);
-                            }
-                        }
-                    }
-                    None => members.push(Self::Literal(values)),
-                }
+            Self::Literal(new) => {
+                let (_, values) = literal.get_or_insert_with(|| (members.len(), IndexSet::new()));
+                values.extend(new);
             }
-            ty if members.contains(&ty) => {}
-            ty => members.push(ty),
+            ty => {
+                members.insert(ty);
+            }
         };
         for ty in types {
             let ty = match ty {
@@ -169,6 +160,10 @@ impl Ty {
                 }
                 other => add(other),
             }
+        }
+        let mut members: Vec<Self> = members.into_iter().collect();
+        if let Some((place, values)) = literal {
+            members.insert(place, Self::Literal(values.into_iter().collect()));
         }
         let ty = match members.len() {
             0 => return Self::Atom(if null { Atom::None } else { Atom::Any }),

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import json
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeAliasType, overload
 
 from oxmodel._oxmodel import OxmodelError, __version__
@@ -23,6 +26,8 @@ __all__ = ["Generated", "OxmodelError", "Warning", "__version__", "generate", "l
 
 # No schema gets a name with an underscore in front.
 _BASE_MODULE, _BASE = "oxmodel_given", "_OxmodelBase"
+
+_loaded = itertools.count(1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,9 +73,17 @@ class Generated:
         """Run the code; `given` are names it has without importing them."""
         from pydantic import BaseModel
 
-        namespace: dict[str, Any] = {"__name__": "oxmodel.loaded", **given}
-        exec(compile(self.code, "<oxmodel>", "exec"), namespace)
-        # Pydantic looks for names in the module of a class, and there is none.
+        module = ModuleType(f"oxmodel.loaded{next(_loaded)}")
+        namespace: dict[str, Any] = module.__dict__
+        namespace.update(given)
+        # Pydantic looks for names in the module of a class, and then in the builtins: without a
+        # module, a class `Warning` would be the wrong one.
+        sys.modules[module.__name__] = module
+        try:
+            exec(compile(self.code, "<oxmodel>", "exec"), namespace)
+        finally:
+            del sys.modules[module.__name__]
+        # Those in circles still wait for the names that came later.
         for value in list(namespace.values()):
             if (
                 isinstance(value, type)

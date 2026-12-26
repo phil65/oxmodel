@@ -323,6 +323,32 @@ def test_defaults_are_validated():
     assert models.A().tags == ["a"]
 
 
+def test_classes_named_like_builtins():
+    schemas = {
+        "Exception": {"type": "object", "properties": {"report": ref("Report")}},
+        "Report": {"type": "object", "properties": {"error": ref("Exception")}},
+        "Warning": {"type": "object", "properties": {"text": {"type": "string"}}},
+        "Log": {"type": "object", "properties": {"warning": ref("Warning")}},
+    }
+    names = oxmodel.generate(document(schemas)).names
+    assert names == {name: name for name in schemas} | {"Exception": "ExceptionModel"}
+    module = load(schemas)
+    for types in (
+        oxmodel.generate(document(schemas)).load(),
+        {name: getattr(module, names[name]) for name in schemas},
+    ):
+        data = {"error": {"report": {}}}
+        assert types["Report"].model_validate(data).model_dump(exclude_unset=True) == data
+        assert types["Log"](warning={"text": "a"}).warning.text == "a"
+
+
+@pytest.mark.filterwarnings("error")
+def test_fields_named_like_attributes_of_classes():
+    models = load({"A": {"properties": {name: {"type": "string"} for name in ("mro", "register")}}})
+    data = {"mro": "a", "register": "b"}
+    assert models.A.model_validate(data).model_dump() == data
+
+
 def test_look_around_patterns():
     models = load(
         {
@@ -598,6 +624,13 @@ def test_load():
         (r"^[a[b]$", "a[b", "c]"),
         (r"^\<$", "<", ">"),
         (r"^(?!0)[+--/]$", "+,-/", ".0"),
+        # `\d`, `\w` and `\b` are about ASCII.
+        (r"^\d$", "5", "\u0663a"),
+        (r"^[\w-]$", "a_5-", "\xe9."),
+        (r"^\W$", "\xe9-", "a_5"),
+        (r"^[^\w.]$", "\xe9-", "a."),
+        (r"\B", "\xe9-", "a5"),
+        (r"^(?!x)[\D]\B$", "\u0663-", "xa5"),
         # Python can't compile these.
         (r"^(?!x)(a\1)$", "a", ""),
         (r"^(?!0)\N$", "N", ""),

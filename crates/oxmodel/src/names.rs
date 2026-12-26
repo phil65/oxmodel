@@ -31,8 +31,86 @@ const RESERVED_TYPES: &[&str] = &[
     "UUID",
 ];
 
-/// Attributes of `BaseModel` a field would hide, and `Config`, which Pydantic takes for the
-/// configuration.
+/// The builtins of Python 3.15 that a class can have the name of.
+const BUILTINS: &[&str] = &[
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "BaseExceptionGroup",
+    "BlockingIOError",
+    "BrokenPipeError",
+    "BufferError",
+    "BytesWarning",
+    "ChildProcessError",
+    "ConnectionAbortedError",
+    "ConnectionError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "DeprecationWarning",
+    "EOFError",
+    "Ellipsis",
+    "EncodingWarning",
+    "EnvironmentError",
+    "Exception",
+    "ExceptionGroup",
+    "FileExistsError",
+    "FileNotFoundError",
+    "FloatingPointError",
+    "FutureWarning",
+    "GeneratorExit",
+    "IOError",
+    "ImportCycleError",
+    "ImportError",
+    "ImportWarning",
+    "IndentationError",
+    "IndexError",
+    "InterruptedError",
+    "IsADirectoryError",
+    "KeyError",
+    "KeyboardInterrupt",
+    "LookupError",
+    "MemoryError",
+    "ModuleNotFoundError",
+    "NameError",
+    "NotADirectoryError",
+    "NotImplemented",
+    "NotImplementedError",
+    "OSError",
+    "OverflowError",
+    "PendingDeprecationWarning",
+    "PermissionError",
+    "ProcessLookupError",
+    "PythonFinalizationError",
+    "RecursionError",
+    "ReferenceError",
+    "ResourceWarning",
+    "RuntimeError",
+    "RuntimeWarning",
+    "StopAsyncIteration",
+    "StopIteration",
+    "SyntaxError",
+    "SyntaxWarning",
+    "SystemError",
+    "SystemExit",
+    "TabError",
+    "TimeoutError",
+    "TypeError",
+    "UnboundLocalError",
+    "UnicodeDecodeError",
+    "UnicodeEncodeError",
+    "UnicodeError",
+    "UnicodeTranslateError",
+    "UnicodeWarning",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "WindowsError",
+    "ZeroDivisionError",
+];
+
+/// Attributes of `BaseModel` and its metaclass a field would hide, and `Config`, which Pydantic
+/// takes for the configuration.
 const RESERVED_FIELDS: &[&str] = &[
     "Config",
     "construct",
@@ -56,9 +134,11 @@ const RESERVED_FIELDS: &[&str] = &[
     "model_validate",
     "model_validate_json",
     "model_validate_strings",
+    "mro",
     "parse_file",
     "parse_obj",
     "parse_raw",
+    "register",
     "schema",
     "schema_json",
     "update_forward_refs",
@@ -72,6 +152,10 @@ pub fn is_identifier(name: &str) -> bool {
 
 pub fn is_keyword(name: &str) -> bool {
     KEYWORDS.contains(&name)
+}
+
+pub fn is_builtin(name: &str) -> bool {
+    BUILTINS.binary_search(&name).is_ok()
 }
 
 /// The form in which Python knows an identifier: `µs` with the micro sign is the same name as with
@@ -193,6 +277,11 @@ impl TypeNames {
         }
     }
 
+    /// Don't give out a name that is in use elsewhere.
+    pub fn reserve(&mut self, name: &str) {
+        self.used.insert(name.into());
+    }
+
     pub fn is_free(&self, name: &str) -> bool {
         !self.used.contains(name)
     }
@@ -301,6 +390,8 @@ mod tests {
         assert_eq!(names.take("\u{ff26}ield"), "FieldModel2");
         assert_eq!(names.take("Sha1"), "Sha1");
         assert_eq!(names.take("Sha1"), "Sha1_2");
+        assert!(BUILTINS.is_sorted());
+        assert!(is_builtin("TimeoutError") && !is_builtin("Timeout"));
     }
 
     #[test]
@@ -316,6 +407,7 @@ mod tests {
             ("content-type", "content_type"),
             ("in", "in_"),
             ("schema", "schema_"),
+            ("register", "register_"),
             ("Config", "config"),
             ("model_config", "model_config_"),
             ("2fa", "field_2fa"),

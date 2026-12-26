@@ -1,5 +1,7 @@
 //! Combining scalar and array schemas that all have to hold (`allOf`).
 
+use std::collections::HashSet;
+
 use fancy_regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -175,11 +177,20 @@ fn common_multiple(a: &Value, b: &Value) -> Option<Value> {
 }
 
 /// Tells whether a value of `enum` or `const` satisfies the keywords next to it; `true` if in
-/// doubt. One function for all values: a pattern can take 80 ms to compile.
+/// doubt. One function for all values: a pattern can take 80 ms to compile, and an `enum` can have
+/// thousands of values.
 pub fn permits(schema: &Value) -> impl Fn(&Value) -> bool {
     let pattern = schema.get("pattern").and_then(Value::as_str);
     let pattern = pattern.and_then(compile);
-    move |value| fits(schema, pattern.as_ref(), value)
+    let listed = schema.get("enum").and_then(Value::as_array);
+    let known: HashSet<&Value> = listed.into_iter().flatten().collect();
+    move |value| {
+        let is_listed = || {
+            known.contains(value)
+                || listed.is_none_or(|listed| listed.iter().any(|other| same(other, value)))
+        };
+        fits(schema, pattern.as_ref(), value) && is_listed()
+    }
 }
 
 fn fits(schema: &Value, pattern: Option<&Regex>, value: &Value) -> bool {
@@ -225,8 +236,7 @@ fn fits(schema: &Value, pattern: Option<&Regex>, value: &Value) -> bool {
         }
         _ => true,
     };
-    let listed = schema.get("enum").and_then(Value::as_array);
-    fits_type && fits && listed.is_none_or(|listed| listed.iter().any(|other| same(other, value)))
+    fits_type && fits
 }
 
 /// `None` for a pattern that Rust may read in another way than ECMA-262. It does so for texts

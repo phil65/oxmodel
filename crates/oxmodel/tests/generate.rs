@@ -606,6 +606,49 @@ type D = Annotated[float, Field(multiple_of=0.01)]
 }
 
 #[test]
+fn classes_named_like_builtins() {
+    let reference = |name: &str| json!({"$ref": format!("#/components/schemas/{name}")});
+    let object = |name: &str, other: &str| json!({"properties": {name: reference(other)}});
+    check(
+        &body(&json!({
+            "Exception": object("report", "Report"),
+            "Report": object("error", "Exception"),
+            "Warning": object("cause", "Warning"),
+            "Log": object("warning", "Warning"),
+            "OSError": object("others", "Errors"),
+            "Errors": {"type": "array", "items": reference("OSError")},
+            "OSErrorModel": {"type": "string"},
+        })),
+        r"
+class Report(BaseModel):
+    error: ExceptionModel | None = None
+
+
+class ExceptionModel(BaseModel):
+    report: Report | None = None
+
+
+class Warning(BaseModel):
+    cause: Warning | None = None
+
+
+class Log(BaseModel):
+    warning: Warning | None = None
+
+
+type Errors = list[OSErrorModel2]
+
+
+class OSErrorModel2(BaseModel):
+    others: Errors | None = None
+
+
+type OSErrorModel = str
+",
+    );
+}
+
+#[test]
 fn patterns_and_their_engines() {
     let schemas = json!({
         "Slug": {"type": "string", "pattern": "^(?!-)[a-z-]+$"},
@@ -616,6 +659,8 @@ fn patterns_and_their_engines() {
         }},
         "B": {"type": "object", "properties": {"x": {"type": "string", "pattern": "^\\d+$"}}},
         "Set": {"type": "string", "pattern": "^[+--/]$"},
+        "Word": {"type": "string", "pattern": "\\ba\\b"},
+        "NoDigit": {"type": "string", "pattern": "^(?!.*\\d\\b)[\\W]+$"},
     });
     check(
         &body(&schemas),
@@ -630,10 +675,19 @@ class A(BaseModel):
 
 
 class B(BaseModel):
-    x: Annotated[str, Field(pattern="^\\d+$")] | None = None
+    x: Annotated[str, Field(pattern="^[0-9]+$")] | None = None
 
 
 type Set = Annotated[str, Field(pattern="^[+-\\-/]$")]
+
+type Word = Annotated[str, Field(pattern="(?-u:\\b)a(?-u:\\b)")]
+
+type NoDigit = Annotated[
+    str,
+    Field(
+        pattern=re.compile("^(?!.*[0-9](?a:\\b))[\\x00-/:-@\\[-\\^`{-\\U0010FFFF]+$")
+    ),
+]
 "#,
     );
     assert_eq!(
@@ -1555,7 +1609,7 @@ type Text = str
 
 type Direct = str | AwareDatetime
 
-type Pattern = Annotated[str, Field(pattern="^\\d+$")] | AwareDatetime
+type Pattern = Annotated[str, Field(pattern="^[0-9]+$")] | AwareDatetime
 
 type Aliased = Text | When
 
