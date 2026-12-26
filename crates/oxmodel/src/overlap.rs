@@ -3,6 +3,9 @@
 //! Pydantic picks one member of a union: the class with the most fields that are set. If another
 //! member has a property that this one doesn't, the class has to keep what it doesn't know.
 //! Members that no value matches together (another constant, another type) need nothing.
+//!
+//! If a member has any properties, one of them may be called like a field of another member is in
+//! Python: that member must not take it for the field.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -13,26 +16,32 @@ use crate::ir::{Atom, Body, DefId, Default, Extra, Field, Module, Ty};
 
 /// Let the classes keep unknown properties that would lose a part of some values otherwise.
 pub fn keep_properties(module: &mut Module) {
-    let unions = std::mem::take(&mut module.any_of);
+    let any_of = std::mem::take(&mut module.any_of);
+    let one_of = std::mem::take(&mut module.one_of);
     let mut overlaps = Overlaps {
         module,
         meeting: HashMap::new(),
         compared: HashSet::new(),
         waiting: Vec::new(),
         lossy: HashMap::new(),
+        only_aliases: HashMap::new(),
+        exclusive: false,
     };
-    for members in &unions {
-        for (i, a) in members.iter().enumerate() {
-            let others = members[i + 1..].iter();
-            others.for_each(|b| overlaps.compare(a, b, false));
-        }
-        while let Some((a, b, inside)) = overlaps.waiting.pop() {
-            overlaps.compare_members(a, b, inside);
-        }
-    }
-    for (id, properties) in overlaps.lossy {
+    overlaps.compare_all(&any_of);
+    let lossy = std::mem::take(&mut overlaps.lossy);
+    // A value matches one member of a `oneOf`, and loses nothing if that is taken.
+    overlaps.exclusive = true;
+    overlaps.compared.clear();
+    overlaps.compare_all(&one_of);
+    let only_aliases = overlaps.only_aliases;
+    for (id, properties) in lossy {
         if let Body::Class(class) = &mut module.defs[id.0].body {
             class.kept = Some(properties);
+        }
+    }
+    for (id, fields) in only_aliases {
+        if let Body::Class(class) = &mut module.defs[id.0].body {
+            class.only_aliases = fields;
         }
     }
 }
@@ -46,6 +55,10 @@ struct Overlaps<'a> {
     waiting: Vec<(&'a Ty, &'a Ty, bool)>,
     /// With the properties of the other members.
     lossy: HashMap<DefId, BTreeSet<String>>,
+    /// The classes that meet a member with any properties, and their fields.
+    only_aliases: HashMap<DefId, BTreeSet<String>>,
+    /// Whether the unions are `oneOf`s.
+    exclusive: bool,
 }
 
 /// What tells types apart that can lead back to themselves.
@@ -88,6 +101,18 @@ impl Object<'_> {
 }
 
 impl<'a> Overlaps<'a> {
+    fn compare_all(&mut self, unions: &'a [Vec<Ty>]) {
+        for members in unions {
+            for (i, a) in members.iter().enumerate() {
+                let others = members[i + 1..].iter();
+                others.for_each(|b| self.compare(a, b, false));
+            }
+            while let Some((a, b, inside)) = self.waiting.pop() {
+                self.compare_members(a, b, inside);
+            }
+        }
+    }
+
     fn object(&self, ty: &'a Ty) -> Option<Object<'a>> {
         match ty {
             Ty::Named(id) if self.module.def(*id).class().is_some() => {
@@ -227,8 +252,18 @@ impl<'a> Overlaps<'a> {
                 })
             });
         for (own, other) in [(&first, &second), (&second, &first)] {
-            let loses = matches!(other.others, Others::Kept(_))
-                || (other.has_more_than(own) && (unclear || own.has_more_than(other)));
+            let open = matches!(other.others, Others::Kept(_));
+            if open && let Some(id) = own.class {
+                // Without a required one, a value for the other member doesn't match this one, or
+                // not because of a name.
+                let fields = own
+                    .fields
+                    .iter()
+                    .filter(|(_, field)| !self.exclusive || field.default == Default::Required);
+                let wires = fields.map(|(wire, _)| (*wire).to_string());
+                self.only_aliases.entry(id).or_default().extend(wires);
+            }
+            let loses = open || (other.has_more_than(own) && (unclear || own.has_more_than(other)));
             if let Some(id) = own.class
                 && own.others != Others::Forbidden
                 && loses

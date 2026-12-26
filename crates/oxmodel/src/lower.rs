@@ -4,7 +4,7 @@
 //! Object parts become one class (with a base class if exactly one part refers to a class),
 //! unions next to other parts are distributed over them, and scalar parts are merged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value};
@@ -146,6 +146,7 @@ pub fn lower<'a>(
         bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
         any_of: Vec::new(),
+        one_of: Vec::new(),
         heard: Vec::new(),
         elsewhere: HashSet::new(),
         reported: HashSet::new(),
@@ -203,6 +204,7 @@ pub fn lower<'a>(
         roots,
         warnings,
         any_of: lowerer.any_of,
+        one_of: lowerer.one_of,
         checks: lowerer.checker.map_or_else(Checks::default, |c| c.checks),
     })
 }
@@ -394,6 +396,8 @@ struct Lowerer<'a> {
     warnings: IndexSet<Warning>,
     /// The members of each `anyOf`.
     any_of: Vec<Vec<Ty>>,
+    /// And of the other unions.
+    one_of: Vec<Vec<Ty>>,
     /// Numbers of the warnings since something was begun, from outside in: a type from the `memo`
     /// has them again wherever it is used.
     heard: Vec<Vec<usize>>,
@@ -1198,6 +1202,8 @@ impl<'a> Lowerer<'a> {
         let types: Vec<Ty> = types.collect();
         if any_of {
             self.any_of.push(types.clone());
+        } else {
+            self.one_of.push(types.clone());
         }
         Ty::union(types, tag)
     }
@@ -1368,6 +1374,8 @@ impl<'a> Lowerer<'a> {
         let types: Vec<Ty> = types.collect();
         if expanded.iter().any(|e| e.any_of) {
             self.any_of.push(types.clone());
+        } else {
+            self.one_of.push(types.clone());
         }
         let ty = Ty::union(types, tag(whole));
         let mut checks = Vec::new();
@@ -1597,6 +1605,7 @@ impl<'a> Lowerer<'a> {
             fields: Vec::new(),
             extra: Extra::Unspecified,
             kept: None,
+            only_aliases: BTreeSet::new(),
             checks: match &base {
                 Some((base, _)) => self.missing(&Ty::Named(*base), key.1.clone(), target),
                 None => key.1.clone(),

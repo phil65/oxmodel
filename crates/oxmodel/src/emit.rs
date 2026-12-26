@@ -404,6 +404,11 @@ impl<'a> Emitter<'a> {
             .find(|class| class.extra != Extra::Unspecified)
             .is_some_and(|class| matches!(class.extra, Extra::Allow | Extra::Typed(_)));
         // Where any property is allowed, one with the name of a field is still another one.
+        let open = open
+            || std::iter::once(class)
+                .chain(bases())
+                .flat_map(|class| &class.fields)
+                .any(|f| f.name != f.wire && class.only_aliases.contains(&f.wire));
         if aliased(class) && !open {
             config.push("validate_by_name=True");
         } else if open && bases().any(aliased) {

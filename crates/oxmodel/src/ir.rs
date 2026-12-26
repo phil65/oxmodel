@@ -318,6 +318,9 @@ pub struct Class {
     /// Properties of other members of an `anyOf` that a value may have too: the class keeps what
     /// it doesn't know, even if its schema says nothing about it. See `overlap`.
     pub kept: Option<BTreeSet<String>>,
+    /// Fields that only their alias may fill: in a union with a member that has any properties,
+    /// one called like the field is another property. See `overlap`.
+    pub only_aliases: BTreeSet<String>,
     /// Keywords for its properties as a whole; subclasses inherit them.
     pub checks: Vec<CheckId>,
     /// Required properties with a default, see [`crate::Options::constant_defaults`].
@@ -408,6 +411,7 @@ pub struct Module {
     pub warnings: Vec<(Warning, Vec<DefId>)>,
     /// The members of each `anyOf`, until `overlap` has looked at them.
     pub any_of: Vec<Vec<Ty>>,
+    pub one_of: Vec<Vec<Ty>>,
     pub checks: Checks,
 }
 

@@ -69,7 +69,7 @@ class Pet(BaseModel):
 - **Enums are `Literal`s**, or [classes](#enum-classes) if you want.
 - **Names** that Python or Pydantic can't use (`_links`, `+1`, `class`, `schema`, or `Config: Config`) get an
   alias, which is also used for serialization. `Pet(links=...)` works too, except in classes that allow
-  additional properties: there, `links` would be another property.
+  additional properties, or meet such an object in a union: there, `links` would be another property.
 - **Nothing is dropped silently.** What the models don't check is a warning; `--strict` makes it an error.
 
 ## Models without a file

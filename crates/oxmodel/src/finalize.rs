@@ -124,7 +124,8 @@ fn ids(module: &Module) -> impl Iterator<Item = DefId> + use<> {
 fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     let mut types = Vec::new();
     let mut map = |ty: &Ty| types.push(ty.clone().map(&mut |ty| f(module, ty)));
-    module.any_of.iter().flatten().for_each(&mut map);
+    let unions = module.any_of.iter().chain(&module.one_of);
+    unions.flatten().for_each(&mut map);
     for def in &module.defs {
         match &def.body {
             Body::Enum(_) => {}
@@ -140,7 +141,8 @@ fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     // In the same order.
     let mut types = types.into_iter();
     let mut set = |ty: &mut Ty| *ty = types.next().expect("one for each");
-    module.any_of.iter_mut().flatten().for_each(&mut set);
+    let unions = module.any_of.iter_mut().chain(&mut module.one_of);
+    unions.flatten().for_each(&mut set);
     for def in &mut module.defs {
         match &mut def.body {
             Body::Enum(_) => {}

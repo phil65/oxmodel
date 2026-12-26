@@ -323,6 +323,40 @@ def test_defaults_are_validated():
     assert models.A().tags == ["a"]
 
 
+@pytest.mark.parametrize("union", ["anyOf", "oneOf"])
+@pytest.mark.parametrize("inside", [False, True])
+@pytest.mark.parametrize("properties", [{}, {"b": {}}])
+def test_a_field_next_to_any_properties(union: str, inside: bool, properties: dict[str, Any]):
+    """`links` is a property of the other member, not `_links` without its alias."""
+    a = {"type": "object", "properties": {"_links": {"type": "string"}}, "required": ["_links"]}
+    schemas: dict[str, Any] = {
+        "A": a,
+        "Child": {"allOf": [ref("A"), {"type": "object", "properties": {"c": {}}}]},
+        "Open": {"type": "object", "properties": properties, "additionalProperties": True},
+    }
+    for name in ("A", "Child"):
+        members = [ref(name), ref("Open")]
+        if inside:
+            members = [{"type": "object", "properties": {"in": member}} for member in members]
+        schemas[f"{name}OrOpen"] = {union: members}
+    models = load(schemas)
+    for name in ("A", "Child"):
+        adapter = TypeAdapter(getattr(models, f"{name}OrOpen"))
+        for key in ("links", "_links"):
+            value = {"in": {key: "x"}} if inside else {key: "x"}
+            assert adapter.dump_python(adapter.validate_python(value), exclude_unset=True) == value
+
+
+def test_a_field_next_to_a_class_that_ignores_properties():
+    a = {"type": "object", "properties": {"_links": {"type": "string"}}, "required": ["_links"]}
+    schemas = {
+        "A": a,
+        "B": {"type": "object", "properties": {"b": {}}},
+        "Either": {"oneOf": [ref("A"), ref("B")]},
+    }
+    assert load(schemas).A(links="x").links == "x"
+
+
 def test_classes_named_like_builtins():
     schemas = {
         "Exception": {"type": "object", "properties": {"report": ref("Report")}},
