@@ -103,6 +103,10 @@ const GROUPS: &[&[&str]] = &[
 /// Tests of schemas in schemas stop here.
 const MAX_NESTING: usize = 48;
 
+/// And so do those that take two tests each, for both sides of what is open: every level doubles
+/// the code.
+const MAX_DOUBLED: usize = 4;
+
 /// Keywords that apply other schemas to the same value.
 const IN_PLACE: &[&str] = &[
     "$ref",
@@ -180,6 +184,12 @@ pub struct Node {
 struct Notes {
     open: BTreeSet<String>,
     depth: usize,
+    /// How many tests around are taken for both sides.
+    doubled: usize,
+    /// The function that the test is for.
+    function: Option<usize>,
+    /// Whether the test is the second one of a schema.
+    second: bool,
 }
 
 /// Makes checks from schemas.
@@ -200,6 +210,8 @@ pub struct Checker<'a> {
     /// Schemas that lead to themselves for the same value.
     circular: HashSet<*const Value>,
     by_schema: HashMap<(*const Value, Side), usize>,
+    /// The functions that one calls, and whether in the second test of a schema.
+    calls: HashMap<usize, Vec<(usize, bool)>>,
     formats: HashMap<&'static str, usize>,
     names: HashSet<String>,
 }
@@ -227,6 +239,7 @@ impl<'a> Checker<'a> {
             exact: HashMap::new(),
             circular: HashSet::new(),
             by_schema: HashMap::new(),
+            calls: HashMap::new(),
             formats: HashMap::new(),
             names: HashSet::new(),
         }
@@ -855,7 +868,7 @@ impl<'a> Checker<'a> {
                     Some(schema) if self.own_type(schema).is_some() => {
                         self.test(schema, side, notes)
                     }
-                    Some(schema) => self.call(schema, target, side),
+                    Some(schema) => self.call(schema, target, side, notes),
                     None => Self::unsure(side, self.document.problem(target), notes),
                 }
             });
@@ -869,6 +882,28 @@ impl<'a> Checker<'a> {
         }
         let test = Test::all(tests);
         self.or_null(schema, test, side, notes)
+    }
+
+    /// The tests of a schema for a side and for the other one. Exact ones are the same.
+    fn both(&mut self, schema: &'a Value, side: Side, notes: &mut Notes) -> (Test, Test) {
+        if self.is_exact(schema) {
+            let test = self.test(schema, side, notes);
+            return (test.clone(), test);
+        }
+        if notes.doubled >= MAX_DOUBLED {
+            let reason = "what is nested deeply";
+            return (
+                Self::unsure(side, reason, notes),
+                Self::unsure(side.flip(), reason, notes),
+            );
+        }
+        notes.doubled += 1;
+        let test = self.test(schema, side, notes);
+        let second = std::mem::replace(&mut notes.second, true);
+        let other = self.test(schema, side.flip(), notes);
+        notes.second = second;
+        notes.doubled -= 1;
+        (test, other)
     }
 
     /// Allow `null` for a schema that is `nullable`.
@@ -885,15 +920,24 @@ impl<'a> Checker<'a> {
     }
 
     /// The test for a schema that is referred to: a function.
-    fn call(&mut self, schema: &'a Value, target: &str, side: Side) -> Test {
+    fn call(&mut self, schema: &'a Value, target: &str, side: Side, notes: &mut Notes) -> Test {
         let side = if self.is_exact(schema) {
             Side::Exact
         } else {
             side
         };
         let key = (std::ptr::from_ref(schema), side);
-        if let Some(function) = self.by_schema.get(&key) {
-            return Test::Call(*function);
+        let known = self.by_schema.get(&key).copied();
+        let caller = notes.function.filter(|_| side != Side::Exact);
+        if let Some(function) = known {
+            if let Some(caller) = caller {
+                if self.doubles(caller, function, notes.second) {
+                    return Self::unsure(side, "a schema that refers to itself", notes);
+                }
+                let calls = self.calls.entry(caller).or_default();
+                calls.push((function, notes.second));
+            }
+            return Test::Call(function);
         }
         let prefix = match side {
             Side::Exact => "_is",
@@ -903,10 +947,40 @@ impl<'a> Checker<'a> {
         let name = TypeNames::candidate(&self.document.words(target));
         let function = self.function(format!("{prefix}_{name}"));
         self.by_schema.insert(key, function);
-        let mut own = Notes::default();
+        if let Some(caller) = caller {
+            let calls = self.calls.entry(caller).or_default();
+            calls.push((function, notes.second));
+        }
+        let mut own = Notes {
+            function: Some(function),
+            ..Notes::default()
+        };
         self.checks.functions[function].test = self.test(schema, side, &mut own);
         self.checks.functions[function].open = own.open;
         Test::Call(function)
+    }
+
+    /// Whether a function would lead back to itself by a second test with one more call. Every
+    /// level of a value would take twice as long then.
+    fn doubles(&self, caller: usize, function: usize, second: bool) -> bool {
+        let calls = |from: usize| self.calls.get(&from).into_iter().flatten().copied();
+        let reachable = |from: usize| {
+            let mut seen = HashSet::from([from]);
+            let mut stack = vec![from];
+            while let Some(next) = stack.pop() {
+                stack.extend(calls(next).map(|(to, _)| to).filter(|to| seen.insert(*to)));
+            }
+            seen
+        };
+        let behind = reachable(function);
+        if !behind.contains(&caller) {
+            return false;
+        }
+        let circle = |id: usize| behind.contains(&id) && reachable(id).contains(&caller);
+        second
+            || behind
+                .iter()
+                .any(|from| circle(*from) && calls(*from).any(|(to, second)| second && circle(to)))
     }
 
     fn function(&mut self, name: String) -> usize {
@@ -1045,12 +1119,23 @@ impl<'a> Checker<'a> {
             "anyOf" => Test::any(self.members(schema, "anyOf", side, notes)),
             "oneOf" if array(schema, "oneOf").is_empty() => Test::Anything,
             "oneOf" => {
-                let any = Test::any(self.members(schema, "oneOf", side, notes));
-                match self.only_one(schema, side, notes) {
-                    // All in one, if both parts look at the same members.
-                    Test::AtMostOne(tests) if any == Test::Any(tests.clone()) => Test::One(tests),
-                    only_one => Test::all(vec![any, only_one]),
+                let overlapping = self.overlapping(schema);
+                let (mut any, mut others) = (Vec::new(), Vec::new());
+                let mut same = true;
+                for (i, member) in array(schema, "oneOf").iter().enumerate() {
+                    if overlapping.contains(&i) {
+                        let (test, other) = self.both(member, side, notes);
+                        same &= test == other;
+                        any.push(test);
+                        others.push(other);
+                    } else {
+                        any.push(self.test(member, side, notes));
+                    }
                 }
+                if same && !others.is_empty() {
+                    return Test::One(any);
+                }
+                Test::all(vec![Test::any(any), Test::at_most_one(others)])
             }
             "not" => self.test(&schema["not"], side.flip(), notes).not(),
             "if" => self.condition(schema, side, notes),
@@ -1117,15 +1202,15 @@ impl<'a> Checker<'a> {
             limit.as_u64().or_else(|| limit.as_f64().map(whole))
         };
         let (min, max) = (limit("minContains").unwrap_or(1), limit("maxContains"));
-        let test = self.test(&schema["contains"], side, notes);
         let Some(max) = max else {
+            let test = self.test(&schema["contains"], side, notes);
             return if min == 0 {
                 Test::Anything
             } else {
                 Test::Contains(Box::new(test), min, None)
             };
         };
-        let other = self.test(&schema["contains"], side.flip(), notes);
+        let (test, other) = self.both(&schema["contains"], side, notes);
         if test == other {
             return Test::Contains(Box::new(test), min, Some(max));
         }
@@ -1144,8 +1229,7 @@ impl<'a> Checker<'a> {
             schema.map_or(Test::Anything, |schema| this.test(schema, side, notes))
         };
         let (then, other) = (branch(self, then), branch(self, other));
-        let yes = self.test(&schema["if"], side, notes);
-        let sure = self.test(&schema["if"], side.flip(), notes);
+        let (yes, sure) = self.both(&schema["if"], side, notes);
         if yes == sure {
             return match (then, other) {
                 (Test::Anything, Test::Anything) => Test::Anything,
@@ -1160,22 +1244,22 @@ impl<'a> Checker<'a> {
         ])
     }
 
-    /// `oneOf` without "at least one", for the members that don't exclude each other anyway.
-    fn only_one(&mut self, schema: &'a Value, side: Side, notes: &mut Notes) -> Test {
+    /// The members of a `oneOf` that don't exclude each other anyway.
+    fn overlapping(&self, schema: &'a Value) -> Vec<usize> {
         let members = array(schema, "oneOf");
         let facts: Vec<Facts> = members.iter().map(|m| self.facts(m, 0)).collect();
-        let overlaps = |i: usize| {
-            let mut others = facts.iter().enumerate().filter(|(j, _)| *j != i);
-            others.any(|(_, other)| !facts[i].excludes(other))
+        let overlaps = |i: &usize| {
+            let mut others = facts.iter().enumerate().filter(|(j, _)| j != i);
+            others.any(|(_, other)| !facts[*i].excludes(other))
         };
-        let overlapping: Vec<&Value> = members
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| overlaps(*i))
-            .map(|(_, member)| member)
-            .collect();
-        let tests = overlapping.into_iter();
-        let tests = tests.map(|member| self.test(member, side.flip(), notes));
+        (0..members.len()).filter(overlaps).collect()
+    }
+
+    /// `oneOf` without "at least one".
+    fn only_one(&mut self, schema: &'a Value, side: Side, notes: &mut Notes) -> Test {
+        let members = array(schema, "oneOf");
+        let overlapping = self.overlapping(schema).into_iter();
+        let tests = overlapping.map(|i| self.test(&members[i], side.flip(), notes));
         Test::at_most_one(tests.collect())
     }
 

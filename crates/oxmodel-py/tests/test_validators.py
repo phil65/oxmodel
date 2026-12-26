@@ -478,6 +478,39 @@ def test_nullable_is_no_keyword_of_json_schema():
     assert accepts(TypeAdapter(models.A), [None])
 
 
+@pytest.mark.parametrize("leaf", [{"type": "integer"}, {"type": "string", "format": "date"}])
+@pytest.mark.parametrize("keyword", ["if", "oneOf", "contains"])
+def test_tests_for_both_sides_that_nest(keyword: str, leaf: dict[str, Any]):
+    """These need a schema twice if it leaves something open: every level would double the code."""
+    schema = leaf
+    for _ in range(25):
+        schema = {
+            "if": {"if": schema, "then": {"type": ["integer", "string"]}},
+            "oneOf": {"oneOf": [schema, {"type": "number", "minimum": 0}]},
+            "contains": {"type": "array", "contains": schema, "maxContains": 1},
+        }[keyword]
+    generated = oxmodel.generate({"$schema": DRAFT, **schema}, class_name="Root", validators=True)
+    assert len(generated.code) < 1_000_000
+    TypeAdapter(generated.load()["#"])
+
+
+@pytest.mark.parametrize("list_", [{"type": "array", "items": ref("Expr")}, ref("List")])
+def test_values_that_nest_in_a_schema_that_leaves_something_open(list_: dict[str, Any]):
+    """The same for the time: 2 ** 40 tests would never end."""
+    on = {"type": "string", "format": "date"}
+    members = [
+        {"type": "object", "properties": {key: list_, "on": on}, "required": [key]}
+        for key in ("and", "or")
+    ]
+    schemas = {"Expr": {"oneOf": members}, "List": {"type": "array", "items": ref("Expr")}}
+    model = TypeAdapter(load(schemas, validators=True).Expr)
+    value: dict[str, Any] = {"and": []}
+    for _ in range(40):
+        value = {"and": [value]}
+    assert accepts(model, value)
+    assert not accepts(model, {"and": [], "or": []})
+
+
 def test_very_deep_payloads():
     """What nests too deeply for the tests is left to Pydantic."""
     schema = {"type": "array", "uniqueItems": True, "contains": {"not": {"type": "null"}}}

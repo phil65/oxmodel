@@ -158,6 +158,9 @@ class Pet(BaseModel):
 - **What can't be decided is not refused, and still a warning**: whether `format` is an assertion
   (`` `oneOf` is not checked for format "uri" ``: it only refuses what is wrong in any case), schemas in `not` or `oneOf` with
   keywords that are not supported, and documents with a `$schema` that oxmodel doesn't know.
+- **Schemas that leave something open** are tested twice inside of `if`, `contains` with `maxContains` and `oneOf`: once for
+  what may match, once for what surely does. Where these nest in each other or in themselves, the tests stop after some
+  levels, with a warning, so that neither the code nor the time grows without end.
 - What the types let through on purpose stays: `null` for optional properties, `"1"` and `true` for an integer. What
   Pydantic makes of them is not checked again: `{"type": "integer", "not": {"const": 1}}` refuses `1`, but not `"1"`.
 - **Properties that only another member of a `oneOf` knows are unknown** if the checks leave one member, and unknown
