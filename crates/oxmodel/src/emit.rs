@@ -204,6 +204,7 @@ impl<'a> Emitter<'a> {
     fn config(&self, class: &Class) -> Vec<Expr> {
         let mut config = Vec::new();
         match class.extra {
+            Extra::Unspecified if class.kept.is_some() => config.push("extra=\"allow\""),
             Extra::Unspecified => {}
             Extra::Allow | Extra::Typed(_) => config.push("extra=\"allow\""),
             Extra::Forbid => config.push("extra=\"forbid\""),
@@ -393,7 +394,7 @@ impl<'a> Emitter<'a> {
             Atom::Uuid => self.import("uuid", name),
             Atom::Ipv4 | Atom::Ipv6 => self.import("ipaddress", name),
             Atom::Url | Atom::DateTime | Atom::Base64 => self.import("pydantic", name),
-            Atom::Date | Atom::Time | Atom::Duration => {
+            Atom::Date | Atom::Time => {
                 self.modules.insert("datetime as dt");
             }
             Atom::None | Atom::Bool | Atom::Int | Atom::Float | Atom::Str | Atom::Bytes => {}

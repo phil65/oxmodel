@@ -1,0 +1,310 @@
+//! Values that match several members of an `anyOf`.
+//!
+//! Pydantic picks one member of a union: the class with the most fields that are set. If another
+//! member has a property that this one doesn't, the class has to keep what it doesn't know.
+//! Members that no value matches together (another constant, another type) need nothing.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use indexmap::IndexMap;
+use serde_json::Value;
+
+use crate::ir::{Atom, Body, DefId, Default, Extra, Field, Module, Ty};
+
+/// Let the classes keep unknown properties that would lose a part of some values otherwise.
+pub fn keep_properties(module: &mut Module) {
+    let unions = std::mem::take(&mut module.any_of);
+    let mut overlaps = Overlaps {
+        module,
+        meeting: HashMap::new(),
+        compared: HashSet::new(),
+        waiting: Vec::new(),
+        lossy: HashMap::new(),
+    };
+    for members in &unions {
+        for (i, a) in members.iter().enumerate() {
+            let others = members[i + 1..].iter();
+            others.for_each(|b| overlaps.compare(a, b, false));
+        }
+        while let Some((a, b, inside)) = overlaps.waiting.pop() {
+            overlaps.compare_members(a, b, inside);
+        }
+    }
+    for (id, properties) in overlaps.lossy {
+        if let Body::Class(class) = &mut module.defs[id.0].body {
+            class.kept = Some(properties);
+        }
+    }
+}
+
+struct Overlaps<'a> {
+    module: &'a Module,
+    /// Whether a value can match both types; `true` while that is being found out.
+    meeting: HashMap<(Place, Place), bool>,
+    compared: HashSet<(Place, Place, bool)>,
+    /// Types to compare, without aliases.
+    waiting: Vec<(&'a Ty, &'a Ty, bool)>,
+    /// With the properties of the other members.
+    lossy: HashMap<DefId, BTreeSet<String>>,
+}
+
+/// What tells types apart that can lead back to themselves.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Place {
+    Class(DefId),
+    Other(*const Ty),
+}
+
+fn places(a: &Ty, b: &Ty) -> (Place, Place) {
+    let place = |ty: &Ty| match ty {
+        Ty::Named(id) => Place::Class(*id),
+        ty => Place::Other(ty),
+    };
+    let (a, b) = (place(a), place(b));
+    (a.min(b), a.max(b))
+}
+
+/// What a class, a `dict` or `Any` knows of an object.
+struct Object<'a> {
+    class: Option<DefId>,
+    fields: IndexMap<&'a str, &'a Field>,
+    others: Others<'a>,
+}
+
+/// What happens to properties that are no fields.
+#[derive(Clone, Copy, PartialEq)]
+enum Others<'a> {
+    Ignored,
+    Forbidden,
+    Kept(Option<&'a Ty>),
+}
+
+impl Object<'_> {
+    /// Whether an object that matches both can have fields only `self` knows.
+    fn has_more_than(&self, other: &Self) -> bool {
+        other.others != Others::Forbidden
+            && self.fields.keys().any(|k| !other.fields.contains_key(k))
+    }
+}
+
+impl<'a> Overlaps<'a> {
+    fn object(&self, ty: &'a Ty) -> Option<Object<'a>> {
+        match ty {
+            Ty::Named(id) => {
+                let mut fields = IndexMap::new();
+                for field in self.module.lineage(*id).flat_map(|class| &class.fields) {
+                    fields.entry(field.wire.as_str()).or_insert(field);
+                }
+                let mut extras = self.module.lineage(*id).map(|class| &class.extra);
+                let others = match extras.find(|extra| **extra != Extra::Unspecified) {
+                    None | Some(Extra::Unspecified) => Others::Ignored,
+                    Some(Extra::Forbid) => Others::Forbidden,
+                    Some(Extra::Allow) => Others::Kept(None),
+                    Some(Extra::Typed(ty)) => Others::Kept(Some(ty)),
+                };
+                Some(Object {
+                    class: Some(*id),
+                    fields,
+                    others,
+                })
+            }
+            Ty::Dict(value) => Some(Object {
+                class: None,
+                fields: IndexMap::new(),
+                others: Others::Kept(Some(value)),
+            }),
+            Ty::Atom(Atom::Any) => Some(Object {
+                class: None,
+                fields: IndexMap::new(),
+                others: Others::Kept(Some(ty)),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether a value can match both types; `true` if in doubt.
+    fn meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
+        let others = alternatives(self.module, b);
+        alternatives(self.module, a)
+            .iter()
+            .any(|a| others.iter().any(|b| self.members_meet(a, b)))
+    }
+
+    fn members_meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
+        match (a, b) {
+            (Ty::Atom(Atom::Any), _) | (_, Ty::Atom(Atom::Any)) => true,
+            (Ty::Literal(a), Ty::Literal(b)) => a.iter().any(|value| b.contains(value)),
+            (Ty::Literal(values), ty) | (ty, Ty::Literal(values)) => {
+                values.iter().any(|value| kind_of(value) == kind(ty))
+            }
+            _ if kind(a) == Kind::Object && kind(b) == Kind::Object => {
+                let key = places(a, b);
+                if let Some(known) = self.meeting.get(&key) {
+                    return *known;
+                }
+                self.meeting.insert(key, true);
+                let meet = self.objects_meet(a, b);
+                self.meeting.insert(key, meet);
+                meet
+            }
+            _ => kind(a) == kind(b),
+        }
+    }
+
+    fn objects_meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
+        let (Some(a), Some(b)) = (self.object(a), self.object(b)) else {
+            return true;
+        };
+        let required = |field: &Field| field.default == Default::Required;
+        for (own, other) in [(&a, &b), (&b, &a)] {
+            for (wire, field) in &own.fields {
+                let meet = match (other.fields.get(wire), other.others) {
+                    (Some(same), _) => {
+                        !(required(field) || required(same)) || self.meet(&field.ty, &same.ty)
+                    }
+                    (None, Others::Forbidden) => !required(field),
+                    (None, Others::Kept(Some(ty))) => !required(field) || self.meet(&field.ty, ty),
+                    (None, _) => true,
+                };
+                if !meet {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Find the classes in two types that lose something of a value that matches both. If they
+    /// are `inside` of the members of a union, other things may decide which one is taken.
+    fn compare(&mut self, a: &'a Ty, b: &'a Ty, inside: bool) {
+        if a == b {
+            return;
+        }
+        let others = alternatives(self.module, b);
+        for a in alternatives(self.module, a) {
+            for b in &others {
+                let (x, y) = places(a, b);
+                if x != y && self.compared.insert((x, y, inside)) {
+                    self.waiting.push((a, b, inside));
+                }
+            }
+        }
+    }
+
+    fn compare_members(&mut self, a: &'a Ty, b: &'a Ty, inside: bool) {
+        if let (Some(first), Some(second)) = (items(a), items(b)) {
+            for a in first {
+                second.iter().for_each(|b| self.compare(a, b, true));
+            }
+            return;
+        }
+        let (Some(first), Some(second)) = (self.object(a), self.object(b)) else {
+            return;
+        };
+        if !self.members_meet(a, b) {
+            return;
+        }
+        // A class with all fields of the other one has more that are set, and is taken, unless
+        // it is what is in the fields that counts.
+        let unclear = inside
+            || first.fields.iter().any(|(wire, field)| {
+                let same = second.fields.get(wire);
+                same.is_some_and(|same| {
+                    field.ty != same.ty
+                        && [&field.ty, &same.ty].iter().any(|ty| {
+                            let mut classes = false;
+                            ty.walk(&mut |ty| classes |= matches!(ty, Ty::Named(_)));
+                            classes
+                        })
+                })
+            });
+        for (own, other) in [(&first, &second), (&second, &first)] {
+            let loses = matches!(other.others, Others::Kept(_))
+                || (other.has_more_than(own) && (unclear || own.has_more_than(other)));
+            if let Some(id) = own.class
+                && own.others != Others::Forbidden
+                && loses
+            {
+                let kept = self.lossy.entry(id).or_default();
+                kept.extend(other.fields.keys().map(|wire| (*wire).to_string()));
+            }
+            for (wire, field) in &own.fields {
+                match (other.fields.get(wire), other.others) {
+                    (Some(same), _) => self.compare(&field.ty, &same.ty, true),
+                    (None, Others::Kept(Some(ty))) => self.compare(&field.ty, ty, true),
+                    _ => {}
+                }
+            }
+        }
+        if let (Others::Kept(Some(a)), Others::Kept(Some(b))) = (first.others, second.others) {
+            self.compare(a, b, true);
+        }
+    }
+}
+
+/// The members of a type, without aliases and constraints.
+fn alternatives<'a>(module: &'a Module, ty: &'a Ty) -> Vec<&'a Ty> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack = vec![ty];
+    while let Some(ty) = stack.pop() {
+        match ty {
+            Ty::Named(id) => match &module.def(*id).body {
+                Body::Class(_) => out.push(ty),
+                Body::Alias(target) if seen.insert(id) => stack.push(target),
+                Body::Alias(_) => {}
+            },
+            Ty::Nullable(inner) => {
+                out.push(&Ty::Atom(Atom::None));
+                stack.push(inner);
+            }
+            Ty::Constrained(inner, _) => stack.push(inner),
+            Ty::Union(union) => stack.extend(&union.members),
+            _ => out.push(ty),
+        }
+    }
+    out
+}
+
+fn items(ty: &Ty) -> Option<&[Ty]> {
+    match ty {
+        Ty::Atom(Atom::Any) => Some(std::slice::from_ref(ty)),
+        Ty::List(item) => Some(std::slice::from_ref(&**item)),
+        Ty::Tuple(items) => Some(items),
+        _ => None,
+    }
+}
+
+/// The types of JSON.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+fn kind_of(value: &Value) -> Kind {
+    match value {
+        Value::Null => Kind::Null,
+        Value::Bool(_) => Kind::Bool,
+        Value::Number(_) => Kind::Number,
+        Value::String(_) => Kind::String,
+        Value::Array(_) => Kind::Array,
+        Value::Object(_) => Kind::Object,
+    }
+}
+
+/// The kind of what [`alternatives`] gives, except literals and `Any`.
+fn kind(ty: &Ty) -> Kind {
+    match ty {
+        Ty::Atom(Atom::None) => Kind::Null,
+        Ty::Atom(Atom::Bool) => Kind::Bool,
+        Ty::Atom(Atom::Int | Atom::Float | Atom::NumberDecimal) => Kind::Number,
+        Ty::List(_) | Ty::Tuple(_) => Kind::Array,
+        Ty::Dict(_) | Ty::Named(_) => Kind::Object,
+        _ => Kind::String,
+    }
+}

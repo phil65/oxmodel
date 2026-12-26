@@ -24,7 +24,7 @@ import warnings
 from collections import Counter
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote
 
 import jsonschema
@@ -32,13 +32,17 @@ import oxmodel
 import yaml
 from pydantic import TypeAdapter, ValidationError
 from referencing import Registry, Resource
+from referencing.exceptions import Unresolvable
 from referencing.jsonschema import specification_with
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 TEXTS = {
     "date-time": ["2024-02-03T04:05:06Z", "2020-12-31T23:59:59+02:00"],
     "date": ["2024-02-03"],
     "time": ["04:05:06"],
-    "duration": ["P1DT2H"],
+    "duration": ["P1DT2H", "P1M", "P365D"],
     "uuid": ["7d444840-9dc0-11d1-b245-5ffdce74fad2"],
     "uri": ["https://example.com/a?b=c"],
     "url": ["https://example.com/a"],
@@ -48,7 +52,7 @@ TEXTS = {
     "decimal": ["12.5"],
 }
 # These come back in another spelling.
-FORMATS = {"date-time", "time", "duration", "uri", "url", "decimal", "ipv6", "byte"}
+FORMATS = {"date-time", "time", "uri", "url", "decimal", "ipv6", "byte"}
 
 
 def formats() -> jsonschema.FormatChecker:
@@ -91,9 +95,15 @@ def modern(schema: Any) -> Any:
 class Maker:
     """Makes payloads from schemas; not all are valid, the referee sorts them out."""
 
-    def __init__(self, document: dict[str, Any], rng: random.Random) -> None:
+    def __init__(
+        self,
+        document: dict[str, Any],
+        rng: random.Random,
+        accepts: Callable[[Any, Any], bool] | None = None,
+    ) -> None:
         self.document = document
         self.rng = rng
+        self.accepts = accepts
 
     def resolve(self, ref: str) -> Any:
         node: Any = self.document
@@ -104,18 +114,30 @@ class Maker:
             node = node[int(token)] if isinstance(node, list) else node[token]
         return node
 
-    def flatten(self, schema: dict[str, Any], depth: int = 0) -> dict[str, Any]:
-        """Combine references, `allOf` and one member of each union into one schema."""
+    def flatten(
+        self, schema: dict[str, Any], depth: int = 0, chosen: list[Any] | None = None
+    ) -> dict[str, Any]:
+        """Combine references, `allOf` and one member of each union into one schema.
+
+        With a list for them, several members of an `anyOf`.
+        """
         if depth > 12:
             return {}
         out = {k: v for k, v in schema.items() if k not in {"$ref", "allOf", "anyOf", "oneOf"}}
         parts = [self.resolve(schema["$ref"])] if "$ref" in schema else []
         parts += schema.get("allOf", [])
-        parts += [self.rng.choice(schema[k]) for k in ("anyOf", "oneOf") if schema.get(k)]
+        if chosen is not None and len(members := schema.get("anyOf") or []) > 1:
+            several = self.rng.sample(members, self.rng.randint(2, min(3, len(members))))
+            chosen += several
+            parts += several
+        elif schema.get("anyOf"):
+            parts.append(self.rng.choice(schema["anyOf"]))
+        if schema.get("oneOf"):
+            parts.append(self.rng.choice(schema["oneOf"]))
         for part in parts:
             if not isinstance(part, dict):
                 continue
-            for key, value in self.flatten(part, depth + 1).items():
+            for key, value in self.flatten(part, depth + 1, chosen).items():
                 match key, out.get(key):
                     case "properties", dict() as known:
                         both = {k: {"allOf": [known[k], value[k]]} for k in known.keys() & value}
@@ -132,7 +154,19 @@ class Maker:
         rng = self.rng
         if not isinstance(schema, dict):
             return rng.choice([1, "x"])
-        schema = self.flatten(schema)
+        if self.accepts and rng.random() < 0.3:
+            chosen: list[Any] = []
+            flat = self.flatten(schema, chosen=chosen)
+            if chosen:
+                value = self.fill(flat, depth)
+                # Else, properties of a member it doesn't match may get lost.
+                if all(self.accepts(member, value) for member in chosen):
+                    return value
+        return self.fill(self.flatten(schema), depth)
+
+    def fill(self, schema: dict[str, Any], depth: int) -> Any:
+        """Make a payload from a schema without references and unions."""
+        rng = self.rng
         if "const" in schema:
             return schema["const"]
         if schema.get("enum"):
@@ -415,7 +449,20 @@ def check(
     files = document.get("x-files", {})
     referee["x-files"] = modern(files) if old else files
     rng = random.Random(seed)
-    maker = Maker(document if plain else referee, rng)
+    members: dict[int, Any] = {}
+
+    def accepts(member: Any, value: Any) -> bool:
+        if id(member) not in members:
+            around = {k: v for k, v in document.items() if k in {"$schema", "definitions", "$defs"}}
+            schema = {"allOf": [member], **(around if plain else referee)}
+            draft = jsonschema.validators.validator_for(schema, jsonschema.Draft202012Validator)
+            members[id(member)] = draft(schema, format_checker=checker)
+        try:
+            return members[id(member)].is_valid(value)
+        except Unresolvable:  # a reference to another place in a JSON Schema
+            return False
+
+    maker = Maker(document if plain else referee, rng, accepts)
     formatted = [text for name in FORMATS for text in TEXTS.get(name, [])]
 
     counts: Counter[str] = Counter()

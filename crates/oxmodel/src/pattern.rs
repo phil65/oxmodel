@@ -319,8 +319,14 @@ fn quantifier(text: &str) -> Option<usize> {
     };
     let (inner, _) = inner.split_once('}')?;
     let (min, max) = inner.split_once(',').unwrap_or((inner, ""));
-    let number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-    (!min.is_empty() && number(min) && number(max)).then_some(inner.len() + 2)
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    if min.is_empty() || !digits(min) || !digits(max) {
+        return None;
+    }
+    // Python counts up to 2^32 - 2.
+    let number = |text: &str| text.parse::<u32>().ok().filter(|n| *n < u32::MAX);
+    let ordered = max.is_empty() || number(min)? <= number(max)?;
+    (number(min).is_some() && ordered).then_some(inner.len() + 2)
 }
 
 /// The length of an escape that is one character or a shorthand for several.
@@ -340,6 +346,24 @@ fn escape_length(text: &str) -> Option<usize> {
     }
 }
 
+/// The character an atom stands for, `None` for a shorthand.
+fn code_point(atom: &str) -> Option<u32> {
+    let Some(escaped) = atom.strip_prefix('\\') else {
+        return atom.chars().next().map(u32::from);
+    };
+    let first = escaped.chars().next()?;
+    match first {
+        'x' | 'u' | 'U' => u32::from_str_radix(&escaped[1..], 16).ok(),
+        'n' => Some(0x0a),
+        'r' => Some(0x0d),
+        't' => Some(0x09),
+        'f' => Some(0x0c),
+        'v' => Some(0x0b),
+        _ if is_shorthand(atom) => None,
+        c => Some(c.into()),
+    }
+}
+
 /// What follows after the class at the start, if Python reads it.
 fn python_class(text: &str) -> Option<&str> {
     let end = class_end(text)?;
@@ -349,6 +373,7 @@ fn python_class(text: &str) -> Option<&str> {
     }
     let mut rest = &class[class_start(class)..end - 1];
     let mut in_range = false;
+    let mut previous = None;
     while !rest.is_empty() {
         let first = atom(rest);
         if first.starts_with('\\') && escape_length(first).is_none() {
@@ -360,6 +385,12 @@ fn python_class(text: &str) -> Option<&str> {
         if is_shorthand(first) && (in_range || before_hyphen) {
             return None;
         }
+        // `[z-a]` is an error too; `fancy_regex` doesn't look at what is repeated 0 times.
+        let point = code_point(first);
+        if in_range && previous > point {
+            return None;
+        }
+        previous = point;
         in_range = !in_range && before_hyphen;
         if in_range {
             rest = &rest[1..];
@@ -425,6 +456,8 @@ mod tests {
             r"[\]a\-z\x41-\x5a\u0020-\u007e\w]",
             r"[^\w-]\u0020\.\/é",
             r"a||b--c",
+            r"a{2,2}b{02,3}c{0,4294967294}",
+            r"[a-a\t-\r\x41-Z+-]",
             r"(?a:\b)a(?<=a(?a:\B))",
         ] {
             assert!(python_reads(pattern), "{pattern}");
@@ -454,6 +487,14 @@ mod tests {
             r"a**",
             r"a{2}{3}",
             r"a{,3}",
+            r"a{2,1}",
+            r"a{10,9}",
+            r"a{4294967295}",
+            r"a{1,99999999999}",
+            r"[z-a]",
+            r"[b-\]]",
+            r"[\x5a-\u0041]",
+            r"[a-\n]",
             r"[\w-a]",
             r"[a-\w]",
             r"[a||b]",

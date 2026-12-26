@@ -63,7 +63,9 @@ class Pet(BaseModel):
 - **`allOf`** with one class becomes inheritance; with several, one class with all fields. Properties that
   are defined twice have to match both definitions.
 - **`oneOf` / `anyOf`** become unions. If a constant property tells the members apart, the union is
-  discriminated, whether the document declares it or not.
+  discriminated, whether the document declares it or not. If a value can match several members of an `anyOf`, and
+  each knows properties that the others don't, these classes have `extra="allow"`: Pydantic picks one of them, and
+  the rest of the value stays in its `model_extra`.
 - **Enums are `Literal`s.**
 - **Names** that Python or Pydantic can't use (`_links`, `+1`, `class`, `schema`, or `Config: Config`) get an
   alias, which is also used for serialization. `Pet(links=...)` works too, except in classes that allow
@@ -230,13 +232,15 @@ oxmodel is young and does one thing. If you need more,
 - Optional properties also accept `null` (`x: str | None = None`), as is usual for Pydantic.
 - Pydantic converts values: `"1"` is accepted for an integer, unless you validate with `strict=True`.
 - `oneOf` accepts values that match several members.
-- Unknown properties are ignored unless the schema has `additionalProperties` (or no properties at all).
+- Unknown properties are ignored unless the schema has `additionalProperties` (or no properties at all), or the class
+  keeps them for an `anyOf`, see above.
+- `additionalProperties` of one member of an `allOf` doesn't apply to the properties that other members define.
 - With a warning: constraints without a `type` (`{"minimum": 3}`), `unevaluatedItems`,
   `unevaluatedProperties` next to conditions, `not`, `if`, `dependentRequired`, `dependentSchemas`, `contains`, `propertyNames`, `patternProperties`,
   `uniqueItems`, `minProperties` / `maxProperties` next to properties, the order of `prefixItems` without a fixed length, unions of
-  only `required`, enums with fractions, arrays or objects, `$dynamicRef`, invalid regular expressions, and
-  required properties without a definition.
-- `format: email`, `hostname` and unknown formats are plain `str`.
+  only `required`, enums with fractions, arrays or objects, `$dynamicRef`, invalid regular expressions,
+  limits that mean nothing (`multipleOf: 0`, `minLength: -1`), and required properties without a definition.
+- `format: email`, `hostname`, `duration` and unknown formats are plain `str`.
 - A class whose schema allows `null` is `X | None` wherever it is used, but `X` itself is never `None`.
 
 **Validation: where they accept less**
@@ -245,8 +249,14 @@ oxmodel is young and does one thing. If you need more,
   name (`links` next to `_links`), it ends up in the field. Classes that declare `additionalProperties` don't have
   this problem.
 
-**Differences on the way back**: `AnyUrl`, `AwareDatetime` and similar types may be written in another
-spelling than they came in (`https://a.example` → `https://a.example/`); `--no-formats` avoids it.
+**Differences on the way back** (`--no-formats` avoids them)
+
+- `AnyUrl`, `AwareDatetime` and similar types may be written in another spelling than they came in
+  (`https://a.example` → `https://a.example/`).
+- `date-time` and `time` have microseconds in Python: further digits, as Go writes them, are cut off
+  (`04:05:06.123456789` → `04:05:06.123456`).
+- `duration` is `str` and not `timedelta` for this reason: that has no months and years, and Pydantic would send `P1M`
+  back as `P30D`, and `P365D` as `P1Y`.
 
 ## License
 

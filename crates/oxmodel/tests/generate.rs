@@ -1617,3 +1617,343 @@ type DecimalOrFloat = float | Decimal
 "#,
     );
 }
+
+#[test]
+fn any_of_members_that_match_together() {
+    let member = |name: &str, extra: Value| {
+        let mut schema = json!({
+            "title": name.to_uppercase(), "type": "object", "required": [name],
+            "properties": {name: {"type": "string"}},
+        });
+        schema
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        schema
+    };
+    let (a, b) = (member("a", json!({})), member("b", json!({})));
+    let body = |document: &Value| definitions(&schema(document, &Options::default()).code);
+    let open = r#"
+class A(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    a: str
+
+
+class B(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    b: str
+
+
+type M = A | B
+"#;
+    check(&body(&json!({"title": "M", "anyOf": [a, b]})), open);
+    // One of them only.
+    let exclusive = body(&json!({"title": "M", "oneOf": [a, b]}));
+    assert!(!exclusive.contains("extra="), "{exclusive}");
+    // What tells them apart, or says that there is nothing else.
+    let kind = |kind: Value| json!({"required": ["k"], "properties": {"k": kind}});
+    for (first, second) in [
+        (kind(json!({"const": "a"})), kind(json!({"const": "b"}))),
+        (
+            kind(json!({"const": "a"})),
+            kind(json!({"type": "integer"})),
+        ),
+        (
+            kind(json!({"type": "array"})),
+            json!({"properties": {"k": {"type": "object"}, "l": {}}}),
+        ),
+        (
+            kind(kind(json!({"const": "a"}))),
+            kind(kind(json!({"const": "b"}))),
+        ),
+        (json!({}), json!({"additionalProperties": false})),
+        (
+            json!({}),
+            json!({"additionalProperties": {"type": "integer"}}),
+        ),
+        // The second one has all that the first one has.
+        (
+            json!({}),
+            json!({"properties": {"a": {"type": "string"}, "b": {}}}),
+        ),
+    ] {
+        let members = [member("a", first), member("b", second)];
+        let code = body(&json!({"title": "M", "anyOf": members}));
+        assert!(!code.contains("extra=\"allow\")\n\n    a"), "{code}");
+    }
+}
+
+#[test]
+fn any_of_members_with_different_objects_inside() {
+    let document = json!({
+        "title": "M",
+        "type": "object",
+        "properties": {
+            "both": {"anyOf": [
+                {"type": "array", "items": {"$ref": "#/$defs/A"}},
+                {"type": "array", "items": {"$ref": "#/$defs/B"}},
+            ]},
+        },
+        "$defs": {
+            "A": {"type": "object", "properties": {"_x": {"$ref": "#/$defs/X"}}},
+            "B": {"type": "object", "properties": {"_x": {"$ref": "#/$defs/Y"}, "x": {}}},
+            "X": {"type": "object", "properties": {"x": {"type": "string"}}},
+            "Y": {"type": "object", "properties": {"y": {"type": "string"}}},
+        },
+    });
+    // `x` of `A` is not `_x`, but may be the `x` of `B`.
+    check(
+        &definitions(&schema(&document, &Options::default()).code),
+        r#"
+class X(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    x: str | None = None
+
+
+class A(BaseModel):
+    model_config = ConfigDict(
+        extra="allow", validate_by_name=True, serialize_by_alias=True
+    )
+
+    x_: X | None = Field(default=None, alias="_x")
+
+
+class Y(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    y: str | None = None
+
+
+class B(BaseModel):
+    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+    x_: Y | None = Field(default=None, alias="_x")
+    x: Any = None
+
+
+class M(BaseModel):
+    both: list[A] | list[B] | None = None
+"#,
+    );
+}
+
+#[test]
+fn any_of_members_next_to_anything() {
+    let class = |extra: Value| json!({"type": "object", "properties": {"a": extra}});
+    for other in [
+        json!({"type": "object"}),
+        class(json!({"type": "object"})),
+        class(json!({})),
+    ] {
+        let inner = class(json!({"type": "string"}));
+        let own = if other.get("properties").is_some() {
+            class(inner)
+        } else {
+            inner
+        };
+        for (own, other) in [
+            (own.clone(), other.clone()),
+            (
+                json!({"type": "array", "items": own}),
+                json!({"type": "array", "items": other}),
+            ),
+        ] {
+            let code = body(&json!({"M": {"anyOf": [own, other]}}));
+            assert!(
+                code.contains("extra=\"allow\")\n\n    a: str | None"),
+                "{code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn any_of_members_in_circles() {
+    let list = |name: &str| json!({"type": "array", "items": {"$ref": format!("#/$defs/{name}")}});
+    let dict = |name: &str| json!({"type": "object", "additionalProperties": {"$ref": format!("#/$defs/{name}")}});
+    let class = |name: &str| json!({"type": "object", "required": ["a"], "properties": {"a": {"$ref": format!("#/$defs/{name}")}}});
+    for (a, b) in [
+        (list("A"), list("B")),
+        (dict("A"), dict("B")),
+        (class("A"), dict("B")),
+        (class("A"), class("B")),
+        (class("B"), dict("A")),
+    ] {
+        let document = json!({
+            "title": "M",
+            "anyOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}],
+            "$defs": {"A": a, "B": b},
+        });
+        let code = schema(&document, &Options::default()).code;
+        assert!(code.ends_with("type M = A | B\n"), "{code}");
+    }
+}
+
+#[test]
+fn lengths_in_any_order() {
+    let limits = [json!({"maxProperties": 5}), json!({"minProperties": 2})];
+    for (first, second) in [(0, 1), (1, 0)] {
+        let members = [first, second].map(|i| {
+            let mut limit = limits[i].clone();
+            limit["type"] = "object".into();
+            limit
+        });
+        let code = body(&json!({"M": {"type": "object", "properties": {"d": {"allOf": members}}}}));
+        assert!(
+            code.contains("d: Annotated[dict[str, Any], Field("),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn limits_that_mean_nothing() {
+    let warnings = |property: Value| {
+        warnings(&json!({"M": {"type": "object", "properties": {"v": property}}}))
+    };
+    for (kind, key, value) in [
+        ("number", "multipleOf", json!(0)),
+        ("integer", "multipleOf", json!(0.0)),
+        ("integer", "multipleOf", json!(-1)),
+        ("number", "multipleOf", json!(-0.5)),
+        ("number", "minimum", json!("1")),
+        ("string", "minLength", json!(-1)),
+        ("string", "maxLength", json!(2.5)),
+        ("string", "pattern", json!(5)),
+        ("array", "maxItems", json!(-1)),
+        ("object", "maxProperties", json!("3")),
+    ] {
+        let property = json!({"type": kind, key: value});
+        let code = body(&json!({"M": {"type": "object", "properties": {"v": property}}}));
+        assert!(!code.contains("Field("), "{code}");
+        let expected = [format!("M.v: `{key}` can't be {value}: not checked")];
+        assert_eq!(warnings(property), expected);
+    }
+    // The other one still counts.
+    let both = json!({"allOf": [{"multipleOf": 4, "type": "integer"}, {"multipleOf": 0}]});
+    let code = body(&json!({"M": {"type": "object", "properties": {"v": both}}}));
+    assert!(code.contains("Field(multiple_of=4)"), "{code}");
+    // Every integer is a multiple of 0.5.
+    let multiple = |step: f64| json!({"type": "integer", "multipleOf": step});
+    assert_eq!(warnings(multiple(0.5)), [""; 0]);
+    assert_eq!(warnings(multiple(0.01)), [""; 0]);
+    assert_eq!(warnings(multiple(3e-10)).len(), 1);
+    assert_eq!(
+        warnings(multiple(1.5)),
+        ["M.v: `multipleOf: 1.5` of an integer is not checked"]
+    );
+    assert_eq!(
+        warnings(json!({"type": "string", "maxLength": null})),
+        [""; 0]
+    );
+}
+
+#[test]
+fn additional_properties_in_all_of() {
+    let extra = |schema: Value| json!({"type": "object", "additionalProperties": schema});
+    let low = extra(json!({"type": "integer", "minimum": 10}));
+    let high = extra(json!({"type": "integer", "maximum": 20}));
+    let base = |schema: &Value| {
+        let mut schema = schema.clone();
+        schema["properties"] = json!({"a": {"type": "string"}});
+        schema
+    };
+    let closed = base(&extra(json!(false)));
+    let child = |name: &str, own: &Value| json!({"allOf": [{"$ref": format!("#/components/schemas/{name}")}, own]});
+    check(
+        &body(&json!({
+            "Both": {"allOf": [low, high]},
+            "Patterns": {"allOf": [low, {"type": "object", "patternProperties": {"^x": {}}}]},
+            "Closed": closed,
+            "Text": child("Closed", &extra(json!({"type": "string"}))),
+            "Open": child("Closed", &extra(json!(true))),
+            "Low": base(&low),
+            "Same": child("Low", &low),
+            "Range": child("Low", &high),
+        })),
+        r#"
+type Both = dict[str, Annotated[int, Field(ge=10, le=20)]]
+
+type Patterns = dict[str, Annotated[int, Field(ge=10)]]
+
+
+class Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    a: str | None = None
+
+
+type Text = Closed
+
+type Open = Closed
+
+
+class Low(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    __pydantic_extra__: dict[str, Annotated[int, Field(ge=10)]] = Field(init=False)
+    a: str | None = None
+
+
+type Same = Low
+
+
+class Range(Low):
+    model_config = ConfigDict(extra="allow")
+
+    __pydantic_extra__: dict[str, Annotated[int, Field(ge=10, le=20)]] = Field(
+        init=False
+    )
+"#,
+    );
+}
+
+#[test]
+fn constants_that_are_objects() {
+    let message = "`enum` with arrays or objects is not checked";
+    for own in [
+        json!({"type": "object", "const": {"a": 1}}),
+        json!({"type": "object", "enum": [{"a": 1}, {"a": 2}]}),
+        json!({"properties": {"a": {"type": "integer"}}, "const": {"a": 1}}),
+        json!({"type": ["object", "null"], "enum": [{"a": 1}, null]}),
+        json!({"allOf": [{"type": "object", "const": {"a": 1}}, {"properties": {"b": {}}}]}),
+    ] {
+        // The reference has a warning at what it refers to.
+        let child = json!({"allOf": [
+            {"$ref": "#/components/schemas/M"}, {"type": "object", "properties": {"c": {}}},
+        ]});
+        assert_eq!(
+            warnings(&json!({"M": own, "Child": child})),
+            [format!("M: {message}")]
+        );
+    }
+}
+
+#[test]
+fn keywords_next_to_others_are_a_warning_too() {
+    let branch = |name: &str| json!({"type": "object", "properties": {name: {}}, "not": {"required": ["c"]}});
+    let text = |value: &str| json!({"type": "object", "properties": {"t": {"type": "string", "not": {"const": value}}}});
+    assert_eq!(
+        warnings(&json!({
+            "Union": {"type": "object", "properties": {"c": {}}, "anyOf": [branch("a"), branch("b")]},
+            "Twice": {"allOf": [text("a"), text("b")]},
+        })),
+        [
+            "Union: `not` is not checked",
+            "Twice.t: `not` is not checked"
+        ]
+    );
+}
+
+#[test]
+fn durations_stay_text() {
+    // `timedelta` has no months, and Pydantic writes 365 days as a year.
+    let code = body(&json!({"Period": {"type": "string", "format": "duration", "minLength": 3}}));
+    check(
+        &code,
+        "\ntype Period = Annotated[str, Field(min_length=3)]\n",
+    );
+}

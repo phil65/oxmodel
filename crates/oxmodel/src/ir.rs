@@ -1,5 +1,7 @@
 //! The typed representation between schemas and Python code.
 
+use std::collections::BTreeSet;
+
 use indexmap::IndexSet;
 use serde_json::{Number, Value};
 
@@ -26,7 +28,6 @@ pub enum Atom {
     Date,
     DateTime,
     Time,
-    Duration,
     Uuid,
     Url,
     Ipv4,
@@ -49,7 +50,6 @@ impl Atom {
             Self::Date => "dt.date",
             Self::DateTime => "AwareDatetime",
             Self::Time => "dt.time",
-            Self::Duration => "dt.timedelta",
             Self::Uuid => "UUID",
             Self::Url => "AnyUrl",
             Self::Ipv4 => "IPv4Address",
@@ -248,6 +248,9 @@ pub struct Class {
     pub base: Option<DefId>,
     pub fields: Vec<Field>,
     pub extra: Extra,
+    /// Properties of other members of an `anyOf` that a value may have too: the class keeps what
+    /// it doesn't know, even if its schema says nothing about it. See `overlap`.
+    pub kept: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -279,6 +282,8 @@ pub struct Module {
     /// The schemas that have a name in the document.
     pub names: Vec<(String, DefId)>,
     pub warnings: Vec<Warning>,
+    /// The members of each `anyOf`, until `overlap` has looked at them.
+    pub any_of: Vec<Vec<Ty>>,
 }
 
 impl Module {

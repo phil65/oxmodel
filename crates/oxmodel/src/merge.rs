@@ -30,7 +30,9 @@ pub fn merge(schemas: &[&Value]) -> (Value, Vec<String>) {
                     key = "";
                 }
             }
-            if matches!(key, "" | "allOf" | "anyOf" | "oneOf" | "$ref" | "nullable") {
+            if matches!(key, "" | "allOf" | "anyOf" | "oneOf" | "$ref" | "nullable")
+                || !is_valid(key, value)
+            {
                 continue;
             }
             let combined = match merged.get(key) {
@@ -151,6 +153,34 @@ fn combine(key: &str, a: &Value, b: &Value, lost: &mut Vec<String>) -> Value {
     }
 }
 
+/// Whether a keyword has a value it can have: `multipleOf: 0` and `minLength: -1` mean nothing.
+pub fn is_valid(key: &str, value: &Value) -> bool {
+    match key {
+        "multipleOf" => value.as_f64().is_some_and(|step| step > 0.0),
+        "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" => {
+            count(value).is_some()
+        }
+        "minimum" | "maximum" => value.is_number(),
+        // A boolean in OpenAPI 3.0 and draft 4
+        "exclusiveMinimum" | "exclusiveMaximum" => value.is_number() || value.is_boolean(),
+        "pattern" => value.is_string(),
+        "enum" => value.is_array(),
+        _ => true,
+    }
+}
+
+/// A length, which may be written as `2.0`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "checked, and saturates"
+)]
+pub fn count(value: &Value) -> Option<u64> {
+    let whole = |value: &f64| *value >= 0.0 && value.fract() == 0.0;
+    let float = || value.as_f64().filter(whole).map(|value| value as u64);
+    value.as_u64().or_else(float)
+}
+
 /// Equal in JSON, where `1` and `1.0` are the same number.
 fn same(a: &Value, b: &Value) -> bool {
     a == b || matches!((a.as_f64(), b.as_f64()), (Some(a), Some(b)) if (a - b).abs() == 0.0)
@@ -161,8 +191,8 @@ fn known_format(format: &Value) -> Option<&str> {
     match format.as_str()? {
         "uuid4" => Some("uuid"),
         "url" => Some("uri"),
-        format @ ("date-time" | "date" | "time" | "duration" | "uuid" | "uri" | "ipv4" | "ipv6"
-        | "byte" | "binary" | "decimal") => Some(format),
+        format @ ("date-time" | "date" | "time" | "uuid" | "uri" | "ipv4" | "ipv6" | "byte"
+        | "binary" | "decimal") => Some(format),
         _ => None,
     }
 }
@@ -209,7 +239,10 @@ fn fits(schema: &Value, pattern: Option<&Regex>, value: &Value) -> bool {
             Value::Array(_) => *name == "array",
             Value::Object(_) => *name == "object",
         });
-    let number = |key: &str| schema.get(key).and_then(Value::as_f64);
+    let number = |key: &str| {
+        let value = schema.get(key).filter(|value| is_valid(key, value));
+        value.and_then(Value::as_f64)
+    };
     let strict = |key: &str| schema.get(key) == Some(&Value::Bool(true));
     let fits = match value {
         Value::Number(own) => {

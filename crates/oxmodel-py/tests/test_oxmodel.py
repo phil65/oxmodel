@@ -635,6 +635,9 @@ def test_load():
         (r"^(?!x)(a\1)$", "a", ""),
         (r"^(?!0)\N$", "N", ""),
         (r"^{2}(?!x)", "a", ""),
+        (r"^a{2,1}$", "a", ""),
+        (r"^(?!x)a{1,4294967295}", "a", ""),
+        (r"^(?!x)([z-b]){0}", "a", ""),
     ],
 )
 def test_patterns_of_ecma(pattern: str, good: str, bad: str):
@@ -739,7 +742,7 @@ def test_number_decimal_leaves_other_members_of_a_union_alone(other, values, bou
     ("fmt", "text"),
     [
         ("date-time", "1700000000"),
-        ("duration", "12:30"),
+        ("time", "12:30"),
         ("date", "0"),
         ("decimal", " 1 "),
         ("byte", "1.2.3.4"),
@@ -768,3 +771,78 @@ def test_union_of_decimal_and_number_keeps_json_integers():
     adapter = TypeAdapter(oxmodel.generate(schema).load()["#"])
     assert adapter.dump_json(adapter.validate_json("0")) == b"0.0"
     assert adapter.dump_json(adapter.validate_json('"1.5"')) == b'"1.5"'
+
+
+def round_trip(adapter: TypeAdapter[Any], value: Any) -> Any:
+    model = adapter.validate_json(json.dumps(value))
+    return json.loads(adapter.dump_json(model, exclude_unset=True))
+
+
+def test_values_that_match_several_members_of_any_of():
+    def member(name: str, **properties: Any) -> dict[str, Any]:
+        text = {"type": "string"}
+        return {"type": "object", "required": [name], "properties": {name: text, **properties}}
+
+    def inner(name: str) -> dict[str, Any]:
+        return {"type": "object", "properties": {name: {"type": "string"}}}
+
+    schemas: dict[str, Any] = {
+        "A": member("a", _x=inner("p")),
+        "B": member("b", _x=inner("q"), x={"type": "integer"}),
+        "Refs": {"anyOf": [ref("A"), ref("B")]},
+        "Lists": {"anyOf": [{"type": "array", "items": ref(name)} for name in "AB"]},
+        "Around": {**member("c"), "anyOf": [ref("A"), ref("B")]},
+    }
+    both = {"a": "1", "b": "2", "_x": {"p": "3", "q": "4"}, "x": 5}
+    module = load(schemas)
+    assert round_trip(TypeAdapter(module.Refs), both) == both
+    assert round_trip(TypeAdapter(module.Lists), [both]) == [both]
+    assert round_trip(TypeAdapter(module.Around), {**both, "c": "6"}) == {**both, "c": "6"}
+    # One member is still what it was.
+    assert type(TypeAdapter(module.Refs).validate_python({"b": "2"})) is module.B
+    assert module.A(a="1", x_={"p": "3"}).model_dump(by_alias=True)["_x"] == {"p": "3"}
+
+
+@pytest.mark.parametrize("value", ["P1M", "P1Y2M3DT4H5M6S", "P365D", "PT0.1234567S", "P1W"])
+def test_durations_stay_the_same(value: str):
+    model = oxmodel.load(
+        {"title": "M", "properties": {"v": {"type": "string", "format": "duration"}}}
+    )
+    assert json.loads(model.model_validate({"v": value}).model_dump_json()) == {"v": value}
+
+
+def test_all_of_with_lengths_and_additional_properties():
+    limits = [{"type": "object", "maxProperties": 2}, {"type": "object", "minProperties": 1}]
+    numbers = [{"type": "integer", "minimum": 10}, {"type": "integer", "maximum": 20}]
+    module = load(
+        {
+            "Lengths": {"type": "object", "properties": {"d": {"allOf": limits}}},
+            "Range": {"allOf": [{"type": "object", "additionalProperties": n} for n in numbers]},
+            "Closed": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            "Child": {"allOf": [ref("Closed"), {"type": "object", "additionalProperties": True}]},
+        }
+    )
+    assert module.Lengths(d={"a": 1}).d == {"a": 1}
+    assert TypeAdapter(module.Range).validate_python({"a": 15}) == {"a": 15}
+    for ty, value in [
+        (module.Lengths, {"d": {}}),
+        (module.Lengths, {"d": {"a": 1, "b": 2, "c": 3}}),
+        (module.Range, {"a": 5}),
+        (module.Range, {"a": 25}),
+        (module.Child, {"a": "x", "b": 1}),
+    ]:
+        with pytest.raises(ValidationError):
+            TypeAdapter(ty).validate_python(value)
+
+
+@pytest.mark.parametrize("step", [0, 0.0, -1, -0.5])
+@pytest.mark.parametrize("kind", ["integer", "number"])
+def test_steps_that_mean_nothing(kind: str, step: float):
+    schema = {"title": "M", "properties": {"v": {"type": kind, "multipleOf": step}}}
+    generated = oxmodel.generate(schema)
+    assert [w.message for w in generated.warnings] == [f"`multipleOf` can't be {step}: not checked"]
+    assert generated.load()["#"](v=3).v == 3
