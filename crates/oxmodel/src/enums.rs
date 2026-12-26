@@ -304,14 +304,67 @@ impl<'a> Rivals<'a> {
             (Ty::Named(id), Ty::Named(other)) if !self.told_apart(*id, *other) => {
                 let (fields, _) = self.parts(*id);
                 let (others, extra) = self.parts(*other);
-                for (wire, part) in fields {
-                    let same = others.iter().find(|(name, _)| *name == wire);
-                    let same = same.map(|(_, other)| *other).or(extra);
-                    self.open.extend(same.map(|other| (part, other)));
+                let pairs = fields.iter().filter_map(|(wire, part)| {
+                    let same = others.iter().find(|(name, _)| name == wire);
+                    let same = same.map(|(_, other)| *other).or(extra)?;
+                    Some((*part, same))
+                });
+                let pairs: Vec<(Use, Use)> = pairs.collect();
+                // The other class may take a value that isn't for it. Pydantic only prefers this
+                // one if the values are of exactly its types, which those of an enum class aren't.
+                let converts = |((_, ty), (_, other)): &(Use, Use)| self.converts(ty, other);
+                if pairs.iter().any(converts) {
+                    for (_, (place, ty)) in fields {
+                        self.find_enums(place, ty);
+                    }
                 }
+                self.open.extend(pairs);
             }
             _ => {}
         }
+    }
+
+    /// Whether the second type takes values that only the first one is for, by converting them.
+    fn converts(&self, ty: &Ty, other: &Ty) -> bool {
+        let (from, to) = (self.atoms(ty), self.atoms(other));
+        let has = |atoms: &[Atom]| atoms.iter().any(|atom| from.contains(atom));
+        !to.contains(&Atom::Any)
+            && to.iter().any(|to| match to {
+                Atom::Bool => has(&[Atom::Any, Atom::Int, Atom::Float, Atom::Str]),
+                Atom::Int | Atom::Float => has(&[Atom::Any, Atom::Bool, Atom::Str]),
+                Atom::Str | Atom::None | Atom::Any => false,
+                _ => has(&[Atom::Any, Atom::Int, Atom::Float]),
+            })
+    }
+
+    /// The simple types in a type, without those in classes.
+    fn atoms(&self, ty: &Ty) -> HashSet<Atom> {
+        let mut atoms = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut open = vec![ty];
+        while let Some(ty) = open.pop() {
+            ty.walk(&mut |ty| match ty {
+                Ty::Atom(atom) => _ = atoms.insert(*atom),
+                Ty::Named(id) if seen.insert(*id) => {
+                    if let Body::Alias(target) = &self.module.def(*id).body {
+                        open.push(target);
+                    }
+                }
+                _ => {}
+            });
+        }
+        atoms
+    }
+
+    /// Write the members of all enum classes in a type.
+    fn find_enums(&mut self, place: Place, ty: &Ty) {
+        ty.walk(&mut |ty| {
+            if let Ty::Named(id) = ty
+                && let Body::Enum(_) = &self.module.def(*id).body
+            {
+                self.found.insert((place, *id));
+            }
+        });
     }
 
     /// The fields of a class by property, inherited ones included, and the type of other

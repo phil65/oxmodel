@@ -199,7 +199,9 @@ class Pet(BaseModel):
   itself for a field that tells the members of a union apart. The values are members of the class all the same.
 - **So are enums in a union with types that could take their values**: for `PetTime | dt.time`, Pydantic would turn an
   enum value `12:30` into the time `12:30:00`. This goes for `list[PetTime] | list[dt.time]` and classes with such
-  fields, too. An `Enum` of strings and integers is a `Literal` of its values there.
+  fields, too, and for all enums of a class if another member of the union would convert a value for one of its fields
+  (`0` to `False`): Pydantic prefers the class where more values fit exactly, and doesn't count enum classes. An
+  `Enum` of strings and integers is a `Literal` of its values there.
 
 ## Own types and names
 

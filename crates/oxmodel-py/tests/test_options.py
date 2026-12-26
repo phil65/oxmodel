@@ -129,6 +129,25 @@ def test_enum_classes_in_parts_of_unions():
         assert found.x == "12:30"
 
 
+@pytest.mark.parametrize("union", ["oneOf", "anyOf"])
+@pytest.mark.parametrize(
+    ("converted", "value"), [({"type": "boolean"}, 0), ({"type": "integer"}, "1")]
+)
+def test_enum_classes_next_to_fields_that_convert(union: str, converted: Any, value: Any):
+    """`False` is no `0`: only the class with the enum is for the value."""
+    schemas = {
+        "A": {"type": "object", "properties": {"b": {}, "a": converted}},
+        "B": {"type": "object", "properties": {"class": ref("Level"), "a": {}}},
+        "Level": {"enum": [1, 2]},
+        "Either": {union: [ref("A"), ref("B")]},
+    }
+    models = load(schemas, enum_classes=True)
+    found = TypeAdapter(models.Either).validate_python({"b": "x", "class": 2, "a": value})
+    assert isinstance(found, models.B)
+    assert found.class_ is models.Level.VALUE_2
+    assert found.a == value
+
+
 def test_names_of_enum_classes_behind_aliases():
     """A field called like the class must not hide it."""
     models = load(
