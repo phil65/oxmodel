@@ -59,7 +59,8 @@ class Pet(BaseModel):
 
 - **One module, already formatted** the way `ruff format` does it. It needs Python 3.12 and Pydantic 2.11
   or later.
-- **Objects are classes, everything else is a `type` alias**: no `RootModel` wrappers to unpack.
+- **Objects are classes, everything else is a `type` alias**: no `RootModel` wrappers to unpack. Only a second name
+  of a recursive definition is assigned (`Child = Tree`), as Pydantic can't follow such an alias.
 - **`allOf`** with one class becomes inheritance; with several, one class with all fields. Properties that
   are defined twice have to match both definitions.
 - **`oneOf` / `anyOf`** become unions. If a constant property tells the members apart, the union is

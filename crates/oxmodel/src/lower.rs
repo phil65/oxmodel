@@ -31,6 +31,8 @@ pub use own::class_of_path;
 
 /// Unions next to other keywords are multiplied out up to this many combinations.
 const MAX_COMBINATIONS: usize = 64;
+/// The same for all unions of a document together, where one leads to the next.
+const MAX_ALL_COMBINATIONS: usize = 5_000;
 /// Deeper nesting (only possible in pathological documents) becomes `Any`.
 const MAX_DEPTH: usize = 96;
 
@@ -155,6 +157,8 @@ pub fn lower<'a>(
         checker: (options.validators && foreign.is_none()).then(|| Checker::new(document, options)),
         given: Vec::new(),
         asked: Vec::new(),
+        assumed: HashSet::new(),
+        combinations: 0,
     };
     if options.validators {
         validators::IMPORTED
@@ -266,11 +270,19 @@ impl Part<'_> {
 #[derive(Default)]
 struct Expanded<'a> {
     own: Vec<&'a Value>,
-    unions: Vec<Vec<&'a Value>>,
-    /// Whether one of the unions is an `anyOf`.
-    any_of: bool,
+    unions: Vec<Union<'a>>,
     /// The definitions that were passed, for their names to be given first.
     refs: Vec<DefId>,
+    /// The schemas that were passed: a value satisfies all of them.
+    seen: Vec<*const Value>,
+}
+
+struct Union<'a> {
+    branches: Vec<&'a Value>,
+    /// Whether it is an `anyOf`.
+    any_of: bool,
+    /// The definitions that lead to it.
+    via: Vec<DefId>,
 }
 
 /// Properties of several object schemas together.
@@ -413,6 +425,10 @@ struct Lowerer<'a> {
     given: Vec<CheckId>,
     /// Checks of a whole schema, for the class that `lower_parts` makes for its parts.
     asked: Vec<CheckId>,
+    /// Schemas that some types took for granted: those aren't right wherever their parts are.
+    assumed: HashSet<*const Value>,
+    /// How many combinations of unions there were, see [`MAX_ALL_COMBINATIONS`].
+    combinations: usize,
 }
 
 impl<'a> Lowerer<'a> {
@@ -989,39 +1005,89 @@ impl<'a> Lowerer<'a> {
         out
     }
 
-    fn expand_into(
-        &mut self,
-        part: Part<'a>,
-        out: &mut Expanded<'a>,
-        seen: &mut Vec<*const Value>,
-    ) {
+    fn expand_into(&mut self, part: Part<'a>, out: &mut Expanded<'a>, via: &mut Vec<DefId>) {
         match part {
             Part::Own(schema) => out.own.push(schema),
-            Part::Union(schema, key) => {
-                out.unions.push(self.branches(schema, key));
-                out.any_of |= key == "anyOf";
-            }
+            Part::Union(schema, key) => out.unions.push(Union {
+                branches: self.branches(schema, key),
+                any_of: key == "anyOf",
+                via: via.clone(),
+            }),
             Part::Full(schema) => {
-                if seen.contains(&std::ptr::from_ref(schema)) {
+                if out.seen.contains(&std::ptr::from_ref(schema)) {
                     return;
                 }
-                seen.push(schema);
+                out.seen.push(schema);
                 if let Some(target) = reference(schema)
                     && self.plain_ref(schema)
                 {
                     if let Some(id) = self.resolve(target) {
                         out.refs.push(id);
                         if let Some(schema) = self.slots[id.0].schema {
-                            self.expand_into(Part::Full(schema), out, seen);
+                            via.push(id);
+                            self.expand_into(Part::Full(schema), out, via);
+                            via.pop();
                         }
                     }
                     return;
                 }
                 for part in self.parts(schema) {
-                    self.expand_into(part, out, seen);
+                    self.expand_into(part, out, via);
                 }
             }
         }
+    }
+
+    /// Leave out the unions with a branch that holds anyway: `A and (A or B)` is `A`.
+    ///
+    /// So it is for the subtypes of a base that lists them, `S: allOf [Base]` and
+    /// `Base: oneOf [S, T]`, which would lead back to each other without end.
+    ///
+    /// `held` are the schemas a value satisfies next to the expanded ones.
+    fn absorb(&mut self, expanded: &mut [Expanded<'a>], whole: &'a Value, held: &[*const Value]) {
+        if expanded.iter().all(|e| e.unions.is_empty()) {
+            return;
+        }
+        let mut seen: Vec<*const Value> = vec![whole];
+        seen.extend(expanded.iter().flat_map(|e| &e.seen));
+        for expanded in expanded {
+            let mut circular: Vec<DefId> = Vec::new();
+            for union in std::mem::take(&mut expanded.unions) {
+                let branches = union.branches.iter().map(|b| self.definition(b));
+                let branches: Vec<_> = branches.collect();
+                if !branches.iter().any(|branch| seen.contains(branch)) {
+                    let Some(branch) = branches.iter().find(|branch| held.contains(branch)) else {
+                        expanded.unions.push(union);
+                        continue;
+                    };
+                    self.assumed.insert(*branch);
+                }
+                // The definitions after the branch, if it leads to the union itself.
+                let schema = |id: &DefId| self.slots[id.0].schema.map(std::ptr::from_ref);
+                let branch = |id: &DefId| schema(id).is_some_and(|s| branches.contains(&s));
+                let start = union.via.iter().rposition(branch).map_or(0, |i| i + 1);
+                circular.extend(&union.via[start..]);
+            }
+            // They are unions, so no class can come from them. Lowered now, they would find the
+            // branch unfinished.
+            expanded.refs.retain(|id| !circular.contains(id));
+        }
+    }
+
+    /// The schema at the end of a chain of references.
+    fn definition(&self, mut schema: &'a Value) -> *const Value {
+        for _ in 0..self.slots.len() {
+            let target = reference(schema).filter(|_| self.plain_ref(schema));
+            let id = target.and_then(|target| {
+                let id = self.by_ref.get(target);
+                id.or_else(|| self.by_ref.get(&normalize_ref(target)))
+            });
+            match id.and_then(|id| self.slots[id.0].schema) {
+                Some(next) => schema = next,
+                None => break,
+            }
+        }
+        schema
     }
 
     /// Whether every part allows `null`, and at least one says so.
@@ -1106,7 +1172,7 @@ impl<'a> Lowerer<'a> {
                     }
                     asked.extend(self.needed(&[Part::Full(schema)]));
                     self.asked = asked;
-                    self.lower_parts(parts, schema, target)
+                    self.lower_parts(parts, schema, target, &[])
                 }
             }
             _ => {
@@ -1128,7 +1194,14 @@ impl<'a> Lowerer<'a> {
         self.with_missing(ty, needed, target)
     }
 
-    fn lower_parts(&mut self, mut parts: Vec<Part<'a>>, whole: &'a Value, target: &Target) -> Ty {
+    /// `held`: the schemas a value satisfies that the parts don't show, see [`Self::absorb`].
+    fn lower_parts(
+        &mut self,
+        mut parts: Vec<Part<'a>>,
+        whole: &'a Value,
+        target: &Target,
+        held: &[*const Value],
+    ) -> Ty {
         let given = std::mem::take(&mut self.given);
         let asked = std::mem::take(&mut self.asked);
         if self.depth >= MAX_DEPTH {
@@ -1172,7 +1245,7 @@ impl<'a> Lowerer<'a> {
                 self.lower_union(&branches, union == "anyOf", tag(schema), target)
             }
             _ => {
-                let ty = self.lower_conjunction(&parts, whole, target, &key);
+                let ty = self.lower_conjunction(&parts, whole, target, &key, held);
                 // The types of the parts are combined without `null`, which all have to allow.
                 if self.null_in_all(&parts) {
                     ty.nullable()
@@ -1184,8 +1257,15 @@ impl<'a> Lowerer<'a> {
         self.depth -= 1;
         let ty = self.with_missing(ty, key.1.clone(), target);
         let heard = self.heard();
-        self.memo.insert(key, (ty.clone(), heard));
+        if !self.assumes(held) {
+            self.memo.insert(key, (ty.clone(), heard));
+        }
         ty
+    }
+
+    /// Whether a type may only be right where these schemas hold.
+    fn assumes(&self, held: &[*const Value]) -> bool {
+        held.iter().any(|schema| self.assumed.contains(schema))
     }
 
     fn lower_union(
@@ -1257,13 +1337,17 @@ impl<'a> Lowerer<'a> {
         whole: &'a Value,
         target: &Target,
         key: &Key,
+        held: &[*const Value],
     ) -> Ty {
-        let expanded: Vec<Expanded> = parts.iter().map(|part| self.expand(*part)).collect();
+        let mut expanded: Vec<Expanded> = parts.iter().map(|part| self.expand(*part)).collect();
+        self.absorb(&mut expanded, whole, held);
         for id in expanded.iter().flat_map(|e| e.refs.clone()) {
             self.ensure(id);
         }
         if expanded.iter().any(|e| !e.unions.is_empty()) {
-            return self.distribute(parts, &expanded, whole, target);
+            let held = held.iter().chain(expanded.iter().flat_map(|e| &e.seen));
+            let held: Vec<_> = held.copied().chain([std::ptr::from_ref(whole)]).collect();
+            return self.distribute(parts, &expanded, whole, target, &held);
         }
         let own: Vec<&Value> = expanded
             .iter()
@@ -1301,7 +1385,10 @@ impl<'a> Lowerer<'a> {
                     }
                     plan => plan,
                 };
-                self.lower_object(plan, whole, target, key)
+                // The memo is never asked about no parts.
+                let parts = if self.assumes(held) { &[][..] } else { &key.0 };
+                let key = (parts.to_vec(), key.1.clone());
+                self.lower_object(plan, whole, target, &key)
             }
             (false, _) => {
                 let (merged, lost) = merge(&own);
@@ -1319,6 +1406,7 @@ impl<'a> Lowerer<'a> {
         expanded: &[Expanded<'a>],
         whole: &'a Value,
         target: &Target,
+        held: &[*const Value],
     ) -> Ty {
         let given = self.needed(parts);
         let mut fixed: Vec<Part> = Vec::new();
@@ -1328,7 +1416,7 @@ impl<'a> Lowerer<'a> {
                 fixed.push(*part);
             } else {
                 fixed.extend(expanded.own.iter().map(|own| Part::Own(own)));
-                unions.extend(&expanded.unions);
+                unions.extend(expanded.unions.iter().map(|union| &union.branches));
             }
         }
         let count = unions
@@ -1351,6 +1439,11 @@ impl<'a> Lowerer<'a> {
                 })
                 .collect();
         }
+        self.combinations += combinations.len();
+        if self.combinations > MAX_ALL_COMBINATIONS {
+            self.warn("too many combinations of unions in the document: accepts anything");
+            return Ty::ANY;
+        }
         let types = combinations.iter().enumerate().map(|(i, branches)| {
             let name = self.combination_name(branches, i, target);
             let mut parts = fixed.clone();
@@ -1369,10 +1462,10 @@ impl<'a> Lowerer<'a> {
                 parts.retain(|p| !matches!(p, Part::Own(v) if only_type(v)));
             }
             self.given.clone_from(&given);
-            self.lower_parts(parts, whole, &Target::Inline(name))
+            self.lower_parts(parts, whole, &Target::Inline(name), held)
         });
         let types: Vec<Ty> = types.collect();
-        if expanded.iter().any(|e| e.any_of) {
+        if expanded.iter().flat_map(|e| &e.unions).any(|u| u.any_of) {
             self.any_of.push(types.clone());
         } else {
             self.one_of.push(types.clone());
@@ -1879,7 +1972,7 @@ impl<'a> Lowerer<'a> {
             .map(|s| Part::Full(s))
             .collect();
         let whole = schemas[schemas.len() - 1];
-        let ty = self.lower_parts(parts, whole, &Target::Inline(name.clone()));
+        let ty = self.lower_parts(parts, whole, &Target::Inline(name.clone()), &[]);
         let ty = self.inline_enum(ty, schemas, &name);
         self.path.pop();
         if schemas.iter().all(|s| allows_null(s)) {

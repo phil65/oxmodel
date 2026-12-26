@@ -1,6 +1,6 @@
 //! Writing the module.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use indexmap::IndexSet;
 
@@ -18,23 +18,26 @@ use crate::validators::{CheckId, Renamed, Used};
 use crate::{Options, python};
 
 /// The module, and that with the types that need no class if they have one of their own.
-pub fn emit(module: &Module, order: &[DefId], options: &Options) -> (String, Option<String>) {
+///
+/// `second_names` are assigned (`A = B`), other aliases are `type` statements.
+pub fn emit(
+    module: &Module,
+    order: &[DefId],
+    second_names: &HashMap<DefId, DefId>,
+    options: &Options,
+) -> (String, Option<String>) {
     let light = if options.types_module.is_some() {
         without_classes(module)
     } else {
         vec![false; module.defs.len()]
     };
     let (types, models): (Vec<_>, Vec<_>) = order.iter().partition(|id| light[id.0]);
-    let types = (options.types_module.is_some()).then(|| {
-        emit_part(
-            module,
-            &types,
-            order,
-            options,
-            &vec![false; module.defs.len()],
-        )
-    });
-    (emit_part(module, &models, order, options, &light), types)
+    let part = |part: &[DefId], elsewhere: &[bool]| {
+        emit_part(module, part, order, second_names, options, elsewhere)
+    };
+    let types =
+        (options.types_module.is_some()).then(|| part(&types, &vec![false; module.defs.len()]));
+    (part(&models, &light), types)
 }
 
 /// Which definitions are aliases that don't lead to a class.
@@ -63,6 +66,7 @@ fn emit_part(
     module: &Module,
     order: &[DefId],
     all: &[DefId],
+    second_names: &HashMap<DefId, DefId>,
     options: &Options,
     elsewhere: &[bool],
 ) -> String {
@@ -99,7 +103,10 @@ fn emit_part(
         match &def.body {
             Body::Class(class) => emitter.class(*id, def, class),
             Body::Enum(class) => emitter.enum_class(def, class),
-            Body::Alias(ty) => emitter.alias(def, ty),
+            Body::Alias(ty) => match second_names.get(id) {
+                Some(first) => emitter.alias("", def, &Ty::Named(*first)),
+                None => emitter.alias("type ", def, ty),
+            },
         }
         previous_alias = alias;
     }
@@ -221,6 +228,9 @@ impl<'a> Emitter<'a> {
         let mut head = Writer::new(self.options.line_length);
         let source = self.options.source_name.as_deref().unwrap_or_default();
         let source: String = source.chars().filter(|c| !c.is_control()).collect();
+        // Python reads `coding:` in the first line as the encoding of the file (PEP 263).
+        let source = source.replace("coding:", "coding :");
+        let source = source.replace("coding=", "coding =");
         let source = if source.is_empty() {
             source
         } else {
@@ -266,7 +276,7 @@ impl<'a> Emitter<'a> {
         head.out + &functions + &self.out.out
     }
 
-    fn alias(&mut self, def: &Def, ty: &Ty) {
+    fn alias(&mut self, statement: &str, def: &Def, ty: &Ty) {
         let extras = def.extras.of_alias();
         let ty = if extras.is_empty() {
             self.ty(ty)
@@ -277,7 +287,7 @@ impl<'a> Emitter<'a> {
             self.annotated(ty, extras)
         };
         self.out
-            .assignment(0, &format!("type {} = ", def.name), &ty, None);
+            .assignment(0, &format!("{statement}{} = ", def.name), &ty, None);
         if let Some(description) = &def.description {
             self.out.line(0, &python::docstring(description, 0));
         }

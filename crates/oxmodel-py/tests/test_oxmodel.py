@@ -706,6 +706,25 @@ def test_load_circles():
             oxmodel.load(circle)
 
 
+def test_load_second_names():
+    schemas = {
+        "Child": ref("Tree"),
+        "Tree": {"type": "object", "properties": {"left": ref("Child"), "size": ref("Size")}},
+        "Size": {"type": "integer"},
+        "Forest": {"type": "object", "properties": {"trees": {"items": ref("Child")}}},
+        "Tags": {"type": "object", "additionalProperties": ref("Nested")},
+        "Nested": ref("Tags"),
+    }
+    # Pydantic 2.12 and 2.13 end the process with a `type` statement for `Child` or `Nested`.
+    types = oxmodel.generate(document(schemas)).load()
+    data = {"left": {"left": {"size": 1}}}
+    assert types["Forest"](trees=[data]).model_dump(exclude_unset=True) == {"trees": [data]}
+    for name in ("Child", "Tree"):
+        tree = TypeAdapter(types[name]).validate_python(data)
+        assert isinstance(tree, types["Tree"])
+    assert TypeAdapter(types["Nested"]).validate_python({"a": {"b": {}}}) == {"a": {"b": {}}}
+
+
 def test_load_all():
     schemas = {
         "Pet": {"type": "object", "properties": {"kind": ref("pet-kind")}},
