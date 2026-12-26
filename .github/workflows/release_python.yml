@@ -164,7 +164,7 @@ jobs:
         run: |
           python -m venv .wheel-venv
           if [ -x .wheel-venv/bin/python ]; then PY=.wheel-venv/bin/python; else PY=.wheel-venv/Scripts/python.exe; fi
-          "$PY" -m pip install --quiet pytest pydantic ruff
+          "$PY" -m pip install --quiet --group "$PACKAGE_DIR/pyproject.toml:dev"
           # The wheelhouse has an abi3 and a free-threaded wheel: pip picks the one this
           # interpreter can load
           "$PY" -m pip install --quiet --no-index --no-deps --find-links wheelhouse oxmodel
