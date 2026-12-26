@@ -262,7 +262,7 @@ fn is_distinct(module: &Module, base: &str, ty: &Ty) -> bool {
             Body::Enum(other) => base == "StrEnum" && other.base() == base,
             Body::Alias(_) => false,
         },
-        Ty::Atom(_) | Ty::Members(_) => false,
+        Ty::Atom(_) | Ty::Members(_) | Ty::Own(..) => false,
     }
 }
 

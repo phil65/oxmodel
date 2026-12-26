@@ -20,6 +20,11 @@ use crate::merge::{count, is_valid, merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
 use crate::{Error, Options, Warning};
 
+mod own;
+
+use own::Own;
+pub use own::class_of_path;
+
 /// Unions next to other keywords are multiplied out up to this many combinations.
 const MAX_COMBINATIONS: usize = 64;
 /// Deeper nesting (only possible in pathological documents) becomes `Any`.
@@ -127,6 +132,7 @@ pub fn lower<'a>(
         arena,
         options,
         names: TypeNames::new(base.transpose()?),
+        own: Own::new(options)?,
         slots: Vec::new(),
         by_ref: HashMap::new(),
         memo: HashMap::new(),
@@ -143,7 +149,9 @@ pub fn lower<'a>(
             lowerer.names.reserve(base);
         }
     }
+    lowerer.reserve_names()?;
     let names = lowerer.register()?;
+    lowerer.apply_own(&names)?;
     let mut next = 0;
     // References to other places in the document add definitions while this runs.
     while next < lowerer.slots.len() {
@@ -151,10 +159,12 @@ pub fn lower<'a>(
         next += 1;
     }
     lowerer.report_unresolved();
+    lowerer.report_unused_formats();
 
     let defs = lowerer.slots.into_iter().map(|slot| slot.def).collect();
     Ok(Module {
         defs,
+        own_types: lowerer.own.paths,
         names,
         warnings: lowerer.warnings.into_iter().collect(),
         any_of: lowerer.any_of,
@@ -329,6 +339,7 @@ struct Lowerer<'a> {
     arena: &'a Arena<Value>,
     options: &'a Options,
     names: TypeNames,
+    own: Own<'a>,
     slots: Vec<Slot<'a>>,
     by_ref: HashMap<String, DefId>,
     /// Types of inline schemas, so that a property reached twice gives one class.
@@ -393,6 +404,12 @@ impl<'a> Lowerer<'a> {
             // A name that was asked for goes first, others after those of the definitions.
             let name = self.options.class_name.as_deref();
             names.push(name.map(|name| self.names.take(name)));
+        }
+        // One with an own type needs no name, so another can have it.
+        for (named, name) in schemas.iter().zip(&mut names) {
+            if self.options.types.iter().any(|(key, _)| *key == named.key) {
+                *name = Some(TypeNames::candidate(&named.name));
+            }
         }
         // Schemas whose name is a class name already keep it, whatever the others are called.
         for exact in [true, false] {
@@ -629,6 +646,7 @@ impl<'a> Lowerer<'a> {
             name,
             description,
             nullable: false,
+            replaced: false,
             body: Body::Alias(Ty::ANY),
         };
         self.slots.push(Slot { schema, state, def });
@@ -693,6 +711,14 @@ impl<'a> Lowerer<'a> {
             return;
         };
         slot.state = State::Running;
+        if let Some(ty) = self.own_type(&[schema]) {
+            let slot = &mut self.slots[id.0];
+            slot.def.body = Body::Alias(ty);
+            slot.def.replaced = true;
+            slot.state = State::Done;
+            return;
+        }
+        let slot = &mut self.slots[id.0];
         let outer = std::mem::replace(&mut self.path, vec![slot.def.name.clone()]);
         let ty = self.lower(schema, &Target::Def(id));
         let ty = self.enum_definition(ty, schema, id);
@@ -1502,7 +1528,10 @@ impl<'a> Lowerer<'a> {
     ) -> Field {
         let name = pascal_case(wire);
         let name = if name.is_empty() { "Field" } else { &name };
-        let ty = self.lower_all(schemas, target, name, &format!(".{wire}"));
+        let ty = match self.own_type(schemas) {
+            Some(ty) => ty,
+            None => self.lower_all(schemas, target, name, &format!(".{wire}")),
+        };
         // "Never set": the field can only be left out.
         let ty = match ty {
             Ty::Constrained(_, constraints) if !required && impossible(&constraints) => {
@@ -1534,13 +1563,13 @@ impl<'a> Lowerer<'a> {
     /// Make a definition an enum class if it is one. Next to other types, the class gets a name
     /// of its own.
     fn enum_definition(&mut self, ty: Ty, schema: &'a Value, id: DefId) -> Ty {
-        let (null, values) = match &ty {
-            Ty::Literal(values) => (false, values),
-            Ty::Nullable(inner) if let Ty::Literal(values) = &**inner => (true, values),
-            _ => {
-                let name = format!("{}Enum", self.slots[id.0].def.name);
-                return self.inline_enum(ty, &[schema], &name);
-            }
+        let (null, inner) = match &ty {
+            Ty::Nullable(inner) => (true, &**inner),
+            ty => (false, ty),
+        };
+        let Ty::Literal(values) = inner else {
+            let name = format!("{}Enum", self.slots[id.0].def.name);
+            return self.inline_enum(ty, &[schema], &name);
         };
         let key = (vec![std::ptr::from_ref(schema)], values.clone());
         if !self.options.enum_classes || !has_class(values) || self.enums.contains_key(&key) {
@@ -1619,10 +1648,11 @@ impl<'a> Lowerer<'a> {
 
     // ---- everything else
 
-    fn check_keywords(&mut self, schema: &Value) {
+    fn check_keywords(&mut self, schema: &'a Value) {
         let Some(map) = schema.as_object() else {
             return;
         };
+        self.check_replaced(schema);
         // Most schemas have none of them: one pass instead of a lookup for each.
         let checked = |(key, value): (&String, &Value)| {
             let key = key.as_str();
@@ -1677,7 +1707,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Check a schema that becomes a part of a type; one with a name has warnings of its own.
-    fn check_member(&mut self, schema: &Value) {
+    fn check_member(&mut self, schema: &'a Value) {
         if reference(schema).is_none() || !self.plain_ref(schema) {
             self.check_keywords(schema);
         }
@@ -1718,7 +1748,19 @@ impl<'a> Lowerer<'a> {
             }
             return Ty::ANY;
         }
-        let types = types.iter().map(|name| match *name {
+        let formatted = |name: &str| matches!(name, "string" | "integer" | "number");
+        let scalar = types.iter().any(|name| formatted(name));
+        let own = scalar.then(|| self.format_type(schema)).flatten();
+        let types = types.iter().map(|name| match (*name, &own) {
+            (name, Some(own)) if formatted(name) => own.clone(),
+            (name, _) => self.lower_type(name, schema, target),
+        });
+        let types = types.collect();
+        Ty::union(types, None)
+    }
+
+    fn lower_type(&mut self, name: &str, schema: &'a Value, target: &Target) -> Ty {
+        match name {
             "string" => self.lower_string(schema),
             "integer" => {
                 if let Some(step) = schema.get("multipleOf")
@@ -1758,9 +1800,7 @@ impl<'a> Lowerer<'a> {
                 self.warn(format!("unknown type {other:?}: accepts anything"));
                 Ty::ANY
             }
-        });
-        let types = types.collect();
-        Ty::union(types, None)
+        }
     }
 
     /// `None` if the values can't be a `Literal`; then the type around them is used.
@@ -1799,19 +1839,7 @@ impl<'a> Lowerer<'a> {
     fn lower_string(&mut self, schema: &Value) -> Ty {
         let format = schema.get("format").and_then(Value::as_str);
         let atom = match format {
-            Some(format) if self.options.formats => match format {
-                "date-time" => Atom::DateTime,
-                "date" => Atom::Date,
-                "time" => Atom::Time,
-                "uuid" | "uuid4" => Atom::Uuid,
-                "uri" | "url" => Atom::Url,
-                "ipv4" => Atom::Ipv4,
-                "ipv6" => Atom::Ipv6,
-                "byte" => Atom::Base64,
-                "binary" => Atom::Bytes,
-                "decimal" => Atom::Decimal,
-                _ => Atom::Str,
-            },
+            Some(format) if self.options.formats => format_atom(format).unwrap_or(Atom::Str),
             Some("binary") => Atom::Bytes,
             _ => Atom::Str,
         };
@@ -2031,6 +2059,23 @@ fn constant_descriptions(schema: &Value) -> Option<String> {
         lines.push(format!("- {}: {text}", values.join(", ")));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The type for the `format` of a string.
+fn format_atom(format: &str) -> Option<Atom> {
+    Some(match format {
+        "date-time" => Atom::DateTime,
+        "date" => Atom::Date,
+        "time" => Atom::Time,
+        "uuid" | "uuid4" => Atom::Uuid,
+        "uri" | "url" => Atom::Url,
+        "ipv4" => Atom::Ipv4,
+        "ipv6" => Atom::Ipv6,
+        "byte" => Atom::Base64,
+        "binary" => Atom::Bytes,
+        "decimal" => Atom::Decimal,
+        _ => return None,
+    })
 }
 
 /// Whether no length is left, as in `minLength: 1, maxLength: 0` for "never set".

@@ -51,10 +51,10 @@ class Generated:
     warnings: list[Warning] = field(default_factory=list)
     """Where the models accept more than the document says."""
     names: dict[str, str] = field(default_factory=dict)
-    """The class or type alias of each named schema; a JSON Schema itself has the name `#`,
-    schemas of operations have their JSON pointer, parameters that of the operation and their place
-    (`#/paths/~1pets/get/parameters/query`), and schemas of other documents the reference that leads
-    to them (`common.yaml#/$defs/Money`)."""
+    """The class or type alias of each named schema, but for those with one of the `types`; a JSON
+    Schema itself has the name `#`, schemas of operations have their JSON pointer, parameters that
+    of the operation and their place (`#/paths/~1pets/get/parameters/query`), and schemas of other
+    documents the reference that leads to them (`common.yaml#/$defs/Money`)."""
     types: str | None = None
     """The source of the module `types_module`, if there is one."""
 
@@ -120,6 +120,9 @@ def generate(
     base: str | os.PathLike[str] | None = None,
     merge_classes: bool = False,
     enum_classes: bool = False,
+    names: Mapping[str, str] | None = None,
+    types: Mapping[str, str] | None = None,
+    format_types: Mapping[str, str] | None = None,
     constant_defaults: bool = False,
     descriptions: bool = True,
     snake_case: bool = False,
@@ -149,6 +152,12 @@ def generate(
         merge_classes: Whether inline objects that are the same share a class
         enum_classes: Whether enums with several values are `StrEnum`, `IntEnum` and `Enum`
             classes instead of `Literal`s
+        names: Names for the classes of schemas, by the keys of `Generated.names`:
+            `{"simple-user": "User"}`
+        types: Dotted paths of types to import instead of generating a schema, or for one of its
+            properties, by the same keys: `{"Money": "shop.Money", "Pet.tag": "shop.Tag"}`
+        format_types: Dotted paths of types to import for string and number formats:
+            `{"date-time": "datetime.datetime"}`
         constant_defaults: Whether required constants have their value as default, so that code
             doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
@@ -170,7 +179,8 @@ def generate(
 
     Raises:
         OxmodelError: If the source is neither an OpenAPI document with component schemas nor a
-            JSON Schema, has values JSON doesn't have, or a name is not valid
+            JSON Schema, has values JSON doesn't have, or a name, a key or the path of a type is
+            not valid
         OSError: If the source can't be read or the folder of `base` doesn't exist
     """
     name = None
@@ -186,7 +196,7 @@ def generate(
             name = path.name
             data = path.read_bytes()
             base = path if base is None else base
-    code, warnings, names, types = _generate(
+    code, warnings, found, types_code = _generate(
         data,
         class_name=class_name,
         base_class=base_class,
@@ -196,6 +206,9 @@ def generate(
         base=None if base is None else str(base),
         merge_classes=merge_classes,
         enum_classes=enum_classes,
+        names=list((names or {}).items()),
+        types=list((types or {}).items()),
+        format_types=list((format_types or {}).items()),
         constant_defaults=constant_defaults,
         descriptions=descriptions,
         snake_case=snake_case,
@@ -206,7 +219,7 @@ def generate(
         types_module=types_module,
         source_name=name,
     )
-    return Generated(code, [Warning(*warning) for warning in warnings], dict(names), types)
+    return Generated(code, [Warning(*warning) for warning in warnings], dict(found), types_code)
 
 
 @overload

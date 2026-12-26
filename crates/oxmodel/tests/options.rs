@@ -1,6 +1,6 @@
 //! Options that change what the models look like. `crates/oxmodel-py/tests` checks the behavior.
 
-use oxmodel::{Generated, Options, generate};
+use oxmodel::{Error, Generated, Options, generate};
 use serde_json::{Value, json};
 
 fn run(schemas: &Value, options: &Options) -> Generated {
@@ -235,4 +235,155 @@ class Car(BaseModel):
     );
     let types = generated.types.expect("the other module");
     assert!(types.contains("class CarGear(StrEnum):") && !types.contains("pydantic"));
+}
+
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    let pairs = pairs.iter();
+    pairs.map(|(a, b)| ((*a).into(), (*b).into())).collect()
+}
+
+#[test]
+fn own_types_and_names() {
+    let schemas = json!({
+        "simple-user": {"type": "object", "required": ["cash"], "properties": {
+            "cash": refer("Money"),
+            "at": {"type": "string", "format": "date-time", "default": "2024-01-01T00:00:00Z"},
+            "size": {"type": ["integer", "null"], "format": "bytes", "minimum": 0},
+            // As much as for the usual types, a default has to be valid.
+            "until": {"type": "string", "format": "date-time", "default": ""},
+        }},
+        // This name and that of an imported type are taken.
+        "User": {"type": "object", "properties": {"Money": {"type": "string"}}},
+        "money": {"type": "object", "properties": {
+            "Path": {"type": "string"}, "a.b": {"type": ["string", "null"]}}},
+        "Money": {"type": ["object", "null"], "not": {}, "properties": {"units": {"type": "integer"}}},
+        "Price": {"allOf": [refer("Money"), {"properties": {"net": {"type": "boolean"}}}]},
+        "a.b": {"allOf": [refer("money"), {"properties": {"a.b": {"maxLength": 3}}}]},
+    });
+    let options = Options {
+        names: pairs(&[("simple-user", "User")]),
+        types: pairs(&[("Money", "shop.Money"), ("money.a.b", "pathlib.Path")]),
+        format_types: pairs(&[
+            ("date-time", "datetime.datetime"),
+            ("bytes", "shop.Size"),
+            ("nope", "shop.Nope"),
+        ]),
+        ..Options::default()
+    };
+    let generated = run(&schemas, &options);
+    check(
+        generated.code.split_once("annotations\n\n").expect("one").1,
+        r#"
+from datetime import datetime
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+from shop import Money, Size
+
+
+class User(BaseModel):
+    cash: Money | None
+    at: datetime = Field(default="2024-01-01T00:00:00Z", validate_default=True)
+    size: Size | None = None
+    until: datetime | None = None
+
+
+class User2(BaseModel):
+    Money: str | None = None
+
+
+class Money2(BaseModel):
+    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+    path: str | None = Field(default=None, alias="Path")
+    a_b: Path | None = Field(default=None, alias="a.b")
+
+
+class Price(BaseModel):
+    units: int | None = None
+    net: bool | None = None
+
+
+class AB(Money2):
+    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+    a_b: Path | None = Field(default=None, alias="a.b")
+"#,
+    );
+    let names: Vec<_> = generated.names.iter().map(|(key, _)| &**key).collect();
+    assert_eq!(names, ["simple-user", "User", "money", "Price", "a.b"]);
+    let warnings = generated.warnings.iter().map(ToString::to_string);
+    let mut warnings: Vec<_> = warnings.collect();
+    warnings.sort();
+    assert_eq!(
+        warnings,
+        [
+            "Price: `not` is not checked",
+            r#"User.size: limits and pattern next to format "bytes" are not checked"#,
+            r#"User.until: default "" does not match the type: left out"#,
+            r#"format "nope": no schema has it: its type is not used"#,
+        ]
+    );
+}
+
+#[test]
+fn own_types_and_names_that_can_not_be() {
+    let schemas = json!({"A": {"type": "object", "properties": {"x": {}}}, "B": {}, "f": {}});
+    let document = json!({"openapi": "3.1.0", "components": {"schemas": schemas}}).to_string();
+    let error = |names: &[(&str, &str)], types: &[(&str, &str)], formats: &[(&str, &str)]| {
+        let options = Options {
+            names: pairs(names),
+            types: pairs(types),
+            format_types: pairs(formats),
+            base_class: Some("base.Base".into()),
+            enum_classes: true,
+            ..Options::default()
+        };
+        generate(document.as_bytes(), &options).err()
+    };
+    for (names, types, formats) in [
+        (&[("C", "X")][..], &[][..], &[][..]),
+        (&[("A.x", "X")], &[], &[]),
+        (&[("A", "x")], &[], &[]),
+        (&[("A", "X\nimport os")], &[], &[]),
+        (&[("A", "None")], &[], &[]),
+        (&[("A", "BaseModel")], &[], &[]),
+        (&[("A", "StrEnum")], &[], &[]),
+        (&[("A", "Base")], &[], &[]),
+        (&[("A", "X"), ("B", "X")], &[], &[]),
+        (&[("A", "X"), ("A", "Y")], &[], &[]),
+        (&[("A", "X")], &[("B", "a.X")], &[]),
+        (&[], &[("C", "a.X")], &[]),
+        (&[], &[("A.y", "a.X")], &[]),
+        (&[], &[("A", "X")], &[]),
+        (&[], &[("A", "a.X; import os")], &[]),
+        (&[], &[("A", "a.class")], &[]),
+        (&[], &[("A", "a.str")], &[]),
+        (&[], &[("A", "a.re")], &[]),
+        (&[], &[("A", "a.\u{ff26}ield")], &[]),
+        (&[], &[("A", "a.X")], &[("date", "b.X")]),
+        (&[], &[("A", "other.Base")], &[]),
+        (&[], &[], &[("date", "date")]),
+    ] {
+        let error = error(names, types, formats);
+        assert!(
+            matches!(error, Some(Error::Own { .. })),
+            "{names:?} {types:?} {formats:?}: {error:?}"
+        );
+    }
+    let fine = &[("A", "decimal.Decimal"), ("B", "base.Base")];
+    assert!(error(&[], fine, &[("uuid", "uuid.UUID"), ("x", "builtins.str")]).is_none());
+}
+
+#[test]
+fn a_name_for_a_json_schema_itself() {
+    let schema = br##"{"title": "Old", "properties": {"next": {"$ref": "#"}}}"##;
+    let mut options = Options {
+        names: pairs(&[("#", "Node")]),
+        ..Options::default()
+    };
+    let code = generate(schema, &options).expect("a schema").code;
+    assert!(code.ends_with("class Node(BaseModel):\n    next: Node | None = None\n"));
+    options.class_name = Some("Other".into());
+    assert!(generate(schema, &options).is_err());
 }

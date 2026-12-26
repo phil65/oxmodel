@@ -46,6 +46,13 @@ pub struct Options {
     /// Write `StrEnum`, `IntEnum` and `Enum` classes for enums with several values, instead of
     /// `Literal`s.
     pub enum_classes: bool,
+    /// Names for the classes and aliases of schemas, by the key they have in [`Generated::names`].
+    pub names: Vec<(String, String)>,
+    /// Dotted paths of types to use instead of schemas (`Pet`) or their properties (`Pet.tag`),
+    /// with the keys of [`Generated::names`].
+    pub types: Vec<(String, String)>,
+    /// Dotted paths of types for the `format` of texts and numbers.
+    pub format_types: Vec<(String, String)>,
     /// Give required constants (`const`, an `enum` of one value) their value as default.
     pub constant_defaults: bool,
     /// Write descriptions as docstrings and `Field(description=...)`.
@@ -82,6 +89,9 @@ impl Default for Options {
             parameters: false,
             merge_classes: false,
             enum_classes: false,
+            names: Vec::new(),
+            types: Vec::new(),
+            format_types: Vec::new(),
             constant_defaults: false,
             descriptions: true,
             snake_case: false,
@@ -119,7 +129,8 @@ pub struct Generated {
     pub types: Option<String>,
     /// Where the models accept more than the document says, in document order.
     pub warnings: Vec<Warning>,
-    /// The class or type alias of each named schema: (schema name, Python name). A JSON Schema
+    /// The class or type alias of each named schema: (schema name, Python name), but for those
+    /// with an own type. A JSON Schema
     /// itself has the name `#`, schemas of operations have their pointer, parameters that of the
     /// operation and their place (`#/paths/~1pets/get/parameters/query`). Those of other documents
     /// have the reference that leads to them from the input (`common.yaml#/$defs/Money`).
@@ -160,7 +171,10 @@ fn generate_from<'l>(
     let arena = typed_arena::Arena::new();
     let mut module = lower::lower(&document, &arena, options)?;
     finalize::finalize(&mut module, options);
-    let order = order::order(&module);
+    let mut order = order::order(&module);
+    order.retain(|id| !module.def(*id).replaced);
+    let defs = &module.defs;
+    module.names.retain(|(_, id)| !defs[id.0].replaced);
     let base = options.base_class.as_deref();
     let base = base.and_then(|path| lower::split_path(path).ok());
     finalize::rename_builtins(&mut module, &order, base.map(|(_, name)| name));

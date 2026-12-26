@@ -131,7 +131,8 @@ impl<'a> Overlaps<'a> {
     }
 
     fn members_meet(&mut self, a: &'a Ty, b: &'a Ty) -> bool {
-        if matches!(a, Ty::Atom(Atom::Any)) || matches!(b, Ty::Atom(Atom::Any)) {
+        let anything = |ty: &Ty| matches!(ty, Ty::Atom(Atom::Any) | Ty::Own(_, None));
+        if anything(a) || anything(b) {
             return true;
         }
         match (self.module.constants(a), self.module.constants(b)) {

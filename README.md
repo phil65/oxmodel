@@ -153,6 +153,37 @@ class Pet(BaseModel):
 - **So are enums in a union with types that could take their values**: for `PetTime | dt.time`, Pydantic would turn an
   enum value `12:30` into the time `12:30:00`. An `Enum` of strings and integers is a `Literal` of its values there.
 
+## Own types and names
+
+```console
+$ oxmodel openapi.yaml --name simple-user=User --type Money=shop.Money --type Pet.photo=pathlib.Path \
+    --format-type date-time=datetime.datetime
+```
+
+```python
+oxmodel.generate(
+    Path("openapi.yaml"),
+    names={"simple-user": "User"},
+    types={"Money": "shop.Money", "Pet.photo": "pathlib.Path"},
+    format_types={"date-time": "datetime.datetime"},
+)
+```
+
+- **`--name`** gives the class or alias of a schema another name, and with it the inline classes in it. If another schema
+  is called like this already, that one gets a number.
+- **`--type`** imports a type instead of generating the schema, which then isn't in `generated.names`, or uses it for
+  one property. This goes for all classes that take over the property, too. A class that `allOf` makes from a schema
+  with an own type has its fields, but doesn't derive from the type.
+- **`--format-type`** is for the `format` of strings, integers and numbers, known ones and others. It works with
+  `--no-formats`, too: then all others are `str`.
+- **The keys are those of `generated.names`** (`Pet`, `#/paths/~1pets/get/parameters/query`, `common.yaml#/$defs/Money`),
+  for properties with a dot and their name. A key that doesn't exist is an error, a format that no schema has is a
+  warning.
+- **The type has to be one that Pydantic can validate.** What it accepts is up to it, and so are limits next to the
+  format (with a warning) and whether defaults are valid. Only `| None` still comes from the schema.
+- Two types with the same name, or with one that the generated code needs itself (`Field`), have to be imported from a
+  module of yours that calls them something else.
+
 ## Several files
 
 If the input is a file, references may lead to other files, JSON or YAML: `./schemas/pet.yaml`,
@@ -220,6 +251,9 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--base specs/` | `base=` | file, folder or URL that references are relative to, instead of the input file |
 | `--merge-classes` | `merge_classes=True` | one class for inline objects that are the same |
 | `--enum-classes` | `enum_classes=True` | `StrEnum`, `IntEnum` and `Enum` classes instead of `Literal`s with several values |
+| `--name simple-user=User` | `names={...}` | names for the classes of schemas |
+| `--type Money=shop.Money` | `types={...}` | types to import instead of generating a schema, or for a property (`Pet.photo`) |
+| `--format-type date-time=datetime.datetime` | `format_types={...}` | types to import for formats |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |
@@ -249,7 +283,7 @@ oxmodel is young and does one thing. If you need more,
 
 - Only Pydantic v2 `BaseModel`: no dataclasses, `TypedDict` or `msgspec`.
 - One module; schema names with dots (`billing.alert`) don't become packages.
-- No templates, no hooks for own types or names.
+- No templates.
 - `title`, `examples`, `readOnly` / `writeOnly` and `x-*` extensions are not in the models.
 
 **Validation: where the models accept more than the schema**

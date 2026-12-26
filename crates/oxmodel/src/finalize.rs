@@ -7,13 +7,19 @@ use serde_json::Value;
 
 use crate::enums::{settle_tags, settle_union};
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
-use crate::lower::integer_bound;
+use crate::lower::{class_of_path, integer_bound};
 use crate::names::{TypeNames, field_name, is_builtin};
 use crate::overlap::keep_properties;
 use crate::pattern::{Spelling, portable, python_reads};
 use crate::{Options, Warning};
 
 pub fn finalize(module: &mut Module, options: &Options) {
+    if module.defs.iter().any(|def| def.replaced) {
+        map_types(module, |module, ty| match ty {
+            Ty::Named(id) if module.def(id).replaced => behind_aliases(module, &ty).clone(),
+            ty => ty,
+        });
+    }
     if options.merge_classes {
         merge_classes(module);
     }
@@ -117,18 +123,19 @@ fn order_string_formats(module: &Module, mut union: Union) -> Union {
         };
         matches!(
             base,
-            Ty::Atom(
-                Atom::Date
-                    | Atom::DateTime
-                    | Atom::Time
-                    | Atom::Uuid
-                    | Atom::Url
-                    | Atom::Ipv4
-                    | Atom::Ipv6
-                    | Atom::Base64
-                    | Atom::Bytes
-                    | Atom::Decimal
-            )
+            Ty::Own(..)
+                | Ty::Atom(
+                    Atom::Date
+                        | Atom::DateTime
+                        | Atom::Time
+                        | Atom::Uuid
+                        | Atom::Url
+                        | Atom::Ipv4
+                        | Atom::Ipv6
+                        | Atom::Base64
+                        | Atom::Bytes
+                        | Atom::Decimal
+                )
         )
     };
     let is_decimal = |ty: &Ty| match inner(module, ty) {
@@ -276,6 +283,7 @@ fn break_alias_cycles(module: &mut Module) {
             Ty::Atom(_)
             | Ty::Literal(_)
             | Ty::Members(_)
+            | Ty::Own(..)
             | Ty::List(_)
             | Ty::Tuple(_)
             | Ty::Dict(_) => {}
@@ -457,6 +465,7 @@ fn families(module: &Module) -> Vec<Family> {
                 Ty::Tuple(_) => "tuple",
                 Ty::Dict(_) => "dict",
                 Ty::Named(id) | Ty::Members(id) => &module.def(*id).name,
+                Ty::Own(index, _) => class_of_path(&module.own_types[*index]),
                 Ty::Constrained(_, constraints)
                     if constraints
                         .iter()
@@ -584,6 +593,9 @@ pub fn rename_builtins(module: &mut Module, order: &[DefId], base: Option<&str>)
         return;
     }
     let mut names = TypeNames::new(base);
+    for path in &module.own_types {
+        names.reserve(class_of_path(path));
+    }
     for def in &module.defs {
         names.reserve(&def.name);
         // A field would hide the type.
@@ -770,6 +782,10 @@ pub fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
         },
         Ty::Literal(values) => plain(values.contains(value)),
         Ty::Members(_) => plain(module.constants(ty).is_some_and(|all| all.contains(value))),
+        // Only Pydantic knows. `null` has been taken care of.
+        Ty::Own(..) if value.is_null() => Fit::No,
+        Ty::Own(_, Some(atom)) => fit(&Ty::Atom(*atom), value),
+        Ty::Own(..) => Fit::Validated,
         Ty::Constrained(inner, constraints) => {
             let decimal = matches!(**inner, Ty::Atom(Atom::Decimal | Atom::NumberDecimal));
             if constraints.iter().all(|constraint| match constraint {

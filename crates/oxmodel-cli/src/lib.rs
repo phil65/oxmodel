@@ -48,6 +48,17 @@ struct Args {
     /// Write `StrEnum`, `IntEnum` and `Enum` classes instead of `Literal`s with several values
     #[arg(long)]
     enum_classes: bool,
+    /// Name for the class of a schema (repeatable). The key is the name of the schema in the
+    /// document, or whatever it has in `Generated.names`
+    #[arg(long = "name", value_name = "KEY=CLASS", value_parser = pair)]
+    names: Vec<(String, String)>,
+    /// Type to import instead of generating a schema (`Money`) or for a property (`Pet.tag`), with
+    /// the same keys (repeatable)
+    #[arg(long = "type", value_name = "KEY=PACKAGE.TYPE", value_parser = pair)]
+    types: Vec<(String, String)>,
+    /// Type to import for a string or number format, such as `date-time` (repeatable)
+    #[arg(long = "format-type", value_name = "FORMAT=PACKAGE.TYPE", value_parser = pair)]
+    format_types: Vec<(String, String)>,
     /// Give required constants their value as default, so that code doesn't have to pass them
     #[arg(long)]
     constant_defaults: bool,
@@ -79,6 +90,12 @@ struct Args {
     /// Don't print warnings
     #[arg(short, long)]
     quiet: bool,
+}
+
+/// `KEY=VALUE`. A key may have a `=` in it, names and paths don't.
+fn pair(text: &str) -> Result<(String, String), &'static str> {
+    let (key, value) = text.rsplit_once('=').ok_or("there is no `=` in it")?;
+    Ok((key.into(), value.into()))
 }
 
 /// Run the command with its arguments (the program name first) and return the exit code.
@@ -117,6 +134,9 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         parameters: args.parameters,
         merge_classes: args.merge_classes,
         enum_classes: args.enum_classes,
+        names: args.names.clone(),
+        types: args.types.clone(),
+        format_types: args.format_types.clone(),
         constant_defaults: args.constant_defaults,
         descriptions: !args.no_descriptions,
         snake_case: args.snake_case,

@@ -88,6 +88,9 @@ pub enum Ty {
     Named(DefId),
     /// A `Literal` of all members of an enum class, set by `finalize`.
     Members(DefId),
+    /// A type of the options, an index of [`Module::own_types`], and what it stands for if that is
+    /// a known format.
+    Own(usize, Option<Atom>),
     Constrained(Box<Ty>, Vec<Constraint>),
     Nullable(Box<Ty>),
     Union(Union),
@@ -183,7 +186,11 @@ impl Ty {
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a Self)) {
         f(self);
         match self {
-            Self::Atom(_) | Self::Literal(_) | Self::Named(_) | Self::Members(_) => {}
+            Self::Atom(_)
+            | Self::Literal(_)
+            | Self::Named(_)
+            | Self::Members(_)
+            | Self::Own(..) => {}
             Self::List(inner)
             | Self::Dict(inner)
             | Self::Constrained(inner, _)
@@ -196,7 +203,11 @@ impl Ty {
     /// Rebuild the type inside out.
     pub fn map(self, f: &mut impl FnMut(Self) -> Self) -> Self {
         let mapped = match self {
-            Self::Atom(_) | Self::Literal(_) | Self::Named(_) | Self::Members(_) => self,
+            Self::Atom(_)
+            | Self::Literal(_)
+            | Self::Named(_)
+            | Self::Members(_)
+            | Self::Own(..) => self,
             Self::List(inner) => Self::List(Box::new(inner.map(f))),
             Self::Dict(inner) => Self::Dict(Box::new(inner.map(f))),
             Self::Constrained(inner, c) => Self::Constrained(Box::new(inner.map(f)), c),
@@ -275,6 +286,8 @@ pub struct Def {
     pub description: Option<String>,
     /// The schema of a class also allows `null`: every use of the class does.
     pub nullable: bool,
+    /// It has an own type instead: the alias for it is not written.
+    pub replaced: bool,
     pub body: Body,
 }
 
@@ -289,6 +302,8 @@ impl Def {
 
 pub struct Module {
     pub defs: Vec<Def>,
+    /// Dotted paths of the types that are imported because of the options.
+    pub own_types: Vec<String>,
     /// The schemas that have a name in the document.
     pub names: Vec<(String, DefId)>,
     pub warnings: Vec<Warning>,

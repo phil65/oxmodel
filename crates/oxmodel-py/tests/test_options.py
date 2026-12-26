@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import subprocess
 import sys
+from decimal import Decimal
 from enum import IntEnum, StrEnum
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import oxmodel
 import pytest
 from pydantic import TypeAdapter, ValidationError
 from test_oxmodel import document, load, ref
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 ENUMS: dict[str, Any] = {
     "Kind": {"enum": ["cat", "dog"]},
@@ -79,6 +79,68 @@ def test_enum_classes_in_unions(members: list[dict[str, Any]]):
         for value in found or []:
             text = json.dumps(value)
             assert adapter.dump_json(adapter.validate_json(text)).decode() == text
+
+
+def test_own_types_and_names():
+    source = document(
+        {
+            "Money": {"type": "string"},
+            "Kind": {"enum": ["a", "b"]},
+            "simple-user": {
+                "type": "object",
+                "required": ["cash"],
+                "properties": {
+                    "cash": ref("Money"),
+                    "born": {
+                        "type": "string",
+                        "format": "date-time",
+                        "default": "2024-01-02T03:04:05Z",
+                    },
+                    "home": {"type": "string"},
+                    "all": {"type": "array", "items": ref("Money"), "default": ["1.5"]},
+                    "kind": {"anyOf": [ref("Kind"), ref("Money")]},
+                },
+            },
+        }
+    )
+    source["paths"] = {
+        "/a": {"get": {"parameters": [{"name": "x", "in": "query", "schema": {"type": "string"}}]}}
+    }
+    query = "#/paths/~1a/get/parameters/query"
+    generated = oxmodel.generate(
+        source,
+        parameters=True,
+        enum_classes=True,
+        names={"simple-user": "User", query: "Query"},
+        types={
+            "Money": "decimal.Decimal",
+            "simple-user.home": "pathlib.Path",
+            f"{query}.x": "pathlib.Path",
+        },
+        format_types={"date-time": "datetime.datetime"},
+    )
+    assert generated.warnings == []
+    assert generated.names == {"Kind": "Kind", "simple-user": "User", query: "Query"}
+    types = generated.load()
+    user = types["simple-user"].model_validate({"cash": "1.50", "home": "/tmp"})
+    assert user.cash == Decimal("1.50")
+    assert user.home == Path("/tmp")
+    assert user.born == dt.datetime(2024, 1, 2, 3, 4, 5, tzinfo=dt.UTC)
+    assert user.all == [Decimal("1.5")]
+    assert types[query](x="/a").x == Path("/a")
+    with pytest.raises(oxmodel.OxmodelError, match="no schema has this key"):
+        oxmodel.generate(source, names={"SimpleUser": "User"})
+
+
+def test_own_types_on_the_command_line(tmp_path: Path):
+    source = tmp_path / "api.json"
+    source.write_text(json.dumps(document({"a=b": {"type": "object", "properties": {"x": {}}}})))
+    command = [sys.executable, "-m", "oxmodel", str(source), "--name", "a=b=Pair"]
+    command += ["--type", "a=b.x=pathlib.Path"]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert "class Pair(BaseModel):\n    x: Path | None = None" in result.stdout
+    result = subprocess.run([*command, "--type", "x"], capture_output=True, text=True, check=False)
+    assert result.returncode == 2
 
 
 def test_code_with_options_is_formatted_like_ruff(tmp_path: Path):

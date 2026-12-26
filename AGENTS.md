@@ -20,6 +20,7 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
     members, unions). `plan_object` decides between base class, flattening and `dict`;
     `distribute` multiplies out unions next to other keywords; `merge` combines scalar schemas.
+    `lower/own`: own types and names from the options.
   - `ir`: types, classes, aliases.
   - `overlap`: which classes have to keep unknown properties, as a value may match several members of an `anyOf`.
   - `finalize`: what needs all definitions: identical classes (option), `overlap`, numbers next to boolean literals, `null` of referenced classes, regex engines, field names,
@@ -66,6 +67,8 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 - **A document from the web never makes oxmodel read a file**, and neither does one without a location
   (`Source::is_local` in `external`; tests `the_web_never_leads_to_a_file`).
 - **No path of this computer in the output**: a label is what the references say (`Linker::label`).
+- **Names and paths in the options are checked** before they get into the code (`lower/own`), and none can collide with
+  what the module imports (`names::home`).
 - **Text from the document is data.** It gets into the code through `python::string`, `python::docstring` and
   `names` only; the test `text_from_the_document_stays_text` covers it.
 - **No value changes silently**: a format becomes a Python type only if that keeps the value (`duration` is `str`). The

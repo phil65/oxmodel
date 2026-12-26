@@ -31,6 +31,22 @@ const RESERVED_TYPES: &[&str] = &[
     "UUID",
 ];
 
+/// The module a name is from that generated code reads: nothing else can be imported with it.
+pub fn home(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Annotated" | "Any" | "Literal" => "typing",
+        "Decimal" => "decimal",
+        "Enum" | "IntEnum" | "StrEnum" => "enum",
+        "IPv4Address" | "IPv6Address" => "ipaddress",
+        "UUID" => "uuid",
+        "bool" | "bytes" | "dict" | "float" | "int" | "list" | "str" | "tuple" => "builtins",
+        // Names for whole modules.
+        "dt" | "re" => "",
+        name if RESERVED_TYPES.contains(&name) => "pydantic",
+        _ => return None,
+    })
+}
+
 /// The builtins of Python 3.15 that a class can have the name of.
 const BUILTINS: &[&str] = &[
     "ArithmeticError",
