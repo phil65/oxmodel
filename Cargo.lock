@@ -443,7 +443,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "oxmodel"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fancy-regex",
  "indexmap",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "oxmodel-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "mimalloc",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "oxmodel-py"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "mimalloc",
  "oxmodel",
