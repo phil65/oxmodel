@@ -773,6 +773,34 @@ def test_union_of_decimal_and_number_keeps_json_integers():
     assert adapter.dump_json(adapter.validate_json('"1.5"')) == b'"1.5"'
 
 
+def test_all_of_with_lengths_and_additional_properties():
+    limits = [{"type": "object", "maxProperties": 2}, {"type": "object", "minProperties": 1}]
+    numbers = [{"type": "integer", "minimum": 10}, {"type": "integer", "maximum": 20}]
+    module = load(
+        {
+            "Lengths": {"type": "object", "properties": {"d": {"allOf": limits}}},
+            "Range": {"allOf": [{"type": "object", "additionalProperties": n} for n in numbers]},
+            "Closed": {
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            "Child": {"allOf": [ref("Closed"), {"type": "object", "additionalProperties": True}]},
+        }
+    )
+    assert module.Lengths(d={"a": 1}).d == {"a": 1}
+    assert TypeAdapter(module.Range).validate_python({"a": 15}) == {"a": 15}
+    for ty, value in [
+        (module.Lengths, {"d": {}}),
+        (module.Lengths, {"d": {"a": 1, "b": 2, "c": 3}}),
+        (module.Range, {"a": 5}),
+        (module.Range, {"a": 25}),
+        (module.Child, {"a": "x", "b": 1}),
+    ]:
+        with pytest.raises(ValidationError):
+            TypeAdapter(ty).validate_python(value)
+
+
 @pytest.mark.parametrize("step", [0, 0.0, -1, -0.5])
 @pytest.mark.parametrize("kind", ["integer", "number"])
 def test_steps_that_mean_nothing(kind: str, step: float):

@@ -1676,3 +1676,63 @@ fn limits_that_mean_nothing() {
         [""; 0]
     );
 }
+
+#[test]
+fn additional_properties_in_all_of() {
+    let extra = |schema: Value| json!({"type": "object", "additionalProperties": schema});
+    let low = extra(json!({"type": "integer", "minimum": 10}));
+    let high = extra(json!({"type": "integer", "maximum": 20}));
+    let base = |schema: &Value| {
+        let mut schema = schema.clone();
+        schema["properties"] = json!({"a": {"type": "string"}});
+        schema
+    };
+    let closed = base(&extra(json!(false)));
+    let child = |name: &str, own: &Value| json!({"allOf": [{"$ref": format!("#/components/schemas/{name}")}, own]});
+    check(
+        &body(&json!({
+            "Both": {"allOf": [low, high]},
+            "Patterns": {"allOf": [low, {"type": "object", "patternProperties": {"^x": {}}}]},
+            "Closed": closed,
+            "Text": child("Closed", &extra(json!({"type": "string"}))),
+            "Open": child("Closed", &extra(json!(true))),
+            "Low": base(&low),
+            "Same": child("Low", &low),
+            "Range": child("Low", &high),
+        })),
+        r#"
+type Both = dict[str, Annotated[int, Field(ge=10, le=20)]]
+
+type Patterns = dict[str, Annotated[int, Field(ge=10)]]
+
+
+class Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    a: str | None = None
+
+
+type Text = Closed
+
+type Open = Closed
+
+
+class Low(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    __pydantic_extra__: dict[str, Annotated[int, Field(ge=10)]] = Field(init=False)
+    a: str | None = None
+
+
+type Same = Low
+
+
+class Range(Low):
+    model_config = ConfigDict(extra="allow")
+
+    __pydantic_extra__: dict[str, Annotated[int, Field(ge=10, le=20)]] = Field(
+        init=False
+    )
+"#,
+    );
+}

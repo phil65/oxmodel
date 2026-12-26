@@ -231,6 +231,7 @@ oxmodel is young and does one thing. If you need more,
 - Pydantic converts values: `"1"` is accepted for an integer, unless you validate with `strict=True`.
 - `oneOf` accepts values that match several members.
 - Unknown properties are ignored unless the schema has `additionalProperties` (or no properties at all).
+- `additionalProperties` of one member of an `allOf` doesn't apply to the properties that other members define.
 - With a warning: constraints without a `type` (`{"minimum": 3}`), `unevaluatedItems`,
   `unevaluatedProperties` next to conditions, `not`, `if`, `dependentRequired`, `dependentSchemas`, `contains`, `propertyNames`, `patternProperties`,
   `uniqueItems`, `minProperties` / `maxProperties` next to properties, the order of `prefixItems` without a fixed length, unions of

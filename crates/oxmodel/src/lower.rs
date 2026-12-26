@@ -215,12 +215,50 @@ struct Shape<'a> {
     count: Vec<Constraint>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum ExtraSchema<'a> {
     Unspecified,
     Allow,
     Forbid,
-    Typed(&'a Value),
+    /// Schemas that all have to hold.
+    Typed(Vec<&'a Value>),
+}
+
+impl<'a> ExtraSchema<'a> {
+    /// What two schemas together say about additional properties.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Forbid, _) | (_, Self::Forbid) => Self::Forbid,
+            (Self::Typed(mut known), Self::Typed(own)) => {
+                for schema in own {
+                    if !known.contains(&schema) {
+                        known.push(schema);
+                    }
+                }
+                Self::Typed(known)
+            }
+            (Self::Typed(known), _) | (_, Self::Typed(known)) => Self::Typed(known),
+            (Self::Allow, _) | (_, Self::Allow) => Self::Allow,
+            (Self::Unspecified, Self::Unspecified) => Self::Unspecified,
+        }
+    }
+
+    /// The same for a subclass; `Unspecified` if it adds nothing to what it inherits.
+    fn in_subclass(self, base: &Self) -> Self {
+        match (base, self) {
+            (Self::Forbid, Self::Allow | Self::Typed(_)) | (Self::Typed(_), Self::Allow) => {
+                Self::Unspecified
+            }
+            (Self::Typed(known), Self::Typed(own)) => {
+                if own.iter().all(|schema| known.contains(schema)) {
+                    Self::Unspecified
+                } else {
+                    Self::Typed(known.clone()).and(Self::Typed(own))
+                }
+            }
+            (_, own) => own,
+        }
+    }
 }
 
 impl Shape<'_> {
@@ -1155,22 +1193,19 @@ impl<'a> Lowerer<'a> {
                     .get("unevaluatedProperties")
                     .filter(|_| !self.evaluates_unknown(schema, true, &mut Vec::new()))
             });
-            extra = match (extra, own) {
-                (ExtraSchema::Forbid, _) | (_, Some(Value::Bool(false))) => ExtraSchema::Forbid,
-                (known, None) => known,
-                (ExtraSchema::Typed(known), Some(Value::Bool(true))) => ExtraSchema::Typed(known),
-                (_, Some(Value::Object(map))) if !map.is_empty() => {
-                    ExtraSchema::Typed(own.expect("matched"))
-                }
-                _ => ExtraSchema::Allow,
-            };
             // The names of these are patterns, which no field can have.
-            if schema
+            let patterns = schema
                 .get("patternProperties")
-                .is_some_and(|p| p != &Value::Object(Map::new()))
-            {
-                extra = ExtraSchema::Allow;
-            }
+                .is_some_and(|p| p != &Value::Object(Map::new()));
+            extra = extra.and(match own {
+                _ if patterns => ExtraSchema::Allow,
+                None => ExtraSchema::Unspecified,
+                Some(Value::Bool(false)) => ExtraSchema::Forbid,
+                Some(Value::Object(map)) if !map.is_empty() => {
+                    ExtraSchema::Typed(own.into_iter().collect())
+                }
+                Some(_) => ExtraSchema::Allow,
+            });
         }
         Shape {
             props,
@@ -1243,6 +1278,7 @@ impl<'a> Lowerer<'a> {
                     shape.props.entry(name).or_default();
                 }
             }
+            shape.extra = shape.extra.in_subclass(&base_shape.extra);
             let same_extra = matches!(
                 (&shape.extra, &base_shape.extra),
                 (ExtraSchema::Unspecified, _)
@@ -1298,7 +1334,7 @@ impl<'a> Lowerer<'a> {
             ObjectPlan::Dict(shape) => {
                 self.warn_undefined(&shape.required);
                 let value = match shape.extra {
-                    ExtraSchema::Typed(schema) => self.lower_inner(schema, target, "Value", "{}"),
+                    ExtraSchema::Typed(schemas) => self.lower_all(&schemas, target, "Value", "{}"),
                     _ => Ty::ANY,
                 };
                 return value.dict().constrained(shape.count);
@@ -1353,7 +1389,7 @@ impl<'a> Lowerer<'a> {
             ExtraSchema::Unspecified => Extra::Unspecified,
             ExtraSchema::Allow => Extra::Allow,
             ExtraSchema::Forbid => Extra::Forbid,
-            ExtraSchema::Typed(schema) => match self.lower_inner(schema, &target, "Value", "{}") {
+            ExtraSchema::Typed(schemas) => match self.lower_all(&schemas, &target, "Value", "{}") {
                 Ty::Atom(Atom::Any) => Extra::Allow,
                 ty => Extra::Typed(ty),
             },
@@ -1383,6 +1419,27 @@ impl<'a> Lowerer<'a> {
         ty
     }
 
+    /// The same for a value that several schemas are about, which all have to hold.
+    fn lower_all(&mut self, schemas: &[&'a Value], target: &Target, name: &str, path: &str) -> Ty {
+        if let [schema] = schemas {
+            return self.lower_inner(schema, target, name, path);
+        }
+        self.path.push(path.into());
+        let name = format!("{}{name}", self.target_name(target));
+        let parts = schemas
+            .iter()
+            .filter(|s| !s.is_boolean())
+            .map(|s| Part::Full(s))
+            .collect();
+        let ty = self.lower_parts(parts, schemas[schemas.len() - 1], &Target::Inline(name));
+        self.path.pop();
+        if schemas.iter().all(|s| allows_null(s)) {
+            ty.nullable()
+        } else {
+            ty
+        }
+    }
+
     fn lower_field(
         &mut self,
         wire: &str,
@@ -1392,24 +1449,7 @@ impl<'a> Lowerer<'a> {
     ) -> Field {
         let name = pascal_case(wire);
         let name = if name.is_empty() { "Field" } else { &name };
-        let ty = if let [schema] = schemas {
-            self.lower_inner(schema, target, name, &format!(".{wire}"))
-        } else {
-            self.path.push(format!(".{wire}"));
-            let name = format!("{}{name}", self.target_name(target));
-            let parts = schemas
-                .iter()
-                .filter(|s| !s.is_boolean())
-                .map(|s| Part::Full(s))
-                .collect();
-            let ty = self.lower_parts(parts, schemas[schemas.len() - 1], &Target::Inline(name));
-            self.path.pop();
-            if schemas.iter().all(|s| allows_null(s)) {
-                ty.nullable()
-            } else {
-                ty
-            }
-        };
+        let ty = self.lower_all(schemas, target, name, &format!(".{wire}"));
         // "Never set": the field can only be left out.
         let ty = match ty {
             Ty::Constrained(_, constraints) if !required && impossible(&constraints) => {
