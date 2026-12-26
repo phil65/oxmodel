@@ -88,6 +88,9 @@ struct Args {
     /// Leave out docstrings and field descriptions
     #[arg(long)]
     no_descriptions: bool,
+    /// Write titles, examples and `x-` extensions as arguments of `Field` and `ConfigDict`
+    #[arg(long)]
+    schema_extras: bool,
     /// Use `str` for `date-time`, `uuid`, `uri` and other string formats
     #[arg(long)]
     no_formats: bool,
@@ -182,6 +185,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         only_paths: args.only_paths.clone(),
         constant_defaults: args.constant_defaults,
         descriptions: !args.no_descriptions,
+        schema_extras: args.schema_extras,
         snake_case: args.snake_case,
         camel_aliases: args.camel_aliases,
         alias_config: !args.no_alias_config,

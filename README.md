@@ -199,6 +199,23 @@ $ oxmodel openapi.yaml --operations --parameters --only-path /pets --only-path '
   `pet` stays `Pet2` if there is a `Pet` as well.
 - There are only warnings about what is generated. A key or path that doesn't exist is an error.
 
+## Titles, examples and extensions
+
+With `--schema-extras`, `title`, `examples` (`example`) and the `x-` extensions of the schemas are in the models, and so
+in the JSON Schema that Pydantic makes from them:
+
+```python
+class Pet(BaseModel):
+    model_config = ConfigDict(title="A pet", json_schema_extra={"x-table": "pets"})
+
+    name: str = Field(title="Name", examples=["Rex"], json_schema_extra={"x-order": 1})
+```
+
+- `deprecated` of whole schemas is there as well. Using them gives no warning, unlike deprecated properties.
+- Enum classes have no place for it. Properties of such a type still have their own.
+- `--parameters` takes the examples and extensions of the parameters, too.
+- With `--merge-classes`, inline objects that differ in this stay two classes.
+
 ## Several files
 
 If the input is a file, references may lead to other files, JSON or YAML: `./schemas/pet.yaml`,
@@ -282,6 +299,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--format-type date-time=datetime.datetime` | `format_types={...}` | types to import for formats |
 | `--only Pet` | `only=[...]` | only these schemas and those they use |
 | `--only-path '/pets*'` | `only_paths=[...]` | only the operations and parameters of these paths, and what they use |
+| `--schema-extras` | `schema_extras=True` | `title`, `examples` and `x-` extensions in the models |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |
@@ -312,7 +330,7 @@ oxmodel is young and does one thing. If you need more,
 - Only Pydantic v2 `BaseModel`: no dataclasses, `TypedDict` or `msgspec`.
 - One module; schema names with dots (`billing.alert`) don't become packages.
 - No templates.
-- `title`, `examples`, `readOnly` / `writeOnly` and `x-*` extensions are not in the models.
+- `readOnly` and `writeOnly` are not in the models.
 
 **Validation: where the models accept more than the schema**
 

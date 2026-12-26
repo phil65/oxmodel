@@ -28,6 +28,8 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `enums`: only with the option: enum classes, their members, and where a `Literal` of the members is needed.
   - `select`: only with the options: what is generated of all definitions, and which warnings are about it
     (`Lowerer::heard`: a type from the `memo` brings its warnings along).
+  - `extras`: only with the option: title, examples and extensions as arguments of `Field` and `ConfigDict`. Classes
+    inherit the latter, so a subclass resets what its base says about itself.
   - `order`: definitions after those they use; bases always first.
   - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings. With `types_module`, two modules.
 - `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel). `load`: reads files and fetches URLs.

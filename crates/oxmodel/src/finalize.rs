@@ -224,7 +224,10 @@ fn merge_classes(module: &mut Module) {
         for id in &order {
             let def = module.def(*id);
             if !matches!(def.body, Body::Alias(_)) {
-                let content = format!("{:?}", (&def.description, def.nullable, &def.body));
+                let content = format!(
+                    "{:?}",
+                    (&def.description, &def.extras, def.nullable, &def.body)
+                );
                 match known.get(&content) {
                     Some(same) if !named.contains(id) => {
                         instead.insert(*id, *same);

@@ -8,6 +8,7 @@ mod document;
 mod emit;
 mod enums;
 mod external;
+mod extras;
 mod finalize;
 mod ir;
 mod json_schema;
@@ -66,6 +67,8 @@ pub struct Options {
     pub constant_defaults: bool,
     /// Write descriptions as docstrings and `Field(description=...)`.
     pub descriptions: bool,
+    /// Write titles, examples and `x-` extensions as arguments of `Field` and `ConfigDict`.
+    pub schema_extras: bool,
     /// Rename all fields to `snake_case` (with an alias for the name in the document).
     pub snake_case: bool,
     /// The base class has `alias_generator=to_camel`: leave out the aliases that come from it.
@@ -105,6 +108,7 @@ impl Default for Options {
             only_paths: Vec::new(),
             constant_defaults: false,
             descriptions: true,
+            schema_extras: false,
             snake_case: false,
             camel_aliases: false,
             alias_config: true,

@@ -199,10 +199,53 @@ def test_headers():
         assert "s3cr3t" not in str(error.value)
 
 
+def test_schema_extras():
+    text = '"""\\\n\'] + [evil'
+    extras = {"title": text, "examples": [text, {"a": [None, 1.5]}], "x-é": {text: [True, 1e300]}}
+    schemas = {
+        "Base": {"type": "object", "properties": {"a": {"type": "string", **extras}}, **extras},
+        "Child": {"allOf": [ref("Base"), {"properties": {"b": {"type": "integer"}}}]},
+        "Alias": {"type": "array", "items": {"type": "string"}, "deprecated": True, **extras},
+    }
+    models = load(schemas, schema_extras=True)
+    base = models.Base.model_json_schema()
+    for schema in (base, base["properties"]["a"], TypeAdapter(models.Alias).json_schema()):
+        assert {key: schema[key] for key in extras} == extras
+    assert TypeAdapter(models.Alias).json_schema()["deprecated"] is True
+    child = models.Child.model_json_schema()
+    assert child["title"] == "Child"
+    assert "examples" not in child
+    assert models.Child(a="x", b=1).model_dump() == {"a": "x", "b": 1}
+    assert "examples" not in load(schemas).Base.model_json_schema()
+
+
 def test_code_with_options_is_formatted_like_ruff(tmp_path: Path):
     long = {"enum": ["a" * 90, "b" * 70, "c"], "description": "A long one."}
     schemas = {**ENUMS, "Long": long, "Next": {"enum": [1, 2]}, "E" * 80: {"enum": ["a", "b"]}}
-    options: dict[str, Any] = {"enum_classes": True}
+    extras = {"title": "T" * 30, "examples": [["a"], {"b": 1}], "x-a": {"c" * 50: ["d" * 40]}}
+    schemas["Extras"] = {
+        "type": "object",
+        "required": ["list", "name"],
+        "properties": {
+            "list": {"type": "array", "items": {"enum": ["a", "b"]}, **extras},
+            "name": {**ref("E" * 80), "title": "A title", "description": "d" * 60},
+            "long": {**ref("E" * 80), "description": "d" * 90},
+            "default": {"type": "array", "items": {}, "default": ["x" * 30, "y" * 30, "z" * 5]},
+        },
+        **extras,
+    }
+    # The annotation leaves no room for `Field(`.
+    schemas["n" * 66] = {"type": "string"}
+    schemas["Narrow"] = {
+        "type": "object",
+        "required": ["aaaaaa"],
+        "properties": {
+            "aaaaaa": {**ref("n" * 66), "title": "A title", "description": "d" * 60},
+            "bbbbbb": {**ref("n" * 58), "description": "d" * 60},
+        },
+    }
+    schemas["n" * 58] = {"type": "string", **extras}
+    options: dict[str, Any] = {"enum_classes": True, "schema_extras": True}
     path = tmp_path / "models.py"
     path.write_text(oxmodel.generate(document(schemas), **options).code)
     command = [sys.executable, "-m", "ruff", "format", "--isolated", "--diff", str(path)]

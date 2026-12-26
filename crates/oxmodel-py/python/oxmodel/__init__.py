@@ -128,6 +128,7 @@ def generate(
     only_paths: Iterable[str] = (),
     constant_defaults: bool = False,
     descriptions: bool = True,
+    schema_extras: bool = False,
     snake_case: bool = False,
     camel_aliases: bool = False,
     alias_config: bool = True,
@@ -169,6 +170,8 @@ def generate(
         constant_defaults: Whether required constants have their value as default, so that code
             doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
+        schema_extras: Whether to write titles, examples and `x-` extensions as arguments of
+            `Field` and `ConfigDict`, for the JSON Schema that Pydantic makes
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
         camel_aliases: Whether `base_class` has `alias_generator=to_camel` in its config: aliases
             that come from it are left out, which lets every type checker accept the Python names
@@ -222,6 +225,7 @@ def generate(
         only_paths=list(only_paths),
         constant_defaults=constant_defaults,
         descriptions=descriptions,
+        schema_extras=schema_extras,
         snake_case=snake_case,
         camel_aliases=camel_aliases,
         alias_config=alias_config,

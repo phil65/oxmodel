@@ -546,3 +546,133 @@ fn a_selection_of_merged_classes() {
     assert_eq!(generated.names, pairs(&[("Other", "Other")]));
     assert!(!generated.warnings.is_empty());
 }
+
+#[test]
+fn schema_extras() {
+    let schemas = json!({
+        "Base": {
+            "title": "The base",
+            "type": "object",
+            "deprecated": true,
+            "x-tag": {"a": [1.5, null, true]},
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "title": "Id",
+                    "description": "The id.",
+                    "examples": [1, 2],
+                    "x-order": 1,
+                },
+            },
+        },
+        "Child": {"allOf": [refer("Base"), {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "title": "it's", "example": "\"\"\"\n+", "deprecated": true},
+            },
+        }]},
+        "Code": {"type": "string", "title": "A code", "example": "abc", "deprecated": true},
+        "Grand": {"title": "Grand", "allOf": [refer("Child"), {
+            "properties": {"z": {"$ref": "#/components/schemas/Code", "title": "Z", "x-z": 0}},
+        }]},
+        "Same": refer("Code"),
+    });
+    let options = Options {
+        schema_extras: true,
+        ..Options::default()
+    };
+    let generated = run(&schemas, &options);
+    assert!(generated.warnings.is_empty(), "{:?}", generated.warnings);
+    check(
+        definitions(&generated.code),
+        r#"
+class Base(BaseModel):
+    model_config = ConfigDict(
+        title="The base",
+        json_schema_extra={"deprecated": True, "x-tag": {"a": [1.5, None, True]}},
+    )
+
+    id: int | None = Field(
+        default=None,
+        title="Id",
+        description="The id.",
+        examples=[1, 2],
+        json_schema_extra={"x-order": 1},
+    )
+
+
+class Child(Base):
+    model_config = ConfigDict(title=None, json_schema_extra=None)
+
+    name: str | None = Field(
+        default=None, deprecated=True, title="it's", examples=['"""\n+']
+    )
+
+
+type Code = Annotated[
+    str,
+    Field(title="A code", json_schema_extra={"examples": ["abc"], "deprecated": True}),
+]
+
+
+class Grand(Child):
+    model_config = ConfigDict(title="Grand", json_schema_extra=None)
+
+    z: Code | None = Field(default=None, title="Z", json_schema_extra={"x-z": 0})
+
+
+type Same = Code
+"#,
+    );
+    let without = run(&schemas, &Options::default()).code;
+    for extra in ["title", "examples", "json_schema_extra", "x-"] {
+        assert!(!without.contains(extra), "{extra} in {without}");
+    }
+}
+
+#[test]
+fn schema_extras_of_parameters_and_merged_classes() {
+    let part = |title: &str| json!({"type": "object", "title": title, "properties": {"a": {}}});
+    let document = json!({
+        "openapi": "3.0.3",
+        "components": {
+            "examples": {"Two": {"value": "y"}},
+            "schemas": {"Outer": {"type": "object", "properties": {
+                "first": part("One"), "second": part("One"), "third": part("Three"),
+            }}},
+        },
+        "paths": {"/a": {"get": {"parameters": [
+            {
+                "name": "q",
+                "in": "query",
+                "x-p": 1,
+                "schema": {"type": "string", "title": "Q", "example": "not this one"},
+                "examples": {
+                    "one": {"value": "x"},
+                    "two": {"$ref": "#/components/examples/Two"},
+                    "three": {"externalValue": "https://example.com"},
+                },
+            },
+        ]}}},
+    });
+    let options = Options {
+        schema_extras: true,
+        merge_classes: true,
+        parameters: true,
+        ..Options::default()
+    };
+    let generated = generate(document.to_string().as_bytes(), &options).expect("a valid document");
+    assert!(
+        generated.code.contains(
+            r#"
+    q: str | None = Field(
+        default=None, title="Q", examples=["x", "y"], json_schema_extra={"x-p": 1}
+    )
+"#
+        ),
+        "{}",
+        generated.code
+    );
+    let classes = generated.code.matches("\nclass ").count();
+    assert_eq!(classes, 4, "{}", generated.code);
+}

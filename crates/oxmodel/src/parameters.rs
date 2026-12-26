@@ -242,6 +242,20 @@ fn property<'a>(
                 property.insert(key.into(), value.clone());
             }
         }
+        // Those of the parameter, in which each one of several is an object around the value.
+        let examples = document.get(entry, "examples");
+        let examples = examples.map(|examples| document.entries(&examples));
+        let examples = examples.unwrap_or_default().into_iter();
+        let examples = examples.filter_map(|e| document.get(&last(document, &e), "value"));
+        let mut examples: Vec<Value> = examples.map(|example| example.value.clone()).collect();
+        examples.extend(entry.value.get("example").cloned());
+        if !examples.is_empty() {
+            property.insert("examples".into(), examples.into());
+        }
+        let own = entry.value.as_object().into_iter().flatten();
+        for (key, value) in own.filter(|(key, _)| key.starts_with("x-")) {
+            property.insert(key.clone(), value.clone());
+        }
     }
     property
 }

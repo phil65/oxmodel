@@ -13,6 +13,7 @@ use typed_arena::Arena;
 use crate::document::{Document, Named, document_name, is_inside_schema, normalize_ref, unescape};
 use crate::enums::{self, given_names, has_class};
 use crate::external::SIBLINGS;
+use crate::extras::Extras;
 use crate::ir::{
     Atom, Body, Class, Constraint, Def, DefId, Default, EnumClass, Extra, Field, Module, Ty,
 };
@@ -685,6 +686,7 @@ impl<'a> Lowerer<'a> {
         let def = Def {
             name,
             description,
+            extras: self.extras(schema),
             nullable: false,
             replaced: false,
             body: Body::Alias(Ty::ANY),
@@ -717,6 +719,14 @@ impl<'a> Lowerer<'a> {
             outer.extend(&heard);
         }
         heard
+    }
+
+    fn extras<'v>(&self, schemas: impl IntoIterator<Item = &'v Value>) -> Extras {
+        if self.options.schema_extras {
+            Extras::new(schemas)
+        } else {
+            Extras::default()
+        }
     }
 
     fn description(&self, schema: &Value) -> Option<String> {
@@ -1533,6 +1543,7 @@ impl<'a> Lowerer<'a> {
                 let name = self.names.take(name);
                 let id = self.add_slot(None, name);
                 self.slots[id.0].def.description = self.description(whole);
+                self.slots[id.0].def.extras = self.extras([whole]);
                 id
             }
         };
@@ -1662,6 +1673,7 @@ impl<'a> Lowerer<'a> {
                 .rev()
                 .find_map(|schema| self.description(schema)),
             deprecated: last("deprecated") == Some(&Value::Bool(true)),
+            extras: self.extras(schemas.iter().copied()),
         }
     }
 

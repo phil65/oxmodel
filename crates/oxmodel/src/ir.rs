@@ -6,6 +6,7 @@ use indexmap::IndexSet;
 use serde_json::{Number, Value};
 
 use crate::Warning;
+use crate::extras::Extras;
 
 /// Index of a definition in [`Module::defs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -254,6 +255,7 @@ pub struct Field {
     pub default: Default,
     pub description: Option<String>,
     pub deprecated: bool,
+    pub extras: Extras,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -284,6 +286,7 @@ pub enum Body {
 pub struct Def {
     pub name: String,
     pub description: Option<String>,
+    pub extras: Extras,
     /// The schema of a class also allows `null`: every use of the class does.
     pub nullable: bool,
     /// It has an own type instead: the alias for it is not written.

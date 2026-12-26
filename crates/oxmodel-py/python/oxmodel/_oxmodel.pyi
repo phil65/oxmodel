@@ -21,6 +21,7 @@ def generate(
     only_paths: list[str],
     constant_defaults: bool,
     descriptions: bool,
+    schema_extras: bool,
     snake_case: bool,
     camel_aliases: bool,
     alias_config: bool,

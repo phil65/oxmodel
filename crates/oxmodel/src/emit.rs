@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use crate::extras;
 use crate::finalize::{Fit, fit};
 use crate::ir::{
     Atom, Body, Class, Constraint, Def, DefId, Default, EnumClass, Extra, Field, Module, Ty,
@@ -75,7 +76,7 @@ fn emit_part(module: &Module, order: &[DefId], options: &Options, elsewhere: &[b
             "\n\n"
         });
         match &def.body {
-            Body::Class(class) => emitter.class(def, class),
+            Body::Class(class) => emitter.class(*id, def, class),
             Body::Enum(class) => emitter.enum_class(def, class),
             Body::Alias(ty) => emitter.alias(def, ty),
         }
@@ -169,7 +170,12 @@ impl<'a> Emitter<'a> {
     }
 
     fn alias(&mut self, def: &Def, ty: &Ty) {
-        let ty = self.ty(ty);
+        let extras = def.extras.of_alias();
+        let ty = if extras.is_empty() {
+            self.ty(ty)
+        } else {
+            self.annotated(ty, extras)
+        };
         self.out
             .assignment(0, &format!("type {} = ", def.name), &ty, None);
         if let Some(description) = &def.description {
@@ -188,7 +194,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    fn class(&mut self, def: &Def, class: &Class) {
+    fn class(&mut self, id: DefId, def: &Def, class: &Class) {
         let base = match class.base {
             Some(base) => &self.module.def(base).name,
             None => {
@@ -202,7 +208,8 @@ impl<'a> Emitter<'a> {
         if let Some(description) = &def.description {
             self.out.line(4, &python::docstring(description, 4));
         }
-        let config = self.config(class);
+        let mut config = self.config(class);
+        config.extend(extras::of_class(self.module, id));
         let empty = config.is_empty() && class.fields.is_empty();
         if def.description.is_some() && !empty {
             self.out.out.push('\n');
@@ -311,12 +318,14 @@ impl<'a> Emitter<'a> {
         if field.deprecated {
             args.push(Expr::atom("deprecated=True"));
         }
+        args.extend(field.extras.title());
         if let Some(description) = &field.description {
             args.push(Expr::atom(format!(
                 "description={}",
                 python::string(description)
             )));
         }
+        args.extend(field.extras.after_description());
         let value = if args.is_empty() {
             default
         } else {
