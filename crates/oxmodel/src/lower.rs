@@ -1867,12 +1867,10 @@ impl<'a> Lowerer<'a> {
             }
             return Ty::ANY;
         }
-        let formatted = |name: &str| matches!(name, "string" | "integer" | "number");
-        let scalar = types.iter().any(|name| formatted(name));
-        let own = scalar.then(|| self.format_type(schema)).flatten();
-        let types = types.iter().map(|name| match (*name, &own) {
-            (name, Some(own)) if formatted(name) => own.clone(),
-            (name, _) => self.lower_type(name, schema, target),
+        let own = self.format_type(schema, &types);
+        let types = types.iter().map(|name| match &own {
+            Some((own, formatted)) if formatted.contains(name) => own.clone(),
+            _ => self.lower_type(name, schema, target),
         });
         let types = types.collect();
         Ty::union(types, None)

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::Value;
 
 use crate::finalize::behind_aliases;
-use crate::ir::{Atom, Body, DefId, EnumClass, Extra, Module, Ty, Union};
+use crate::ir::{self, Atom, Body, DefId, EnumClass, Extra, Module, Ty};
 use crate::lower::array;
 use crate::names::{is_identifier, is_keyword, normalize, snake_case};
 use crate::unicode::is_continue;
@@ -172,35 +172,188 @@ impl Module {
     }
 }
 
-/// Write the members instead of the class in a union where Pydantic could mistake them.
-pub fn settle_union(module: &Module, union: Union) -> Ty {
-    let mut changed = false;
-    let members: Vec<Ty> = union
-        .members
-        .iter()
-        .enumerate()
-        .map(|(i, member)| {
-            let Some((id, class)) = module.enum_class(member) else {
-                return member.clone();
-            };
-            let mut others = union.members.iter().enumerate().filter(|(j, _)| *j != i);
-            let base = class.base();
-            if base != "Enum" && others.all(|(_, other)| is_distinct(module, base, other)) {
-                return member.clone();
-            }
-            changed = true;
-            if base == "Enum" {
+/// A type in a definition, see [`Def::types`].
+type Place = (DefId, usize);
+
+/// A type and where it is written, so where it can be replaced.
+type Use<'a> = (Place, &'a Ty);
+
+/// Write the members instead of the class where Pydantic could mistake them in a union: it takes
+/// `dt.time | Kind` for a time, and `list[dt.time] | list[Kind]` as well.
+pub fn settle_unions(module: &mut Module) {
+    let mut rivals = Rivals {
+        module,
+        open: Vec::new(),
+        seen: HashSet::new(),
+        found: HashSet::new(),
+    };
+    for (i, def) in module.defs.iter().enumerate() {
+        for (index, ty) in def.types().into_iter().enumerate() {
+            ty.walk(&mut |ty| {
+                if let Ty::Union(union) = ty {
+                    let place = (DefId(i), index);
+                    for (i, one) in union.members.iter().enumerate() {
+                        let others = &union.members[i + 1..];
+                        let pairs = others.iter().map(|other| ((place, one), (place, other)));
+                        rivals.open.extend(pairs);
+                    }
+                }
+            });
+        }
+    }
+    rivals.compare_all();
+    let mut found: HashMap<Place, HashSet<DefId>> = HashMap::new();
+    for (place, id) in rivals.found {
+        found.entry(place).or_default().insert(id);
+    }
+    let mut settled = Vec::new();
+    for (place, ids) in found {
+        let ty = module.def(place.0).types()[place.1].clone();
+        let ty = ty.map(&mut |ty| match ty {
+            Ty::Named(id) if ids.contains(&id) => match &module.def(id).body {
                 // Pydantic doesn't find the members of these by their values.
-                Ty::Literal(class.values.clone())
-            } else {
-                Ty::Members(id)
+                Body::Enum(class) if class.base() == "Enum" => Ty::Literal(class.values.clone()),
+                _ => Ty::Members(id),
+            },
+            ty => ty,
+        });
+        settled.push((place, ty));
+    }
+    for ((id, index), ty) in settled {
+        *module.defs[id.0].types_mut().swap_remove(index) = ty;
+    }
+}
+
+/// Types that the same value may be read as.
+struct Rivals<'a> {
+    module: &'a Module,
+    /// Pairs still to compare.
+    open: Vec<(Use<'a>, Use<'a>)>,
+    seen: HashSet<(*const Ty, *const Ty)>,
+    /// Enum classes, and where another type could take their values.
+    found: HashSet<(Place, DefId)>,
+}
+
+impl<'a> Rivals<'a> {
+    fn compare_all(&mut self) {
+        while let Some((one, other)) = self.open.pop() {
+            let pointers = (std::ptr::from_ref(one.1), std::ptr::from_ref(other.1));
+            if pointers.0 != pointers.1
+                && self.seen.insert(pointers)
+                && !self.unfold(one, other)
+                && !self.unfold(other, one)
+            {
+                self.check(one, other.1);
+                self.check(other, one.1);
+                self.compare_parts(one, other);
+                self.compare_parts(other, one);
             }
+        }
+    }
+
+    fn check(&mut self, (place, ty): (Place, &Ty), other: &Ty) {
+        if let Ty::Named(id) = ty
+            && let Body::Enum(class) = &self.module.def(*id).body
+            && ty != other
+            && (class.base() == "Enum" || !is_distinct(self.module, class.base(), other))
+        {
+            self.found.insert((place, *id));
+        }
+    }
+
+    /// Compare what a type stands for instead, if it is no type of its own.
+    fn unfold(&mut self, (place, ty): Use<'a>, other: Use<'a>) -> bool {
+        match ty {
+            Ty::Nullable(inner) | Ty::Constrained(inner, _) => {
+                self.open.push(((place, inner), other));
+            }
+            Ty::Union(union) => {
+                let members = union.members.iter();
+                self.open
+                    .extend(members.map(|member| ((place, member), other)));
+            }
+            Ty::Named(id) => match &self.module.def(*id).body {
+                Body::Alias(target) => self.open.push((((*id, 0), target), other)),
+                Body::Class(_) | Body::Enum(_) => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn compare_parts(&mut self, (a, one): Use<'a>, (b, other): Use<'a>) {
+        match (one, other) {
+            (Ty::List(one), Ty::List(other)) | (Ty::Dict(one), Ty::Dict(other)) => {
+                self.open.push(((a, one), (b, other)));
+            }
+            (Ty::Tuple(items), Ty::List(other)) => {
+                let items = items.iter();
+                self.open
+                    .extend(items.map(|item| ((a, item), (b, &**other))));
+            }
+            (Ty::Tuple(items), Ty::Tuple(others)) => {
+                let pairs = items.iter().zip(others);
+                self.open
+                    .extend(pairs.map(|(item, other)| ((a, item), (b, other))));
+            }
+            (Ty::Named(id), Ty::Dict(value)) => {
+                let (fields, extra) = self.parts(*id);
+                let parts = fields.into_iter().map(|(_, part)| part).chain(extra);
+                self.open.extend(parts.map(|part| (part, (b, &**value))));
+            }
+            (Ty::Named(id), Ty::Named(other)) if !self.told_apart(*id, *other) => {
+                let (fields, _) = self.parts(*id);
+                let (others, extra) = self.parts(*other);
+                for (wire, part) in fields {
+                    let same = others.iter().find(|(name, _)| *name == wire);
+                    let same = same.map(|(_, other)| *other).or(extra);
+                    self.open.extend(same.map(|other| (part, other)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The fields of a class by property, inherited ones included, and the type of other
+    /// properties.
+    fn parts(&self, id: DefId) -> (Vec<(&'a str, Use<'a>)>, Option<Use<'a>>) {
+        let mut fields: Vec<(&str, Use)> = Vec::new();
+        let mut extra = None;
+        let mut next = Some(id);
+        while let Some(id) = next
+            && let Some(class) = self.module.def(id).class()
+        {
+            for (i, field) in class.fields.iter().enumerate() {
+                if !fields.iter().any(|(wire, _)| *wire == field.wire) {
+                    fields.push((&field.wire, ((id, i), &field.ty)));
+                }
+            }
+            if let Extra::Typed(ty) = &class.extra {
+                extra = extra.or(Some(((id, class.fields.len()), ty)));
+            }
+            next = class.base;
+        }
+        (fields, extra)
+    }
+
+    /// Whether no value fits two classes, as a required property has other constants in each.
+    fn told_apart(&self, one: DefId, other: DefId) -> bool {
+        let module = self.module;
+        module.lineage(one).flat_map(|c| &c.fields).any(|field| {
+            let Some(same) = module.field(other, &field.wire) else {
+                return false;
+            };
+            let (Some(a), Some(b)) = (module.constants(&field.ty), module.constants(&same.ty))
+            else {
+                return false;
+            };
+            let required = [field, same]
+                .iter()
+                .all(|f| f.default == ir::Default::Required);
+            required
+                && a.iter()
+                    .all(|value| value.is_string() && !b.contains(value))
         })
-        .collect();
-    if changed {
-        Ty::union(members, union.declared_tag)
-    } else {
-        Ty::Union(union)
     }
 }
 
@@ -228,16 +381,7 @@ pub fn settle_tags(module: &mut Module) {
         });
     };
     for def in &module.defs {
-        match &def.body {
-            Body::Alias(ty) => find(ty),
-            Body::Class(class) => {
-                class.fields.iter().for_each(|field| find(&field.ty));
-                if let Extra::Typed(ty) = &class.extra {
-                    find(ty);
-                }
-            }
-            Body::Enum(_) => {}
-        }
+        def.types().into_iter().for_each(&mut find);
     }
     for (id, index, tag) in tags {
         if let Body::Class(class) = &mut module.defs[id.0].body {
@@ -247,22 +391,17 @@ pub fn settle_tags(module: &mut Module) {
 }
 
 /// Whether a type leaves the values of an enum class with some base alone, or takes them over
-/// without changing them.
+/// without changing them. Not for types that stand for others.
 fn is_distinct(module: &Module, base: &str, ty: &Ty) -> bool {
-    match behind_aliases(module, ty) {
+    match ty {
         Ty::Atom(Atom::Str | Atom::None) | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_) => true,
-        Ty::Constrained(inner, _) | Ty::Nullable(inner) => is_distinct(module, base, inner),
-        Ty::Union(union) => union
-            .members
-            .iter()
-            .all(|member| is_distinct(module, base, member)),
         Ty::Literal(values) => values.iter().all(Value::is_string),
         Ty::Named(id) => match &module.def(*id).body {
             Body::Class(_) => true,
             Body::Enum(other) => base == "StrEnum" && other.base() == base,
             Body::Alias(_) => false,
         },
-        Ty::Atom(_) | Ty::Members(_) | Ty::Own(..) => false,
+        _ => false,
     }
 }
 

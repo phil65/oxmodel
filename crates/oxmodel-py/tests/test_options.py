@@ -83,6 +83,119 @@ def test_enum_classes_in_unions(members: list[dict[str, Any]]):
             assert adapter.dump_json(adapter.validate_json(text)).decode() == text
 
 
+def test_enum_classes_in_parts_of_unions():
+    """What Pydantic reads as another type if the class is there, but not with a `Literal`."""
+    time = {"type": "string", "format": "time"}
+
+    def of(schema: dict[str, Any], **more: Any) -> dict[str, Any]:
+        properties = {"x": schema, "z": {"type": "integer"}}
+        return {"type": "object", "required": ["x"], "properties": properties, **more}
+
+    schemas = {
+        "When": {"enum": ["12:30", "now", None]},
+        "Level": {"enum": [0, 1, None]},
+        "Plain": {"enum": ["12:30", "now"]},
+        "OptWhen": ref("When"),
+        "OptLevel": ref("Level"),
+        "WhenOrPet": {"anyOf": [ref("When"), of({"type": "string"})]},
+        "Loop": {"anyOf": [ref("Plain"), {"type": "array", "items": ref("Loop")}]},
+        "Aliases": {"anyOf": [ref("OptWhen"), time]},
+        "Numbers": {"anyOf": [{"type": "boolean"}, ref("OptLevel")]},
+        "Unions": {"anyOf": [ref("WhenOrPet"), time]},
+        "Loops": {"anyOf": [ref("Loop"), time]},
+        "Endless": {"anyOf": [ref("Endless2"), ref("Plain")]},
+        "Endless2": {"anyOf": [ref("Endless"), time]},
+        "Lists": {
+            "anyOf": [{"type": "array", "items": time}, {"type": "array", "items": ref("Plain")}]
+        },
+        "Base": of(ref("Plain")),
+        "Sub": {"allOf": [ref("Base"), {"properties": {"y": {"type": "integer"}}}]},
+        "Classes": {"anyOf": [ref("Sub"), of(time)]},
+    }
+    values: list[tuple[str, Any]] = [
+        ("Aliases", "12:30"),
+        ("Aliases", None),
+        ("Numbers", 0),
+        ("Numbers", False),
+    ]
+    values += [("Unions", "12:30"), ("Loops", "12:30"), ("Endless", "12:30"), ("Lists", ["12:30"])]
+    for models in (load(schemas), load(schemas, enum_classes=True)):
+        for name, value in values:
+            adapter = TypeAdapter(getattr(models, name))
+            text = json.dumps(value).replace(" ", "")
+            assert adapter.dump_json(adapter.validate_json(text)).decode() == text, name
+        found = TypeAdapter(models.Classes).validate_json('{"x": "12:30"}')
+        assert type(found) is models.Sub
+        assert found.x == "12:30"
+
+
+def test_names_of_enum_classes_behind_aliases():
+    """A field called like the class must not hide it."""
+    models = load(
+        {
+            "Color": {"enum": ["red", "green"]},
+            "Colors": {"type": "array", "items": ref("Color")},
+            "Kind": {"enum": ["cat", "dog"]},
+            "KindAlias": ref("Kind"),
+            "Pet": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "Color": {"type": "string"},
+                    "Kind": {"type": "string"},
+                    "colors": {**ref("Colors"), "default": ["red"]},
+                    "kind": ref("KindAlias"),
+                },
+            },
+            "Fish": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {"kind": {"const": "fish"}},
+            },
+            "Animal": {"oneOf": [ref("Pet"), ref("Fish")]},
+        },
+        enum_classes=True,
+    )
+    pet = TypeAdapter(models.Animal).validate_python({"kind": "cat", "Kind": "x"})
+    assert pet.colors == [models.Color.RED]
+    assert pet.model_dump(mode="json", exclude_none=True) == {
+        "Kind": "x",
+        "colors": ["red"],
+        "kind": "cat",
+    }
+
+
+def test_own_types_for_formats_of_several_types():
+    """A format says nothing about values of the other types."""
+    several = {"type": ["string", "integer"]}
+    text = {"type": ["string", "null"], "format": "date-time"}
+    source = document(
+        {
+            "Id": {**several, "format": "uuid"},
+            "Time": {**several, "format": "date-time"},
+            "Large": {**several, "format": "int64"},
+            "Money": {**several, "format": "money"},
+            "Model": {"type": "object", "properties": {"x": {**text, "default": "never"}}},
+        }
+    )
+    generated = oxmodel.generate(
+        source,
+        format_types={
+            "uuid": "uuid.UUID",
+            "date-time": "datetime.datetime",
+            "int64": "decimal.Decimal",
+            "money": "decimal.Decimal",
+        },
+    )
+    types = generated.load()
+    for name, value in [("Id", 42), ("Time", 42), ("Large", "hello")]:
+        assert TypeAdapter(types[name]).validate_python(value) == value
+    assert TypeAdapter(types["Large"]).validate_python(3) == Decimal(3)
+    assert TypeAdapter(types["Money"]).validate_python("1.5") == Decimal("1.5")
+    assert [warning.location for warning in generated.warnings] == ["Model.x"]
+    assert types["Model"]().x is None
+
+
 def test_own_types_and_names():
     source = document(
         {

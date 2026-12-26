@@ -22,6 +22,11 @@ const LIMITS: &[&str] = &[
     "multipleOf",
 ];
 
+/// Formats that only numbers have.
+const NUMBER_FORMATS: &[&str] = &[
+    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float", "double",
+];
+
 const NO_SCHEMA: &str = "no schema has this key, see `Generated.names`";
 
 /// The types and names of the options, checked.
@@ -180,17 +185,29 @@ impl<'a> Lowerer<'a> {
         if self.own.schemas.is_empty() || self.plain_ref(schema) && reference(schema).is_some() {
             return;
         }
-        let members = array(schema, "allOf");
-        if reference(schema).is_none() && members.len() < 2 && !is_substantive(schema) {
+        // Those that only pass on one schema.
+        let transparent = |schema| {
+            let combines = array(schema, "allOf").len() > 1 || is_substantive(schema);
+            reference(schema).is_none() && !combines
+        };
+        if transparent(schema) {
             return;
         }
-        for part in members.iter().chain([schema]) {
+        let mut parts = vec![schema];
+        let mut seen = HashSet::new();
+        while let Some(part) = parts.pop() {
+            parts.extend(array(part, "allOf"));
             let target = reference(part).and_then(|target| self.resolve(target));
-            if let Some(schema) = target.and_then(|id| self.slots[id.0].schema)
-                && let pointer = std::ptr::from_ref(schema)
-                && self.own.schemas.contains_key(&pointer)
-                && !self.own.checking.contains(&pointer)
-            {
+            let Some(schema) = target.and_then(|id| self.slots[id.0].schema) else {
+                continue;
+            };
+            let pointer = std::ptr::from_ref(schema);
+            if !self.own.schemas.contains_key(&pointer) {
+                let alias = transparent(schema) || self.plain_ref(schema);
+                if alias && seen.insert(pointer) {
+                    parts.push(schema);
+                }
+            } else if !self.own.checking.contains(&pointer) {
                 self.own.checking.push(pointer);
                 self.check_keywords(schema);
                 self.own.checking.pop();
@@ -215,19 +232,37 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    /// The own type for the format of a schema.
-    pub fn format_type(&mut self, schema: &Value) -> Option<Ty> {
+    /// The own type for the format of a schema, and which of its types it is for.
+    pub fn format_type<'t>(
+        &mut self,
+        schema: &Value,
+        types: &[&'t str],
+    ) -> Option<(Ty, Vec<&'t str>)> {
         let format = schema.get("format")?.as_str()?;
         let (index, used) = self.own.formats.get_mut(format)?;
+        let mut types = types.to_vec();
+        types.retain(|name| matches!(*name, "string" | "integer" | "number"));
+        if types.is_empty() {
+            return None;
+        }
+        // `format: uuid` says nothing about the integers of `type: [string, integer]`.
+        let atom = format_atom(format);
+        let numeric = |name: &&str| *name != "string";
+        if types.iter().any(numeric) && !types.iter().all(numeric) {
+            if NUMBER_FORMATS.contains(&format) {
+                types.retain(numeric);
+            } else if atom.is_some() && format != "decimal" {
+                types.retain(|name| *name == "string");
+            }
+        }
         *used = true;
-        let string = schema.get("type") == Some(&Value::from("string"));
-        let ty = Ty::Own(*index, format_atom(format).filter(|_| string));
+        let ty = Ty::Own(*index, atom.filter(|_| types == ["string"]));
         if LIMITS.iter().any(|key| schema.get(key).is_some()) {
             self.warn(format!(
                 "limits and pattern next to format {format:?} are not checked"
             ));
         }
-        Some(ty)
+        Some((ty, types))
     }
 
     /// A format that is nowhere may have a mistake in it.

@@ -327,6 +327,28 @@ class AB(Money2):
 }
 
 #[test]
+fn keywords_of_a_schema_with_an_own_type_behind_others() {
+    let more = json!({"properties": {"net": {"type": "boolean"}}});
+    let schemas = json!({
+        "Money": {"type": "object", "not": {}, "properties": {"units": {"type": "integer"}}},
+        "Alias": refer("Money"),
+        "Single": {"allOf": [refer("Alias")]},
+        "Behind": {"allOf": [refer("Alias"), more]},
+        "Nested": {"allOf": [{"allOf": [refer("Money")]}, more]},
+        "Both": {"allOf": [refer("Single"), more]},
+    });
+    let options = Options {
+        types: pairs(&[("Money", "shop.Money")]),
+        ..Options::default()
+    };
+    let warnings = run(&schemas, &options).warnings;
+    let mut warnings: Vec<_> = warnings.iter().map(ToString::to_string).collect();
+    warnings.sort();
+    let expected = ["Behind", "Both", "Nested"].map(|name| format!("{name}: `not` is not checked"));
+    assert_eq!(warnings, expected);
+}
+
+#[test]
 fn own_types_and_names_that_can_not_be() {
     let schemas = json!({"A": {"type": "object", "properties": {"x": {}}}, "B": {}, "f": {}});
     let document = json!({"openapi": "3.1.0", "components": {"schemas": schemas}}).to_string();

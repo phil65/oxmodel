@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::enums::{settle_tags, settle_union};
+use crate::enums::{settle_tags, settle_unions};
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
 use crate::lower::{class_of_path, integer_bound};
 use crate::names::{TypeNames, field_name, is_builtin};
@@ -32,10 +32,7 @@ pub fn finalize(module: &mut Module, options: &Options) {
     });
     keep_properties(module);
     if options.enum_classes {
-        map_types(module, |module, ty| match ty {
-            Ty::Union(union) => settle_union(module, union),
-            ty => ty,
-        });
+        settle_unions(module);
     }
     map_types(module, |module, ty| match ty {
         Ty::Union(union) => Ty::Union(separate_numbers(
@@ -456,6 +453,26 @@ struct Family {
     wires: HashSet<String>,
 }
 
+/// Add the names of the enum classes that an alias leads to.
+fn enums_behind(module: &Module, id: DefId, names: &mut HashSet<String>) {
+    let mut open = vec![id];
+    let mut seen = HashSet::new();
+    while let Some(id) = open.pop() {
+        let def = module.def(id);
+        match &def.body {
+            Body::Enum(_) => {
+                names.insert(def.name.clone());
+            }
+            Body::Alias(ty) if seen.insert(id) => ty.walk(&mut |ty| {
+                if let Ty::Named(id) | Ty::Members(id) = ty {
+                    open.push(*id);
+                }
+            }),
+            Body::Alias(_) | Body::Class(_) => {}
+        }
+    }
+}
+
 fn families(module: &Module) -> Vec<Family> {
     let mut families = vec![Family::default(); module.defs.len()];
     for id in ids(module) {
@@ -483,6 +500,11 @@ fn families(module: &Module) -> Vec<Family> {
                 Ty::Literal(_) | Ty::Constrained(..) | Ty::Nullable(_) | Ty::Union(_) => return,
             };
             read.insert(name.into());
+            // Defaults have the members of an enum class behind an alias, too, and so do the
+            // fields that tell the members of a union apart.
+            if let Ty::Named(alias) = ty {
+                enums_behind(module, *alias, &mut read);
+            }
             if name == "dict" {
                 read.insert("str".into());
             } else if matches!(ty, Ty::Atom(Atom::NumberDecimal)) {

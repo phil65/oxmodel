@@ -295,6 +295,43 @@ pub struct Def {
 }
 
 impl Def {
+    /// The types in it: of an alias, or of the fields of a class in their order and then of its
+    /// other properties.
+    pub fn types(&self) -> Vec<&Ty> {
+        match &self.body {
+            Body::Enum(_) => Vec::new(),
+            Body::Alias(ty) => vec![ty],
+            Body::Class(class) => {
+                let extra = match &class.extra {
+                    Extra::Typed(ty) => Some(ty),
+                    _ => None,
+                };
+                class
+                    .fields
+                    .iter()
+                    .map(|field| &field.ty)
+                    .chain(extra)
+                    .collect()
+            }
+        }
+    }
+
+    /// The same types in the same order.
+    pub fn types_mut(&mut self) -> Vec<&mut Ty> {
+        match &mut self.body {
+            Body::Enum(_) => Vec::new(),
+            Body::Alias(ty) => vec![ty],
+            Body::Class(class) => {
+                let extra = match &mut class.extra {
+                    Extra::Typed(ty) => Some(ty),
+                    _ => None,
+                };
+                let fields = class.fields.iter_mut().map(|field| &mut field.ty);
+                fields.chain(extra).collect()
+            }
+        }
+    }
+
     pub fn class(&self) -> Option<&Class> {
         match &self.body {
             Body::Class(class) => Some(class),
