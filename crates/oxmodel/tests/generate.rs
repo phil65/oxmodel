@@ -1634,3 +1634,45 @@ fn lengths_in_any_order() {
         );
     }
 }
+
+#[test]
+fn limits_that_mean_nothing() {
+    let warnings = |property: Value| {
+        warnings(&json!({"M": {"type": "object", "properties": {"v": property}}}))
+    };
+    for (kind, key, value) in [
+        ("number", "multipleOf", json!(0)),
+        ("integer", "multipleOf", json!(0.0)),
+        ("integer", "multipleOf", json!(-1)),
+        ("number", "multipleOf", json!(-0.5)),
+        ("number", "minimum", json!("1")),
+        ("string", "minLength", json!(-1)),
+        ("string", "maxLength", json!(2.5)),
+        ("string", "pattern", json!(5)),
+        ("array", "maxItems", json!(-1)),
+        ("object", "maxProperties", json!("3")),
+    ] {
+        let property = json!({"type": kind, key: value});
+        let code = body(&json!({"M": {"type": "object", "properties": {"v": property}}}));
+        assert!(!code.contains("Field("), "{code}");
+        let expected = [format!("M.v: `{key}` can't be {value}: not checked")];
+        assert_eq!(warnings(property), expected);
+    }
+    // The other one still counts.
+    let both = json!({"allOf": [{"multipleOf": 4, "type": "integer"}, {"multipleOf": 0}]});
+    let code = body(&json!({"M": {"type": "object", "properties": {"v": both}}}));
+    assert!(code.contains("Field(multiple_of=4)"), "{code}");
+    // Every integer is a multiple of 0.5.
+    let multiple = |step: f64| json!({"type": "integer", "multipleOf": step});
+    assert_eq!(warnings(multiple(0.5)), [""; 0]);
+    assert_eq!(warnings(multiple(0.01)), [""; 0]);
+    assert_eq!(warnings(multiple(3e-10)).len(), 1);
+    assert_eq!(
+        warnings(multiple(1.5)),
+        ["M.v: `multipleOf: 1.5` of an integer is not checked"]
+    );
+    assert_eq!(
+        warnings(json!({"type": "string", "maxLength": null})),
+        [""; 0]
+    );
+}

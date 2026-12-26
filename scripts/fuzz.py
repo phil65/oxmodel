@@ -72,7 +72,13 @@ ODD += [
     "import os",
     "class",
 ]
-
+# Limits that make no sense, by type.
+LIMITS: dict[str, list[dict[str, Any]]] = {
+    "string": [{"pattern": "a{2,1}"}, {"pattern": "(?!a)[z-b]{0}"}, {"minLength": -1}],
+    "array": [{"maxItems": -1}, {"minItems": 0.5}, {"minItems": 2, "maxItems": 1}],
+    "object": [{"maxProperties": -1}, {"minProperties": "1"}],
+}
+LIMITS["number"] = LIMITS["integer"] = [{"multipleOf": n} for n in (0, 0.0, -1, 1e-320, 1.5)]
 
 DRAFTS = ["http://json-schema.org/draft-04/schema#", "http://json-schema.org/draft-07/schema#"]
 DRAFTS += ["https://json-schema.org/draft/2020-12/schema"]
@@ -93,7 +99,9 @@ def damage(schemas: dict[str, Any], rng: random.Random, refs: list[str]) -> None
         other: Any = rng.choice(
             [rng.choice(ODD), copy.copy(rng.choice(every)), {"$ref": rng.choice(refs)}]
         )
-        if isinstance(node, dict):
+        if isinstance(node, dict) and node.get("type") in list(LIMITS) and rng.random() < 0.2:
+            node.update(rng.choice(LIMITS[node["type"]]))
+        elif isinstance(node, dict):
             keys = [*node, *rng.sample(KEYS, 3)]
             key = rng.choice(keys)
             if rng.random() < 0.2:
@@ -157,10 +165,11 @@ def main() -> None:
         try:
             if version in DRAFTS:
                 own = some[names[0]] if isinstance(some.get(names[0]), dict) else {}
-                text = json.dumps({**own, "$schema": version, "$defs": some})
+                text = json.dumps({**own, "$schema": version, "$defs": some}, default=str)
                 text = text.replace("#/components/schemas", "#/$defs")
             else:
-                text = json.dumps({"openapi": version, "components": {"schemas": some}})
+                damaged = {"openapi": version, "components": {"schemas": some}}
+                text = json.dumps(damaged, default=str)  # YAML has dates
         except ValueError:
             continue  # it contains itself now
         runs += 1

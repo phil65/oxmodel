@@ -771,3 +771,12 @@ def test_union_of_decimal_and_number_keeps_json_integers():
     adapter = TypeAdapter(oxmodel.generate(schema).load()["#"])
     assert adapter.dump_json(adapter.validate_json("0")) == b"0.0"
     assert adapter.dump_json(adapter.validate_json('"1.5"')) == b'"1.5"'
+
+
+@pytest.mark.parametrize("step", [0, 0.0, -1, -0.5])
+@pytest.mark.parametrize("kind", ["integer", "number"])
+def test_steps_that_mean_nothing(kind: str, step: float):
+    schema = {"title": "M", "properties": {"v": {"type": kind, "multipleOf": step}}}
+    generated = oxmodel.generate(schema)
+    assert [w.message for w in generated.warnings] == [f"`multipleOf` can't be {step}: not checked"]
+    assert generated.load()["#"](v=3).v == 3

@@ -234,9 +234,9 @@ oxmodel is young and does one thing. If you need more,
 - With a warning: constraints without a `type` (`{"minimum": 3}`), `unevaluatedItems`,
   `unevaluatedProperties` next to conditions, `not`, `if`, `dependentRequired`, `dependentSchemas`, `contains`, `propertyNames`, `patternProperties`,
   `uniqueItems`, `minProperties` / `maxProperties` next to properties, the order of `prefixItems` without a fixed length, unions of
-  only `required`, enums with fractions, arrays or objects, `$dynamicRef`, invalid regular expressions, and
-  required properties without a definition.
-- `format: email`, `hostname` and unknown formats are plain `str`.
+  only `required`, enums with fractions, arrays or objects, `$dynamicRef`, invalid regular expressions,
+  limits that mean nothing (`multipleOf: 0`, `minLength: -1`), and required properties without a definition.
+- `format: email`, `hostname`, `duration` and unknown formats are plain `str`.
 - A class whose schema allows `null` is `X | None` wherever it is used, but `X` itself is never `None`.
 
 **Validation: where they accept less**

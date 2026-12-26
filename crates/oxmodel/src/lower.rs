@@ -13,7 +13,7 @@ use typed_arena::Arena;
 use crate::document::{Document, Named, document_name, is_inside_schema, normalize_ref, unescape};
 use crate::external::SIBLINGS;
 use crate::ir::{Atom, Body, Class, Constraint, Def, DefId, Default, Extra, Field, Module, Ty};
-use crate::merge::{merge, permits, type_names};
+use crate::merge::{count, is_valid, merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
 use crate::{Error, Options, Warning};
 
@@ -1443,12 +1443,19 @@ impl<'a> Lowerer<'a> {
             return;
         };
         // Most schemas have none of them: one pass instead of a lookup for each.
-        let checked = |key: &String| {
+        let checked = |(key, value): (&String, &Value)| {
             let key = key.as_str();
-            CHECKED.contains(&key) || UNSUPPORTED.contains(&key)
+            CHECKED.contains(&key) || UNSUPPORTED.contains(&key) || !is_valid(key, value)
         };
-        if !map.keys().any(checked) {
+        if !map.iter().any(checked) {
             return;
+        }
+        // In YAML, a keyword without a value is `null`.
+        for (key, value) in map
+            .iter()
+            .filter(|(key, value)| !value.is_null() && !is_valid(key, value))
+        {
+            self.warn(format!("`{key}` can't be {value}: not checked"));
         }
         for keyword in UNSUPPORTED
             .iter()
@@ -1527,7 +1534,17 @@ impl<'a> Lowerer<'a> {
         }
         let types = types.iter().map(|name| match *name {
             "string" => self.lower_string(schema),
-            "integer" => Ty::Atom(Atom::Int).constrained(bounds(schema, true)),
+            "integer" => {
+                if let Some(step) = schema.get("multipleOf")
+                    && let Some(number) = step
+                        .as_f64()
+                        .filter(|step| *step > 0.0 && step.fract() != 0.0)
+                    && !says_nothing_about_integers(number)
+                {
+                    self.warn(format!("`multipleOf: {step}` of an integer is not checked"));
+                }
+                Ty::Atom(Atom::Int).constrained(bounds(schema, true))
+            }
             "number" => {
                 let decimal =
                     self.options.formats && schema.get("format").is_some_and(|f| f == "decimal");
@@ -1846,20 +1863,10 @@ fn length(schema: &Value, min: &str, max: &str) -> Vec<Constraint> {
     [("min_length", min), ("max_length", max)]
         .into_iter()
         .filter_map(|(name, key)| {
-            let value = schema.get(key)?;
-            let value = value.as_u64().or_else(|| integral(value.as_f64()?))?;
+            let value = count(schema.get(key)?)?;
             (value > 0 || name == "max_length").then_some(Constraint::Length(name, value))
         })
         .collect()
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "checked"
-)]
-fn integral(value: f64) -> Option<u64> {
-    (value.fract() == 0.0 && (0.0..1e15).contains(&value)).then_some(value as u64)
 }
 
 fn bounds(schema: &Value, integer: bool) -> Vec<Constraint> {
@@ -1883,7 +1890,10 @@ fn bounds(schema: &Value, integer: bool) -> Vec<Constraint> {
             }
         }
     }
-    if let Some(Value::Number(number)) = schema.get("multipleOf") {
+    if let Some(value) = schema.get("multipleOf")
+        && let Value::Number(number) = value
+        && is_valid("multipleOf", value)
+    {
         constraints.push(Constraint::Number("multiple_of", number.clone()));
     }
     if integer {
@@ -1893,6 +1903,12 @@ fn bounds(schema: &Value, integer: bool) -> Vec<Constraint> {
         });
     }
     constraints
+}
+
+/// Every integer is a multiple of 0.5 or 0.01.
+fn says_nothing_about_integers(step: f64) -> bool {
+    let steps = (1.0 / step).round();
+    steps < 1e12 && (steps * step - 1.0).abs() < 1e-14
 }
 
 /// Make a bound of an integer an integer itself; `false` if it says nothing about integers.
