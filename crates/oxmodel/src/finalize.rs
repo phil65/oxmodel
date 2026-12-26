@@ -30,7 +30,7 @@ pub fn finalize(module: &mut Module, options: &Options) {
         .collect();
     map_types(module, |module, ty| match ty {
         Ty::Named(id) if nullable[id.0] => ty.nullable(),
-        Ty::Checked(inner, checks) if module.checks.hold(&checks, &Value::Null) => {
+        Ty::Checked(inner, checks) if module.checks.hold(&checks, &Value::Null) == Some(true) => {
             inner.checked(checks)
         }
         ty => ty,
@@ -950,7 +950,7 @@ pub fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
             }
         }
         Ty::Checked(inner, checks) => {
-            if module.checks.hold(checks, value) {
+            if module.checks.hold(checks, value) == Some(true) {
                 fit(inner, value)
             } else {
                 Fit::No
@@ -1012,7 +1012,7 @@ pub fn fit(module: &Module, ty: &Ty, value: &Value, depth: usize) -> Fit {
                     None => Fit::Plain,
                 });
                 let mut checks = module.lineage(*id).map(|class| &class.checks);
-                let hold = checks.all(|checks| module.checks.hold(checks, value));
+                let hold = checks.all(|checks| module.checks.hold(checks, value) == Some(true));
                 if fits.any(|fit| fit == Fit::No) || !extras_fit || !hold {
                     Fit::No
                 } else {

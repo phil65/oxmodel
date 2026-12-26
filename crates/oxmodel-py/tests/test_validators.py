@@ -372,6 +372,63 @@ def test_null_next_to_a_check():
     assert not accepts(model, {"a": [1, 1]})
 
 
+def test_null_of_a_long_chain_of_references():
+    schema: dict[str, Any] = {"$schema": DRAFT, "type": ["string", "null"]}
+    schema |= {"not": {"$ref": "#/$defs/D0"}, "$defs": {"D90": {"type": "integer"}}}
+    for i in range(90):
+        schema["$defs"][f"D{i}"] = {"$ref": f"#/$defs/D{i + 1}", "allOf": [{"type": "integer"}]}
+    model = adapter(schema)
+    assert accepts(model, None)
+    assert accepts(model, "x")
+    for i in range(90, 130):
+        schema["$defs"][f"D{i}"] = {"$ref": f"#/$defs/D{i + 1}", "allOf": [{"type": "integer"}]}
+    schema["$defs"]["D130"] = {"type": "integer"}
+    generated = oxmodel.generate(schema, class_name="Root", validators=True)
+    message = "whether `null` is valid takes too long to find out: accepted"
+    assert message in {warning.message for warning in generated.warnings}
+    assert accepts(TypeAdapter(generated.load()["#"]), None)
+
+
+CLASS = {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}
+ITSELF = {"type": "object", "properties": {"b": {}, "in": ref("Restricted/allOf/0")}}
+NO_B = {"not": {"required": ["b"]}}
+
+
+@pytest.mark.parametrize(
+    ("schemas", "valid"),
+    [
+        (
+            {
+                "Restricted": {"allOf": [ref("Holder/properties/x"), {"type": "object"}], **NO_B},
+                "Free": ref("Holder/properties/x"),
+                "Holder": {"type": "object", "properties": {"x": CLASS}},
+            },
+            {"Restricted": {"a": 1}, "Free": {"a": 1, "b": 2}, "Holder": {"x": {"b": 1}}},
+        ),
+        ({"Restricted": {"allOf": [ITSELF], **NO_B}}, {"Restricted": {"in": {"b": 1}}}),
+        (
+            {
+                "Restricted": {"allOf": [CLASS, {"type": "object"}], **NO_B},
+                "Free": ref("Restricted/allOf/0"),
+            },
+            {"Restricted": {"a": 1}, "Free": {"b": 1}},
+        ),
+        (
+            {
+                "Restricted": {"anyOf": [CLASS, {"type": "null"}], **NO_B},
+                "Free": ref("Restricted/anyOf/0"),
+            },
+            {"Restricted": {"a": 1}, "Free": {"b": 1}},
+        ),
+    ],
+)
+def test_checks_stay_with_the_schema_that_asks(schemas: dict[str, Any], valid: dict[str, Any]):
+    models = load(schemas, validators=True)
+    for name, value in valid.items():
+        assert accepts(TypeAdapter(getattr(models, name)), value)
+    assert not accepts(TypeAdapter(models.Restricted), {"b": 1})
+
+
 def test_formats_are_not_decided():
     """Whether `format` is an assertion is open: nothing is refused because of it."""
     schema = {"oneOf": [{"type": "string", "format": "email"}, {"type": "string", "maxLength": 3}]}

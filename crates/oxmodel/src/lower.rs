@@ -153,7 +153,7 @@ pub fn lower<'a>(
         depth: 0,
         checker: (options.validators && foreign.is_none()).then(|| Checker::new(document, options)),
         given: Vec::new(),
-        wholes: HashMap::new(),
+        asked: Vec::new(),
     };
     if options.validators {
         validators::IMPORTED
@@ -245,6 +245,9 @@ enum Part<'a> {
 }
 
 type PartKey = (*const Value, u8);
+
+/// What a type is made for: some parts, and the checks that its class has.
+type Key = (Vec<PartKey>, Vec<CheckId>);
 
 impl Part<'_> {
     fn key(&self) -> PartKey {
@@ -383,7 +386,7 @@ struct Lowerer<'a> {
     slots: Vec<Slot<'a>>,
     by_ref: HashMap<String, DefId>,
     /// Types of inline schemas, so that a property reached twice gives one class.
-    memo: HashMap<Vec<PartKey>, (Ty, Vec<usize>)>,
+    memo: HashMap<Key, (Ty, Vec<usize>)>,
     /// The enum classes of schemas, or of several for one property.
     enums: HashMap<(Vec<*const Value>, Vec<Value>), DefId>,
     /// The references of schemas where they have siblings, as schemas of their own.
@@ -404,8 +407,8 @@ struct Lowerer<'a> {
     checker: Option<Checker<'a>>,
     /// Checks that the caller of `lower_parts` adds itself.
     given: Vec<CheckId>,
-    /// The types of schemas whose class has more checks than its parts ask for.
-    wholes: HashMap<*const Value, (Ty, Vec<usize>)>,
+    /// Checks of a whole schema, for the class that `lower_parts` makes for its parts.
+    asked: Vec<CheckId>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -1085,30 +1088,22 @@ impl<'a> Lowerer<'a> {
     // ---- lowering
 
     fn lower(&mut self, schema: &'a Value, target: &Target) -> Ty {
-        let first = self.slots.len();
-        let heard;
+        let mut asked = std::mem::take(&mut self.asked);
         let ty = match schema {
             Value::Bool(true) => return Ty::ANY,
             Value::Object(_) => {
                 self.check_keywords(schema);
-                if let Some((known, warnings)) = self.wholes.get(&std::ptr::from_ref(schema)) {
-                    if let Some(heard) = self.heard.last_mut() {
-                        heard.extend(warnings);
-                    }
-                    return known.clone();
-                }
-                self.heard.push(Vec::new());
-                let ty = if is_null(schema) {
+                if is_null(schema) {
                     Ty::Atom(Atom::None)
                 } else {
                     let mut parts = self.parts(schema);
                     if let Target::Def(id) = target {
                         parts = self.without_self(parts, *id);
                     }
+                    asked.extend(self.needed(&[Part::Full(schema)]));
+                    self.asked = asked;
                     self.lower_parts(parts, schema, target)
-                };
-                heard = self.heard();
-                ty
+                }
             }
             _ => {
                 if let Some(checker) = &mut self.checker
@@ -1125,18 +1120,13 @@ impl<'a> Lowerer<'a> {
         } else {
             ty
         };
-        let missing = self.missing(&ty, &[Part::Full(schema)], &[], target);
-        if missing.is_empty() {
-            return ty;
-        }
-        let ty = self.with_checks(ty, missing, first, target);
-        self.wholes.insert(schema, (ty.clone(), heard));
-        ty
+        let needed = self.needed(&[Part::Full(schema)]);
+        self.with_missing(ty, needed, target)
     }
 
     fn lower_parts(&mut self, mut parts: Vec<Part<'a>>, whole: &'a Value, target: &Target) -> Ty {
         let given = std::mem::take(&mut self.given);
-        let first = self.slots.len();
+        let asked = std::mem::take(&mut self.asked);
         if self.depth >= MAX_DEPTH {
             self.warn("nested too deeply: accepts anything");
             return Ty::ANY;
@@ -1152,7 +1142,13 @@ impl<'a> Lowerer<'a> {
         {
             return self.resolve(reference).map_or(Ty::ANY, Ty::Named);
         }
-        let key: Vec<PartKey> = parts.iter().map(Part::key).collect();
+        let mut checks = self.needed(&parts);
+        let same_or_null = self.allow_null(checks.clone());
+        let more = |check: &CheckId| !checks.contains(check) && !same_or_null.contains(check);
+        let asked: Vec<CheckId> = asked.into_iter().filter(more).collect();
+        checks.extend(asked);
+        checks.retain(|check| !given.contains(check));
+        let key: Key = (parts.iter().map(Part::key).collect(), checks);
         if let Some((known, warnings)) = self.memo.get(&key) {
             if let Some(heard) = self.heard.last_mut() {
                 heard.extend(warnings);
@@ -1162,7 +1158,10 @@ impl<'a> Lowerer<'a> {
         self.depth += 1;
         self.heard.push(Vec::new());
         let ty = match parts[..] {
-            [Part::Full(part)] => self.lower(part, target),
+            [Part::Full(part)] => {
+                self.asked.clone_from(&key.1);
+                self.lower(part, target)
+            }
             [Part::Own(own)] if !is_object(own) => self.lower_simple(own, target),
             [Part::Union(schema, union)] => {
                 let branches = self.branches(schema, union);
@@ -1179,8 +1178,7 @@ impl<'a> Lowerer<'a> {
             }
         };
         self.depth -= 1;
-        let missing = self.missing(&ty, &parts, &given, target);
-        let ty = self.with_checks(ty, missing, first, target);
+        let ty = self.with_missing(ty, key.1.clone(), target);
         let heard = self.heard();
         self.memo.insert(key, (ty.clone(), heard));
         ty
@@ -1252,7 +1250,7 @@ impl<'a> Lowerer<'a> {
         parts: &[Part<'a>],
         whole: &'a Value,
         target: &Target,
-        key: &[PartKey],
+        key: &Key,
     ) -> Ty {
         let expanded: Vec<Expanded> = parts.iter().map(|part| self.expand(*part)).collect();
         for id in expanded.iter().flat_map(|e| e.refs.clone()) {
@@ -1571,7 +1569,7 @@ impl<'a> Lowerer<'a> {
         plan: ObjectPlan<'a>,
         whole: &'a Value,
         target: &Target,
-        key: &[PartKey],
+        key: &Key,
     ) -> Ty {
         let (base, shape) = match plan {
             ObjectPlan::Same {
@@ -1599,7 +1597,10 @@ impl<'a> Lowerer<'a> {
             fields: Vec::new(),
             extra: Extra::Unspecified,
             kept: None,
-            checks: Vec::new(),
+            checks: match &base {
+                Some((base, _)) => self.missing(&Ty::Named(*base), key.1.clone(), target),
+                None => key.1.clone(),
+            },
             constants: Vec::new(),
         };
         let id = match target {
@@ -1614,7 +1615,7 @@ impl<'a> Lowerer<'a> {
         };
         self.slots[id.0].def.body = Body::Class(class.clone());
         // Known before its fields, which may lead back here.
-        self.memo.insert(key.to_vec(), (Ty::Named(id), Vec::new()));
+        self.memo.insert(key.clone(), (Ty::Named(id), Vec::new()));
         let target = Target::Inline(self.slots[id.0].def.name.clone());
 
         let fields = shape.props.iter().map(|(name, own)| {
@@ -1648,10 +1649,12 @@ impl<'a> Lowerer<'a> {
                 ty => Extra::Typed(ty),
             },
         };
+        checks.extend(&class.checks);
+        let checks: IndexSet<CheckId> = checks.into_iter().collect();
         self.slots[id.0].def.body = Body::Class(Class {
             fields,
             extra,
-            checks,
+            checks: checks.into_iter().collect(),
             ..class
         });
         let heard = self.heard();
@@ -1747,7 +1750,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn allow_null(&mut self, checks: impl IntoIterator<Item = CheckId>) -> Vec<CheckId> {
-        let checker = self.checker.as_mut().expect("there are checks");
+        let Some(checker) = &mut self.checker else {
+            return Vec::new();
+        };
         let checks = checks.into_iter();
         checks
             .map(|check| checker.checks.allow_null(check))
@@ -1804,49 +1809,38 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The checks some parts ask for that their type doesn't have.
-    fn missing(
-        &mut self,
-        ty: &Ty,
-        parts: &[Part<'a>],
-        given: &[CheckId],
-        target: &Target,
-    ) -> Vec<CheckId> {
-        let mut needed = self.needed(parts);
-        needed.retain(|check| !given.contains(check));
-        if !needed.is_empty() {
-            let enforced = self.enforced(ty, target);
-            needed.retain(|check| !enforced.contains(check));
+    /// The checks that a type doesn't have.
+    fn missing(&mut self, ty: &Ty, mut checks: Vec<CheckId>, target: &Target) -> Vec<CheckId> {
+        if !checks.is_empty() {
+            let mut enforced = self.enforced(ty, target);
+            enforced.extend(self.allow_null(enforced.clone()));
+            checks.retain(|check| !enforced.contains(check));
         }
-        needed
+        checks
     }
 
-    /// Add checks to a type; to the class itself if it was made for these parts, which is so for
-    /// `target` and all from `first` on.
-    fn with_checks(&mut self, ty: Ty, checks: Vec<CheckId>, first: usize, target: &Target) -> Ty {
-        let Some(checker) = &self.checker else {
-            return ty;
-        };
-        if checks.is_empty() {
-            return ty;
-        }
-        match ty {
-            Ty::Nullable(inner) => {
-                let null = checker.checks.hold(&checks, &Value::Null);
-                let ty = self.with_checks(*inner, checks, first, target);
-                if null { ty.nullable() } else { ty }
+    /// Add the checks that a type doesn't have. A class got its own when it was made: here it may
+    /// be one that others use, too.
+    fn with_missing(&mut self, ty: Ty, checks: Vec<CheckId>, target: &Target) -> Ty {
+        let missing = self.missing(&ty, checks, target);
+        if let Some(checker) = &self.checker
+            && !missing.is_empty()
+        {
+            let null = checker.checks.hold(&missing, &Value::Null);
+            match (ty, null) {
+                (Ty::Nullable(inner), Some(null)) => {
+                    let ty = self.with_missing(*inner, missing, target);
+                    if null { ty.nullable() } else { ty }
+                }
+                (Ty::Nullable(inner), None) => {
+                    self.warn("whether `null` is valid takes too long to find out: accepted");
+                    self.with_missing(*inner, missing, target).nullable()
+                }
+                (Ty::Atom(Atom::None), Some(true)) => Ty::Atom(Atom::None),
+                (ty, _) => ty.checked(missing),
             }
-            Ty::Atom(Atom::None) if checker.checks.hold(&checks, &Value::Null) => ty,
-            Ty::Named(id) if id.0 >= first || matches!(target, Target::Def(own) if *own == id) => {
-                let Body::Class(class) = &mut self.slots[id.0].def.body else {
-                    return ty.checked(checks);
-                };
-                class.checks.extend(checks);
-                // Others with the same parts need not have these checks.
-                self.memo.retain(|_, (known, _)| *known != ty);
-                ty
-            }
-            ty => ty.checked(checks),
+        } else {
+            ty
         }
     }
 
@@ -2206,7 +2200,12 @@ impl<'a> Lowerer<'a> {
                     }],
                 );
                 // One of several types: not what the memo entry of the whole schema is about.
-                self.lower_object(plan, schema, &Target::Inline(self.target_name(target)), &[])
+                self.lower_object(
+                    plan,
+                    schema,
+                    &Target::Inline(self.target_name(target)),
+                    &Key::default(),
+                )
             }
             other => {
                 self.warn(format!("unknown type {other:?}: accepts anything"));

@@ -1,5 +1,6 @@
 //! What has to hold for a value, and whether it does for one that is known already (a default).
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 
 use indexmap::IndexSet;
@@ -7,6 +8,10 @@ use serde_json::{Map, Value};
 
 use crate::finalize::satisfies;
 use crate::ir::Constraint;
+
+/// How many tests in one another, and how many in all, are tried on a value that is known.
+const MAX_CALLS: usize = 200;
+const MAX_STEPS: usize = 100_000;
 
 /// Something a value has to satisfy, as Python tests it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -199,7 +204,7 @@ impl Checks {
 
     /// The same check for a value that may be `null` as well.
     pub fn allow_null(&mut self, id: CheckId) -> CheckId {
-        if self.hold(&[id], &Value::Null) {
+        if self.hold(&[id], &Value::Null) == Some(true) {
             return id;
         }
         let (keyword, test) = self.get(id).clone();
@@ -246,18 +251,28 @@ impl Checks {
         &self.functions[index]
     }
 
-    /// Whether a value satisfies some checks; `false` if in doubt.
-    pub fn hold(&self, ids: &[CheckId], value: &Value) -> bool {
-        ids.iter()
-            .all(|id| self.holds(&self.get(*id).1, value, 0) == Some(true))
+    /// Whether a value satisfies some checks; `None` if in doubt.
+    pub fn hold(&self, ids: &[CheckId], value: &Value) -> Option<bool> {
+        let steps = Cell::new(MAX_STEPS);
+        let held = ids
+            .iter()
+            .map(|id| self.holds(&self.get(*id).1, value, 0, &steps));
+        held.reduce(|a, b| match (a, b) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        })
+        .unwrap_or(Some(true))
     }
 
     /// What Python makes of a test; `None` if in doubt.
-    pub fn holds(&self, test: &Test, value: &Value, depth: usize) -> Option<bool> {
-        if depth > 64 {
+    fn holds(&self, test: &Test, value: &Value, depth: usize, steps: &Cell<usize>) -> Option<bool> {
+        // Functions may call themselves with the same value, or each other very often.
+        steps.set(steps.get().checked_sub(1)?);
+        if depth > MAX_CALLS {
             return None;
         }
-        let holds = |test: &Test, value: &Value| self.holds(test, value, depth + 1);
+        let holds = |test: &Test, value: &Value| self.holds(test, value, depth + 1, steps);
         let count = |tests: &[Test]| {
             tests.iter().try_fold(0, |count, test| {
                 Some(count + usize::from(holds(test, value)?))
