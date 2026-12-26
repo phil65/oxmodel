@@ -475,6 +475,28 @@ def test_formats_of_integers(
     assert [value for value in invalid if accepts(model, value)] == []
 
 
+def test_one_of_with_a_member_that_leaves_something_open():
+    """The first member may match a `b` as far as is known, but that is no second match."""
+
+    def tagged(tag: str, **keywords: Any) -> dict[str, Any]:
+        kind = {"properties": {"kind": {"const": tag}}, "required": ["kind"]}
+        return {"type": "object", **kind, **keywords}
+
+    members = [
+        tagged("a", patternProperties={r"\p{L}": {"type": "string"}}),
+        tagged("b", minProperties=2),
+        tagged("b", maxProperties=3),
+    ]
+    schema = {"$schema": DRAFT, "type": "array", "contains": {"oneOf": members}}
+    generated = oxmodel.generate(schema, class_name="Root", validators=True)
+    (warning,) = generated.warnings
+    assert warning.message.startswith("`contains` is not checked for ")
+    model = TypeAdapter(generated.load()["#"])
+    assert accepts(model, [{"kind": "b", "x": 1, "y": 2, "z": 3}])
+    assert accepts(model, [{"kind": "a"}])
+    assert not accepts(model, [{"kind": "b", "x": 1}])
+
+
 def test_nullable_is_no_keyword_of_json_schema():
     schema = {"type": "array", "contains": {"type": "string", "nullable": True}}
     generated = oxmodel.generate({"$schema": DRAFT, **schema}, class_name="Root", validators=True)

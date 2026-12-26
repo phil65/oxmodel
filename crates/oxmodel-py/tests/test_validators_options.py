@@ -232,6 +232,14 @@ def test_own_types_behind_references_next_to_patterns(price: dict[str, Any]):
     assert takes(generated.load()["Pet"], {"price": "long text"})
 
 
+def test_one_of_with_an_own_type():
+    integers = [{"type": "integer", "minimum": 0}, {"type": "integer", "maximum": 10}]
+    member = {"type": "string", "format": "date"}
+    schema = {"type": "array", "contains": {"oneOf": [member, *integers]}}
+    models = load({"A": schema}, format_types={"date": OWN}, validators=True)
+    assert takes(models.A, [-5])
+
+
 @pytest.mark.parametrize("path", ["shop._check", "shop.Callable", "shop.Fraction"])
 def test_own_types_with_names_of_the_helpers(path: str):
     schema = document({"Pet": {"type": "object", "properties": {"a": {}}}})

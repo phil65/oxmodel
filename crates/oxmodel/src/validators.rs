@@ -1129,6 +1129,8 @@ impl<'a> Checker<'a> {
                         any.push(test);
                         others.push(other);
                     } else {
+                        // What may match only is no reason to refuse another member.
+                        same &= self.is_exact(member);
                         any.push(self.test(member, side, notes));
                     }
                 }
