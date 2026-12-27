@@ -225,7 +225,7 @@ fn parameters_that_can_not_be_read() {
         "paths": {"/a": {"get": {"parameters": [
             {"$ref": "#/components/parameters/Gone"},
             {"$ref": "gone.yaml"},
-            {"name": "all", "in": "querystring", "content": {}},
+            {"name": "all", "in": "fragment", "content": {}},
             {"schema": {}},
             {"name": "no schema", "in": "query"},
         ]}}},
@@ -235,7 +235,7 @@ fn parameters_that_can_not_be_read() {
         warnings(&generated),
         [
             r##"GetA: unresolvable reference "#/components/parameters/Gone": the parameter is left out"##,
-            r#"GetA: parameters in "querystring" are left out"#,
+            r#"GetA: parameters in "fragment" are left out"#,
             "GetA: a parameter without `name` or `in` is left out",
             r##"#/paths/~1a/get/parameters/1: external reference "gone.yaml": left out"##,
         ]
@@ -329,4 +329,170 @@ class PostV1PetsQuery(BaseModel):
             ("money.yaml", "Money"),
         ]
     );
+}
+
+/// An operation with callbacks (one of them shared, and leading back to itself), a method of its
+/// own, and responses with headers.
+fn subscriptions() -> Value {
+    let body = |name: &str| json!({"content": {"application/json": {"schema": {"properties": {name: {"type": "string"}}}}}});
+    let missing = json!({"$ref": "#/components/responses/NotFound"});
+    json!({
+        "openapi": "3.2.0",
+        "paths": {"/subs": {
+            "post": {
+                "operationId": "subscribe",
+                "callbacks": {
+                    "onData": {"{$request.body#/url}": {
+                        "parameters": [{"name": "trace", "in": "header", "schema": {"type": "string"}}],
+                        "post": {
+                            "parameters": [{"name": "n", "in": "query", "schema": {"type": "integer"}}],
+                            "requestBody": body("data"),
+                            "responses": {"200": body("ok")},
+                        },
+                    }},
+                    "done": {"$ref": "#/components/callbacks/Finished"},
+                },
+                "responses": {
+                    "201": {"headers": {
+                        "Location": {"required": true, "schema": {"type": "string"}},
+                        "X-Rate": {"$ref": "#/components/headers/Rate"},
+                        "Content-Type": {"schema": {"type": "string"}},
+                        "Gone": {"$ref": "#/components/headers/Gone"},
+                    }},
+                    "404": missing,
+                },
+            },
+            "additionalOperations": {"COPY": {
+                "parameters": [{"name": "all", "in": "querystring", "content": {
+                    "application/x-www-form-urlencoded": {"schema": {"properties": {"to": {"type": "string"}}, "required": ["to"]}},
+                }}],
+                "responses": {"404": missing},
+            }},
+        }},
+        "components": {
+            "headers": {"Rate": {"description": "Left.", "schema": {"type": "integer"}}},
+            "responses": {"NotFound": {"headers": {"Retry": {"schema": {"type": "integer"}}}}},
+            "callbacks": {"Finished": {"{$request.body#/url}": {
+                "post": {"requestBody": body("id"), "callbacks": {"again": {"$ref": "#/components/callbacks/Finished"}}},
+                "put": {"requestBody": body("other")},
+            }}},
+        },
+    })
+}
+
+#[test]
+fn callbacks_and_other_methods() {
+    let options = Options {
+        operations: true,
+        ..options()
+    };
+    let document = subscriptions();
+    let generated = generate(document.to_string().as_bytes(), &options).unwrap();
+    let on_data = "#/paths/~1subs/post/callbacks/onData/{$request.body#~1url}/post";
+    let content = "content/application~1json/schema";
+    let finished = "#/components/callbacks/Finished/{$request.body#~1url}";
+    assert_eq!(
+        names(&generated),
+        [
+            (
+                &*format!("{on_data}/requestBody/{content}"),
+                "SubscribeOnDataBody"
+            ),
+            (
+                &*format!("{on_data}/responses/200/{content}"),
+                "SubscribeOnDataResponse"
+            ),
+            (
+                &*format!("{finished}/put/requestBody/{content}"),
+                "FinishedPutBody"
+            ),
+            (
+                &*format!("{finished}/post/requestBody/{content}"),
+                "FinishedPostBody"
+            ),
+            (
+                "#/paths/~1subs/additionalOperations/COPY/parameters/querystring",
+                "CopySubsQuery"
+            ),
+            (
+                &*format!("{on_data}/parameters/query"),
+                "SubscribeOnDataQuery"
+            ),
+            (
+                &*format!("{on_data}/parameters/header"),
+                "SubscribeOnDataHeaders"
+            ),
+        ]
+    );
+    assert!(
+        generated
+            .code
+            .contains("class CopySubsQuery(BaseModel):\n    to: str\n")
+    );
+    assert_eq!(warnings(&generated), [""; 0]);
+    // They belong to the path with the callback.
+    let mut selected = options.clone();
+    selected.only_paths = vec!["/subs".into()];
+    let selected = generate(document.to_string().as_bytes(), &selected).unwrap();
+    assert_eq!(selected.code, generated.code);
+}
+
+#[test]
+fn headers_of_responses() {
+    let options = Options {
+        response_headers: true,
+        ..Options::default()
+    };
+    let document = subscriptions();
+    let generated = generate(document.to_string().as_bytes(), &options).unwrap();
+    check(
+        body(&generated),
+        r#"
+class SubscribeResponseHeaders(BaseModel):
+    model_config = ConfigDict(validate_by_name=True, serialize_by_alias=True)
+
+    Location: str
+    X_Rate: int | None = Field(default=None, alias="X-Rate", description="Left.")
+
+
+class NotFoundResponseHeaders(BaseModel):
+    Retry: int | None = None
+"#,
+    );
+    let subs = "#/paths/~1subs";
+    assert_eq!(
+        names(&generated),
+        [
+            (
+                &*format!("{subs}/post/responses/201/headers"),
+                "SubscribeResponseHeaders"
+            ),
+            (
+                &*format!("{subs}/post/responses/404/headers"),
+                "NotFoundResponseHeaders"
+            ),
+            (
+                &*format!("{subs}/additionalOperations/COPY/responses/404/headers"),
+                "NotFoundResponseHeaders"
+            ),
+        ]
+    );
+    assert_eq!(
+        warnings(&generated),
+        ["Subscribe: unresolvable reference \"#/components/headers/Gone\": the header is left out"]
+    );
+    let mut selected = options.clone();
+    selected.only_paths = vec!["/subs".into()];
+    let selected = generate(document.to_string().as_bytes(), &selected).unwrap();
+    assert_eq!(selected.code, generated.code);
+
+    let old = json!({"swagger": "2.0", "paths": {"/a": {"get": {"responses": {"404": {"headers": {
+        "X-Rate": {"type": "integer", "minimum": 0},
+    }}}}}}});
+    let old = generate(old.to_string().as_bytes(), &options).unwrap();
+    assert!(
+        old.code
+            .contains("class GetAResponse404Headers(BaseModel):")
+    );
+    assert!(old.code.contains("Annotated[int, Field(ge=0)]"));
 }

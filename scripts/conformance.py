@@ -416,11 +416,19 @@ def pointer_of(name: str) -> str:
 
 
 def parameters(document: dict[str, Any], pointer: str) -> dict[str, Any]:
-    """Make the object schema for the parameters of an operation in one place."""
+    """Make the object schema for the parameters of an operation in one place, or for headers."""
     resolve = Maker(document, random.Random()).resolve
     operation, _, place = pointer.rpartition("/parameters/")
     found = {}
-    for holder in (operation.rpartition("/")[0], operation):
+    if pointer.endswith("/headers"):
+        operation, place = pointer, "headers"
+        for name, header in resolve(pointer).items():
+            while "$ref" in header:
+                header = resolve(header["$ref"])  # noqa: PLW2901
+            if "swagger" in document or name.lower() != "content-type":
+                found[name] = header
+    path = operation.rpartition("/")[0].removesuffix("/additionalOperations")
+    for holder in (path, operation) if place != "headers" else ():
         try:
             listed = resolve(f"{holder}/parameters")
         except KeyError:
@@ -430,6 +438,9 @@ def parameters(document: dict[str, Any], pointer: str) -> dict[str, Any]:
                 parameter = resolve(parameter["$ref"])  # noqa: PLW2901
             if parameter["in"] == place:
                 found[parameter["name"]] = parameter
+    if place == "querystring":
+        (parameter,) = found.values()
+        return next(iter(parameter["content"].values()))["schema"]
     ignored = {"accept", "authorization", "content-type"} if "openapi" in document else set()
     if place == "header":
         found = {name: p for name, p in found.items() if name.lower() not in ignored}
@@ -496,7 +507,8 @@ def check(
     whole = Maker(document, random.Random())
     for name in places:
         pointer = pointer_of(name)
-        of_operation = re.search(r"^#/(?!components/).*/parameters/[a-zA-Z]+$", pointer)
+        inside = r"(parameters/[a-zA-Z]+|responses/[^/]+/headers)"
+        of_operation = re.search(rf"^#/(?!components/).*/{inside}$", pointer)
         found = parameters(document, pointer) if of_operation else whole.resolve(pointer)
         schemas = {**schemas, name: found}
     pointers |= {name: pointer_of(name) for name in places}
@@ -627,6 +639,7 @@ def main() -> None:
     parser.add_argument("--snake-case", action="store_true")
     parser.add_argument("--operations", action="store_true")
     parser.add_argument("--parameters", action="store_true")
+    parser.add_argument("--response-headers", action="store_true")
     parser.add_argument("--merge-classes", action="store_true")
     parser.add_argument("--validators", action="store_true")
     parser.add_argument("--enum-classes", action="store_true")
@@ -639,6 +652,7 @@ def main() -> None:
     options = {
         key: getattr(args, key) for key in ("levels", "snake_case", "operations", "parameters")
     }
+    options["response_headers"] = args.response_headers
     options["merge_classes"] = args.merge_classes
     options["validators"] = args.validators
     options["enum_classes"] = args.enum_classes

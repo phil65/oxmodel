@@ -518,7 +518,8 @@ fn settle_patterns(module: &mut Module) {
                         }
                         Engine::Python => {
                             let pattern = portable(&pattern, Spelling::Python);
-                            Some(Constraint::PythonPattern(pattern.into()))
+                            let pattern = very_end(&pattern).unwrap_or(pattern.into());
+                            Some(Constraint::PythonPattern(pattern))
                         }
                         Engine::Neither => None,
                     },
@@ -554,8 +555,9 @@ struct Family {
     /// Names in the annotations of the class and its subclasses. A field hides a type of the
     /// same name from the annotations in its class, and subclasses may define the field again.
     read: HashSet<String>,
-    /// Properties of the class, its bases and its subclasses, and those it keeps. A field with an alias is also
-    /// filled by its name, so that must not be another property.
+    /// Properties of the class, its bases and its subclasses, those it keeps, and those of other
+    /// members of its unions. A field with an alias is also filled by its name, so that must not be
+    /// another property.
     wires: HashSet<String>,
 }
 
@@ -632,6 +634,7 @@ fn families(module: &Module) -> Vec<Family> {
                 .wires
                 .extend(class.fields.iter().map(|field| field.wire.clone()));
             family.wires.extend(class.kept.iter().flatten().cloned());
+            family.wires.extend(class.rivals.iter().cloned());
             above = module.def(ancestor).class().and_then(|class| class.base);
         }
     }

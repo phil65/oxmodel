@@ -5,7 +5,8 @@
 //! Members that no value matches together (another constant, another type) need nothing.
 //!
 //! If a member has any properties, one of them may be called like a field of another member is in
-//! Python: that member must not take it for the field.
+//! Python: that member must not take it for the field. Nor may it do so with a property that another
+//! member has: such a field gets another name.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -30,6 +31,7 @@ pub fn keep_properties(module: &mut Module) {
         waiting: Vec::new(),
         lossy: HashMap::new(),
         only_aliases: HashMap::new(),
+        rivals: HashMap::new(),
         exclusive: false,
         left: MAX_WORK,
     };
@@ -41,6 +43,10 @@ pub fn keep_properties(module: &mut Module) {
     overlaps.compare_all(&one_of);
     let gave_up = overlaps.left == 0;
     let only_aliases = overlaps.only_aliases;
+    let rivals = overlaps.rivals.into_iter();
+    let rivals: Vec<(DefId, BTreeSet<String>)> = rivals
+        .map(|(id, wires)| (id, wires.into_iter().map(String::from).collect()))
+        .collect();
     for (id, properties) in lossy {
         if let Body::Class(class) = &mut module.defs[id.0].body {
             class.kept = Some(properties);
@@ -49,6 +55,11 @@ pub fn keep_properties(module: &mut Module) {
     for (id, fields) in only_aliases {
         if let Body::Class(class) = &mut module.defs[id.0].body {
             class.only_aliases = fields;
+        }
+    }
+    for (id, properties) in rivals {
+        if let Body::Class(class) = &mut module.defs[id.0].body {
+            class.rivals = properties;
         }
     }
     if gave_up {
@@ -73,6 +84,8 @@ struct Overlaps<'a> {
     lossy: HashMap<DefId, BTreeSet<String>>,
     /// The classes that meet a member with any properties, and their fields.
     only_aliases: HashMap<DefId, BTreeSet<String>>,
+    /// The properties of the members that each class meets, even if by the names in Python only.
+    rivals: HashMap<DefId, HashSet<&'a str>>,
     /// Whether the unions are `oneOf`s.
     exclusive: bool,
     /// What is left of [`MAX_WORK`]; 0 if that wasn't enough.
@@ -252,6 +265,38 @@ impl<'a> Overlaps<'a> {
         true
     }
 
+    /// Whether a property that both require has other values in each: then it doesn't matter what
+    /// the other ones are called.
+    fn told_apart(&mut self, a: &Object<'a>, b: &Object<'a>) -> bool {
+        let required = |field: &Field| field.default == Default::Required;
+        a.fields.iter().any(|(wire, field)| {
+            let same = b.fields.get(wire).filter(|same| required(same));
+            required(field) && same.is_some_and(|same| !self.meet(&field.ty, &same.ty))
+        })
+    }
+
+    /// Note what one class must not take for its fields, as it is a property of the other type.
+    fn keep_names_apart(&mut self, own: &Object<'a>, other: &Object<'a>, meet: bool) {
+        let Some(id) = own.class else {
+            return;
+        };
+        self.left = self.left.saturating_sub(other.fields.len());
+        self.rivals
+            .entry(id)
+            .or_default()
+            .extend(other.fields.keys());
+        if !matches!(other.others, Others::Kept(_)) {
+            return;
+        }
+        // If a value has to match one of them only, it is taken for the wrong one just because of
+        // a name if this one needs the field, or allows no other property.
+        let any = (meet && !self.exclusive) || own.others == Others::Forbidden;
+        let fields = own.fields.iter();
+        let fields = fields.filter(|(_, field)| any || field.default == Default::Required);
+        let wires = fields.map(|(wire, _)| (*wire).to_string());
+        self.only_aliases.entry(id).or_default().extend(wires);
+    }
+
     /// Find the classes in two types that lose something of a value that matches both. If they
     /// are `inside` of the members of a union, other things may decide which one is taken.
     fn compare(&mut self, a: &'a Ty, b: &'a Ty, inside: bool) {
@@ -283,7 +328,12 @@ impl<'a> Overlaps<'a> {
         let (Some(first), Some(second)) = (self.object(a), self.object(b)) else {
             return;
         };
-        if !self.members_meet(a, b) {
+        let meet = self.members_meet(a, b);
+        if !self.told_apart(&first, &second) {
+            self.keep_names_apart(&first, &second, meet);
+            self.keep_names_apart(&second, &first, meet);
+        }
+        if !meet {
             return;
         }
         // A class with all fields of the other one has more that are set, and is taken, unless
@@ -305,16 +355,6 @@ impl<'a> Overlaps<'a> {
             });
         for (own, other) in [(&first, &second), (&second, &first)] {
             let open = matches!(other.others, Others::Kept(_));
-            if open && let Some(id) = own.class {
-                // Without a required one, a value for the other member doesn't match this one, or
-                // not because of a name.
-                let fields = own
-                    .fields
-                    .iter()
-                    .filter(|(_, field)| !self.exclusive || field.default == Default::Required);
-                let wires = fields.map(|(wire, _)| (*wire).to_string());
-                self.only_aliases.entry(id).or_default().extend(wires);
-            }
             let loses = open || (other.has_more_than(own) && (unclear || own.has_more_than(other)));
             if let Some(id) = own.class
                 && own.others != Others::Forbidden

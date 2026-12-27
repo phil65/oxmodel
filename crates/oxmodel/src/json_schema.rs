@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::Error;
 use crate::document::percent_decode;
+use crate::external::leads_out;
 use crate::uri::join;
 
 /// Keywords with a map of names to schemas: its keys are not keywords.
@@ -75,8 +76,45 @@ pub fn dialect(schema: &Value) -> Result<Dialect, Error> {
 /// Rewrite all references to `#/...`, wherever `$id` and anchors allow it.
 pub fn prepare(root: &mut Value) -> Result<Dialect, Error> {
     let dialect = dialect(root)?;
-    Ids::new(root, dialect, "").rewrite(root, "");
+    let ids = Ids::new(root, dialect, "");
+    ids.rewrite(root, "", &|schema, base| {
+        if let Some(Value::String(reference)) = schema.get_mut("$ref")
+            && let Some(local) = ids.local(reference, base)
+        {
+            *reference = local;
+        }
+    });
+    // Another document could have one of the anchors as well.
+    if dialect.siblings && has_dynamic(root) && !leads_out(root) {
+        ids.rewrite(root, "", &|schema, base| {
+            if schema.contains_key("$ref") {
+                return;
+            }
+            for key in ["$dynamicRef", "$recursiveRef"] {
+                if let Some(Value::String(reference)) = schema.get(key)
+                    && let Some(local) = ids.only_target(key, reference, base)
+                {
+                    schema.remove(key);
+                    schema.insert("$ref".into(), local.into());
+                    return;
+                }
+            }
+        });
+    }
     Ok(dialect)
+}
+
+fn has_dynamic(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            ["$dynamicRef", "$recursiveRef"]
+                .iter()
+                .any(|key| map.contains_key(*key))
+                || map.values().any(has_dynamic)
+        }
+        Value::Array(items) => items.iter().any(has_dynamic),
+        _ => false,
+    }
 }
 
 /// The places in a document that have a URI.
@@ -84,6 +122,9 @@ pub struct Ids {
     dialect: Dialect,
     /// Pointers of schemas by URI, and by URI and anchor (`https://a.example/b#anchor`).
     pub places: HashMap<String, String>,
+    /// Pointers of the schemas with each `$dynamicAnchor`, and of those with a `$recursiveAnchor`.
+    dynamic: HashMap<String, Vec<String>>,
+    recursive: Vec<String>,
 }
 
 impl Ids {
@@ -92,6 +133,8 @@ impl Ids {
         let mut ids = Self {
             dialect,
             places: HashMap::from([(location.into(), String::new())]),
+            dynamic: HashMap::new(),
+            recursive: Vec::new(),
         };
         ids.collect(root, location, "");
         ids
@@ -126,6 +169,13 @@ impl Ids {
                         .entry(format!("{inner}#{anchor}"))
                         .or_insert_with(|| pointer.into());
                 }
+                if let Some(Value::String(anchor)) = schema.get("$dynamicAnchor") {
+                    let same = self.dynamic.entry(anchor.clone()).or_default();
+                    same.push(pointer.into());
+                }
+                if schema.get("$recursiveAnchor") == Some(&Value::Bool(true)) {
+                    self.recursive.push(pointer.into());
+                }
                 for (key, value) in schema {
                     let pointer = format!("{pointer}/{}", escape(key));
                     match value {
@@ -148,34 +198,56 @@ impl Ids {
         }
     }
 
-    fn rewrite(&self, value: &mut Value, base: &str) {
+    /// Call `change` for each schema with what references in it are relative to.
+    fn rewrite(
+        &self,
+        value: &mut Value,
+        base: &str,
+        change: &impl Fn(&mut Map<String, Value>, &str),
+    ) {
         match value {
             Value::Object(schema) => {
                 let (base, _) = self.base(schema, base);
+                change(schema, &base);
                 for (key, value) in schema {
                     match value {
-                        Value::String(reference) if key == "$ref" => {
-                            if let Some(local) = self.local(reference, &base) {
-                                *reference = local;
-                            }
-                        }
                         Value::Object(named) if NAMED.contains(&key.as_str()) => {
                             for value in named.values_mut() {
-                                self.rewrite(value, &base);
+                                self.rewrite(value, &base, change);
                             }
                         }
                         _ if DATA.contains(&key.as_str()) => {}
-                        _ => self.rewrite(value, &base),
+                        _ => self.rewrite(value, &base, change),
                     }
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.rewrite(item, base);
+                    self.rewrite(item, base, change);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Where a `$dynamicRef` or `$recursiveRef` leads, if that is the same wherever it is reached
+    /// from: it doesn't lead to a dynamic anchor, or there is no other one it could mean.
+    fn only_target(&self, key: &str, reference: &str, base: &str) -> Option<String> {
+        let target = self.local(reference, base)?;
+        let anchors = if key == "$recursiveRef" {
+            if reference != "#" {
+                return None;
+            }
+            Some(&self.recursive)
+        } else {
+            let anchor = reference.split_once('#').map(|(_, fragment)| fragment);
+            let anchor = anchor.filter(|anchor| !anchor.starts_with('/'));
+            anchor.and_then(|anchor| self.dynamic.get(&*percent_decode(anchor)))
+        };
+        let dynamic = anchors.filter(|places| places.iter().any(|place| target[1..] == **place));
+        dynamic
+            .is_none_or(|places| places.len() == 1)
+            .then_some(target)
     }
 
     /// The pointer for a reference; `None` if it leads out of the document.
@@ -243,6 +315,42 @@ mod tests {
             "#/$defs/50%25 a~1b/$defs/x"
         );
         assert_eq!(schema["$defs"]["plain"]["default"]["$ref"], "#here");
+    }
+
+    #[test]
+    fn dynamic_references_with_one_target() {
+        let prepared = |mut schema: Value| {
+            prepare(&mut schema).unwrap();
+            schema
+        };
+        let tree = json!({
+            "$id": "https://a.example/tree",
+            "$dynamicAnchor": "node",
+            "properties": {
+                "children": {"items": {"$dynamicRef": "#node"}},
+                "plain": {"$dynamicRef": "#/$defs/x"},
+                "both": {"$ref": "#/$defs/x", "$dynamicRef": "#node"},
+                "nowhere": {"$dynamicRef": "#other"},
+                "recursive": {"$recursiveRef": "#"},
+            },
+            "$defs": {"x": {}},
+        });
+        let properties = prepared(tree.clone())["properties"].take();
+        assert_eq!(properties["children"]["items"], json!({"$ref": "#"}));
+        assert_eq!(properties["plain"], json!({"$ref": "#/$defs/x"}));
+        assert_eq!(properties["both"]["$dynamicRef"], "#node");
+        assert_eq!(properties["nowhere"], json!({"$dynamicRef": "#other"}));
+        assert_eq!(properties["recursive"], json!({"$ref": "#"}));
+        // Another one with the same name may be what is meant, here or in another document.
+        for other in [
+            json!({"$id": "strict", "$dynamicAnchor": "node"}),
+            json!({"$ref": "https://b.example/other"}),
+        ] {
+            let mut tree = tree.clone();
+            tree["$defs"]["other"] = other;
+            let items = &prepared(tree)["properties"]["children"]["items"];
+            assert_eq!(*items, json!({"$dynamicRef": "#node"}));
+        }
     }
 
     #[test]

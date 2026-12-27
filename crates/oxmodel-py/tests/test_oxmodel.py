@@ -347,6 +347,53 @@ def test_a_field_next_to_any_properties(union: str, inside: bool, properties: di
             assert adapter.dump_python(adapter.validate_python(value), exclude_unset=True) == value
 
 
+@pytest.mark.parametrize("union", ["anyOf", "oneOf"])
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [
+        # Optional, in a class without other properties
+        ({"required": ["id"], "additionalProperties": False}, {"additionalProperties": True}),
+        ({"additionalProperties": False}, {"additionalProperties": True}),
+        # Members that no value matches both
+        ({"required": ["_links"]}, {"required": ["links"], "additionalProperties": True}),
+        ({"required": ["_links"]}, {"properties": {"links": {}}, "additionalProperties": False}),
+        # The other one has the name itself.
+        (
+            {"required": ["id"], "additionalProperties": False},
+            {"properties": {"id": {}, "links": {}}, "additionalProperties": False},
+        ),
+    ],
+)
+def test_a_property_with_the_name_of_a_field(union: str, a: dict[str, Any], b: dict[str, Any]):
+    properties = {"id": {"type": "integer"}, "_links": {"type": "string"}}
+    a = {"type": "object", "properties": properties} | a
+    b = {"type": "object"} | b
+    models = load({"A": a, "B": b, "AB": {union: [ref("A"), ref("B")]}, "BA": {union: [b, a]}})
+    for name in ("AB", "BA"):
+        adapter = TypeAdapter(getattr(models, name))
+        value = {"links": "x"} | ({"id": 1} if "id" in a.get("required", []) else {})
+        assert adapter.dump_python(adapter.validate_python(value), exclude_unset=True) == value
+        value = {"id": 1, "_links": "x"}
+        assert adapter.dump_python(adapter.validate_python(value), exclude_unset=True) == value
+
+
+def test_names_in_a_union_told_apart():
+    """A constant tells the members apart: nothing has to be renamed."""
+    a = {"kind": {"const": "a"}, "_links": {"type": "string"}}
+    b = {"kind": {"const": "b"}, "links": {"type": "string"}}
+    schemas = {
+        "A": {"type": "object", "properties": a, "required": ["kind"]},
+        "B": {
+            "type": "object",
+            "properties": b,
+            "required": ["kind"],
+            "additionalProperties": True,
+        },
+        "Either": {"oneOf": [ref("A"), ref("B")]},
+    }
+    assert load(schemas).A(kind="a", links="x").links == "x"
+
+
 def test_a_field_next_to_a_class_that_ignores_properties():
     a = {"type": "object", "properties": {"_links": {"type": "string"}}, "required": ["_links"]}
     schemas = {
@@ -413,6 +460,8 @@ def test_code_is_formatted_like_ruff(tmp_path: Path):
         {"type": "string", "default": "word " * 14},
         {"type": "array", "items": {"type": "string"}, "default": ["some text"] * 9},
         {"type": "number", "format": "decimal", "minimum": 0},
+        {"type": "string", "pattern": "^(?!x)" + "[a-z]" * 11 + "$"},
+        {"type": "string", "pattern": "^(?!x)" + "[a-z]" * 20 + "$"},
     ]
     properties = {
         f"{name}_{i}{suffix}": schema | extra
@@ -665,6 +714,10 @@ def test_load():
         (r"^[^\w.]$", "\xe9-", "a."),
         (r"\B", "\xe9-", "a5"),
         (r"^(?!x)[\D]\B$", "\u0663-", "xa5"),
+        # `.` is no line break, and `$` the very end.
+        (r"^.$", "a\x85", "\n\r\u2028\u2029"),
+        (r"^(?!x).$", "a\x85", "\n\r\u2028\u2029"),
+        (r"^[.]\.?$", ".", "a"),
         # Python can't compile these.
         (r"^(?!x)(a\1)$", "a", ""),
         (r"^(?!0)\N$", "N", ""),
@@ -684,6 +737,77 @@ def test_patterns_of_ecma(pattern: str, good: str, bad: str):
     for text in bad:
         with pytest.raises(ValidationError):
             model(v=text)
+
+
+@pytest.mark.parametrize("pattern", ["^a$", "^(?!x)a$", "^(?!x)(a$|b)"])
+def test_the_end_of_a_pattern(pattern: str):
+    adapter = TypeAdapter(oxmodel.generate({"type": "string", "pattern": pattern}).load()["#"])
+    assert adapter.validate_python("a") == "a"
+    with pytest.raises(ValidationError):
+        adapter.validate_python("a\n")
+
+
+@pytest.mark.parametrize("validators", [False, True])
+def test_other_names_of_recursive_classes(validators: bool):
+    """Pydantic takes `type Alias = Node` for a circle if it isn't read by a complete class."""
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Root",
+        "properties": {
+            "n": {"$ref": "#/$defs/Alias"},
+            "checked": {"$ref": "#/$defs/Checked"},
+            "other": {"$ref": "#/$defs/Other"},
+        },
+        "$defs": {
+            "Node": {"properties": {"child": {"$ref": "#/$defs/Node"}, "x": {}}},
+            "Alias": {"$ref": "#/$defs/Node"},
+            "Checked": {"$ref": "#/$defs/Node", "not": {"required": ["x"]}},
+            "Other": {"properties": {"root": {"$ref": "#"}}},
+        },
+    }
+    types = oxmodel.generate(schema, validators=validators).load()
+    data = {"n": {"child": {}}, "checked": {"child": {"x": 1}}, "other": {"root": {"n": {}}}}
+    assert types["#"].model_validate(data).model_dump(exclude_unset=True) == data
+    for name in ("Alias", "Checked"):
+        node = TypeAdapter(types[name]).validate_python({"child": {"x": 1}})
+        assert isinstance(node, types["Node"])
+    if validators:
+        for refuses in (types["#"].model_validate, TypeAdapter(types["#"]).validate_python):
+            with pytest.raises(ValidationError):
+                refuses({"checked": {"x": 1}})
+
+
+@pytest.mark.parametrize("draft", ["2019-09", "2020-12"])
+def test_references_that_are_dynamic_by_name_only(draft: str):
+    old = draft == "2019-09"
+    schema = {
+        "$schema": f"https://json-schema.org/draft/{draft}/schema",
+        "$id": "https://a.example/tree",
+        "type": "object",
+        "properties": {
+            "data": {"type": "integer"},
+            "children": {"items": {"$recursiveRef": "#"} if old else {"$dynamicRef": "#node"}},
+        },
+        **({"$recursiveAnchor": True} if old else {"$dynamicAnchor": "node"}),
+    }
+    generated = oxmodel.generate(schema)
+    assert generated.warnings == []
+    tree = generated.load()["#"]
+    data = {"children": [{"data": 1, "children": [{"data": 2}]}]}
+    assert tree.model_validate(data).model_dump(exclude_unset=True) == data
+    with pytest.raises(ValidationError):
+        tree.model_validate({"children": [{"children": [{"data": "x"}]}]})
+
+
+def test_response_headers():
+    header = {"schema": {"type": "integer"}, "required": True}
+    responses = {"200": {"headers": {"X-Rate": header}}}
+    paths = {"/pets": {"get": {"operationId": "listPets", "responses": responses}}}
+    generated = oxmodel.generate({"openapi": "3.1.0", "paths": paths}, response_headers=True)
+    key = "#/paths/~1pets/get/responses/200/headers"
+    assert generated.names == {key: "ListPetsResponseHeaders"}
+    # Headers are texts.
+    assert generated.load()[key].model_validate({"X-Rate": "12"}).X_Rate == 12
 
 
 def test_load_circles():

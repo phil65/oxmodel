@@ -679,12 +679,13 @@ fn patterns_and_their_engines() {
         "B": {"type": "object", "properties": {"x": {"type": "string", "pattern": "^\\d+$"}}},
         "Set": {"type": "string", "pattern": "^[+--/]$"},
         "Word": {"type": "string", "pattern": "\\ba\\b"},
-        "NoDigit": {"type": "string", "pattern": "^(?!.*\\d\\b)[\\W]+$"},
+        "NoDigit": {"type": "string", "pattern": "^(?!a*\\d\\b)[\\W]+$"},
+        "Line": {"type": "string", "pattern": "^\\..$"},
     });
     check(
         &body(&schemas),
         r#"
-type Slug = Annotated[str, Field(pattern=re.compile("^(?!-)[a-z-]+$"))]
+type Slug = Annotated[str, Field(pattern=re.compile("^(?!-)[a-z-]+\\Z"))]
 
 
 class A(BaseModel):
@@ -704,9 +705,11 @@ type Word = Annotated[str, Field(pattern="(?-u:\\b)a(?-u:\\b)")]
 type NoDigit = Annotated[
     str,
     Field(
-        pattern=re.compile("^(?!.*[0-9](?a:\\b))[\\x00-/:-@\\[-\\^`{-\\U0010FFFF]+$")
+        pattern=re.compile("^(?!a*[0-9](?a:\\b))[\\x00-/:-@\\[-\\^`{-\\U0010FFFF]+\\Z")
     ),
 ]
+
+type Line = Annotated[str, Field(pattern="^\\.[^\\n\\r\\u2028\\u2029]$")]
 "#,
     );
     assert_eq!(
@@ -1575,15 +1578,11 @@ class Node(BaseModel):
     let mut twice = document.clone();
     twice["$defs"]["-Node"] = json!({"type": "string"});
     let twice = schema(&twice, &options("Node"));
-    assert!(
-        twice.code.contains("\ntype Node = Node2\n"),
-        "{}",
-        twice.code
-    );
+    assert!(twice.code.contains("\nNode = Node2\n"), "{}", twice.code);
     let other = schema(&document, &options("Tree"));
     check(
         &definitions(&other.code),
-        &format!("{node}\n\ntype Tree = Node\n"),
+        &format!("{node}\n\nTree = Node\n"),
     );
 }
 
@@ -2107,6 +2106,42 @@ fn unions_that_lead_to_unions_have_an_end() {
             &"A0: too many combinations of unions in the document: accepts anything".into()
         ),
         "{warnings:?}"
+    );
+}
+
+#[test]
+fn circles_through_combined_schemas_have_an_end() {
+    let items = json!({"$ref": "#/properties/items"});
+    let circle = |item: Value| {
+        let schema =
+            json!({"title": "Root", "properties": {"items": {"type": "array", "items": item}}});
+        generate(schema.to_string().as_bytes(), &Options::default()).expect("a valid document")
+    };
+    // One that leads nowhere next to it, and one that adds something on every level.
+    let missing = circle(json!({"$ref": "#/$defs/Missing", "anyOf": [items, items]}));
+    assert!(missing.code.len() < 1_000, "{}", missing.code);
+    assert!(
+        missing.warnings.iter().all(|warning| warning.message
+            == "unresolvable reference \"#/$defs/Missing\": accepts anything"),
+        "{:?}",
+        missing.warnings
+    );
+    let both = circle(json!({"type": "array", "maxItems": 3, "allOf": [items]}));
+    assert_eq!(both.warnings, []);
+    check(
+        &definitions(&both.code),
+        "
+type RootItemsItemItem = Annotated[list[RootItemsItemItem], Field(max_length=3)]
+
+type RootItems = list[Annotated[list[RootItemsItemItem], Field(max_length=3)]]
+
+
+class Root(BaseModel):
+    items: RootItems | None = None
+
+
+type Items = RootItems
+",
     );
 }
 

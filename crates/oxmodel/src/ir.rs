@@ -321,6 +321,9 @@ pub struct Class {
     /// Fields that only their alias may fill: in a union with a member that has any properties,
     /// one called like the field is another property. See `overlap`.
     pub only_aliases: BTreeSet<String>,
+    /// Properties of other members of a union: no field with an alias may be called like one, or
+    /// a value for the other member would fill it. See `overlap`.
+    pub rivals: BTreeSet<String>,
     /// Keywords for its properties as a whole; subclasses inherit them.
     pub checks: Vec<CheckId>,
     /// Required properties with a default, see [`crate::Options::constant_defaults`].

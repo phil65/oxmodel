@@ -53,8 +53,9 @@ class Generated:
     names: dict[str, str] = field(default_factory=dict)
     """The class or type alias of each named schema, but for those with one of the `types`; a JSON
     Schema itself has the name `#`, schemas of operations have their JSON pointer, parameters that
-    of the operation and their place (`#/paths/~1pets/get/parameters/query`), and schemas of other
-    documents the reference that leads to them (`common.yaml#/$defs/Money`)."""
+    of the operation and their place (`#/paths/~1pets/get/parameters/query`), response headers
+    theirs (`#/paths/~1pets/get/responses/200/headers`), and schemas of other documents the
+    reference that leads to them (`common.yaml#/$defs/Money`)."""
     types: str | None = None
     """The source of the module `types_module`, if there is one."""
 
@@ -116,6 +117,7 @@ def generate(
     base_class: str | None = None,
     operations: bool = False,
     parameters: bool = False,
+    response_headers: bool = False,
     fetch: bool = False,
     headers: Mapping[str, str] | None = None,
     base: str | os.PathLike[str] | None = None,
@@ -150,6 +152,7 @@ def generate(
             responses too
         parameters: Whether to generate a class for the query, path, header and cookie parameters
             of each operation
+        response_headers: Whether to generate a class for the headers of each response
         fetch: Whether to fetch the URLs that the document or its files refer to
         headers: HTTP headers for fetching, such as `Authorization`. They are only sent to the
             scheme, host and port of `base`, which has to be a URL then
@@ -166,13 +169,14 @@ def generate(
         format_types: Dotted paths of types to import for string and number formats:
             `{"date-time": "datetime.datetime"}`
         only: Keys of `Generated.names`: only these schemas are generated, and those they use
-        only_paths: Paths whose operations and parameters (as far as these are wanted) are
-            generated, with all they use, and no others. `*` stands for any text
+        only_paths: Paths whose operations, parameters and response headers (as far as these are
+            wanted) are generated, with all they use, and no others. `*` stands for any text
         constant_defaults: Whether required constants have their value as default, so that code
             doesn't have to pass them
         descriptions: Whether to write docstrings and field descriptions
-        schema_extras: Whether to write titles, examples and `x-` extensions as arguments of
-            `Field` and `ConfigDict`, for the JSON Schema that Pydantic makes
+        schema_extras: Whether to write titles, examples, `readOnly`, `writeOnly` and `x-`
+            extensions as arguments of `Field` and `ConfigDict`, for the JSON Schema that Pydantic
+            makes
         snake_case: Whether to name all fields in `snake_case`, with the original name as alias
         camel_aliases: Whether `base_class` has `alias_generator=to_camel` in its config: aliases
             that come from it are left out, which lets every type checker accept the Python names
@@ -216,6 +220,7 @@ def generate(
         base_class=base_class,
         operations=operations,
         parameters=parameters,
+        response_headers=response_headers,
         fetch=fetch,
         headers=list((headers or {}).items()),
         base=None if base is None else str(base),

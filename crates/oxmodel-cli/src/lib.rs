@@ -38,6 +38,9 @@ struct Args {
     /// Generate a class for the query, path, header and cookie parameters of each operation
     #[arg(long)]
     parameters: bool,
+    /// Generate a class for the headers of each response
+    #[arg(long)]
+    response_headers: bool,
     /// Fetch the URLs that the input or its files refer to
     #[arg(long)]
     fetch: bool,
@@ -69,8 +72,8 @@ struct Args {
     /// Generate only this schema and those it uses, with the same keys as `--name` (repeatable)
     #[arg(long, value_name = "KEY")]
     only: Vec<String>,
-    /// Generate only the operations or parameters of this path and what they use (repeatable);
-    /// `*` stands for any text
+    /// Generate only the operations, parameters or response headers of this path and what they use
+    /// (repeatable); `*` stands for any text
     #[arg(long = "only-path", value_name = "PATH")]
     only_paths: Vec<String>,
     /// Give required constants their value as default, so that code doesn't have to pass them
@@ -88,7 +91,7 @@ struct Args {
     /// Leave out docstrings and field descriptions
     #[arg(long)]
     no_descriptions: bool,
-    /// Write titles, examples and `x-` extensions as arguments of `Field` and `ConfigDict`
+    /// Write titles, examples, `readOnly`, `writeOnly` and `x-` extensions as arguments of `Field` and `ConfigDict`
     #[arg(long)]
     schema_extras: bool,
     /// Use `str` for `date-time`, `uuid`, `uri` and other string formats
@@ -179,6 +182,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         base_class: args.base_class.clone(),
         operations: args.operations,
         parameters: args.parameters,
+        response_headers: args.response_headers,
         merge_classes: args.merge_classes,
         enum_classes: args.enum_classes,
         names: args.names.clone(),

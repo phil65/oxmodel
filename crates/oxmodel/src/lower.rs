@@ -20,6 +20,7 @@ use crate::ir::{
 use crate::merge::{count, is_valid, merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
 use crate::operations::{PATHS, has_path, schemas_of_paths};
+use crate::parameters::{self, Parameters};
 use crate::select::{Selection, matches};
 use crate::validators::{self, CheckId, Checker, Checks, is_nullable};
 use crate::{Error, Options, Warning};
@@ -144,6 +145,8 @@ pub fn lower<'a>(
         slots: Vec::new(),
         by_ref: HashMap::new(),
         memo: HashMap::new(),
+        running: HashMap::new(),
+        merging: Vec::new(),
         enums: HashMap::new(),
         bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
@@ -401,6 +404,10 @@ struct Lowerer<'a> {
     by_ref: HashMap<String, DefId>,
     /// Types of inline schemas, so that a property reached twice gives one class.
     memo: HashMap<Key, (Ty, Vec<usize>)>,
+    /// What is being lowered, with the alias it gets if it leads back to itself, and its name.
+    running: HashMap<Key, (Option<DefId>, String)>,
+    /// The merged schemas that are being lowered: in a circle, the same ones come again.
+    merging: Vec<&'a Value>,
     /// The enum classes of schemas, or of several for one property.
     enums: HashMap<(Vec<*const Value>, Vec<Value>), DefId>,
     /// The references of schemas where they have siblings, as schemas of their own.
@@ -439,11 +446,17 @@ impl<'a> Lowerer<'a> {
         } else {
             Vec::new()
         };
-        let mut parameters = Vec::new();
+        let mut objects = Vec::new();
         let mut same = Vec::new();
-        if self.options.parameters {
-            let found = crate::parameters::schemas(self.document, self.arena);
-            parameters = found.schemas;
+        if self.options.parameters || self.options.response_headers {
+            let mut found = Parameters::default();
+            if self.options.parameters {
+                found.extend(parameters::schemas(self.document, self.arena));
+            }
+            if self.options.response_headers {
+                found.extend(parameters::response_headers(self.document, self.arena));
+            }
+            objects = found.schemas;
             same = found.same;
             let selection = self.selection;
             let warnings = found
@@ -455,7 +468,7 @@ impl<'a> Lowerer<'a> {
         let mut schemas = match self.document.schemas() {
             Err(_)
                 if !(operations.is_empty()
-                    && parameters.is_empty()
+                    && objects.is_empty()
                     && self.document.external_schemas().is_empty()) =>
             {
                 Vec::new()
@@ -466,7 +479,7 @@ impl<'a> Lowerer<'a> {
             .into_iter()
             .partition(|named| reference(named.schema).is_none() || !self.plain_ref(named.schema));
         schemas.extend(inline);
-        schemas.extend(parameters);
+        schemas.extend(objects);
         let mut names = vec![None; schemas.len()];
         if let Some(name) = &self.options.class_name {
             self.check_class_name(name)?;
@@ -818,8 +831,14 @@ impl<'a> Lowerer<'a> {
             let mut tokens = key.strip_prefix("#/").unwrap_or_default().split('/');
             let kind = tokens.next().unwrap_or_default();
             let path = tokens.next().filter(|_| PATHS.contains(&kind));
-            let is_parameters = tokens.nth(1) == Some("parameters") && tokens.count() == 1;
-            if is_parameters && path.is_some_and(|path| selection.has_path(&unescape(path))) {
+            // `parameters/query` or `responses/200/headers` of an operation there or in a callback
+            let last: Vec<&str> = tokens.collect();
+            let is_object = match last[..] {
+                [.., "responses", _, "headers"] => true,
+                [.., "parameters", place] => place.parse::<usize>().is_err(),
+                _ => false,
+            };
+            if is_object && path.is_some_and(|path| selection.has_path(&unescape(path))) {
                 roots.push(*id);
             }
         }
@@ -1232,6 +1251,14 @@ impl<'a> Lowerer<'a> {
             }
             return known.clone();
         }
+        if let Some(id) = self.circle(&key) {
+            return Ty::Named(id);
+        }
+        // What is taken for granted here may not hold where it comes again.
+        if held.is_empty() {
+            let name = self.target_name(target);
+            self.running.insert(key.clone(), (None, name));
+        }
         self.depth += 1;
         self.heard.push(Vec::new());
         let ty = match parts[..] {
@@ -1255,12 +1282,30 @@ impl<'a> Lowerer<'a> {
             }
         };
         self.depth -= 1;
-        let ty = self.with_missing(ty, key.1.clone(), target);
+        let mut ty = self.with_missing(ty, key.1.clone(), target);
         let heard = self.heard();
+        if let Some((Some(id), _)) = self.running.remove(&key) {
+            self.slots[id.0].def.body = Body::Alias(ty);
+            self.slots[id.0].warned.extend(&heard);
+            ty = Ty::Named(id);
+        }
         if !self.assumes(held) {
             self.memo.insert(key, (ty.clone(), heard));
         }
         ty
+    }
+
+    /// The alias for a type that is being made and has itself in it, as `list[...]` of a schema
+    /// that is combined with others can have. Without one there would be no end.
+    fn circle(&mut self, key: &Key) -> Option<DefId> {
+        let (known, name) = self.running.get(key)?;
+        if known.is_some() {
+            return *known;
+        }
+        let name = self.names.take(&name.clone());
+        let id = self.add_slot(None, name);
+        self.running.get_mut(key).expect("found above").0 = Some(id);
+        Some(id)
     }
 
     /// Whether a type may only be right where these schemas hold.
@@ -1393,8 +1438,12 @@ impl<'a> Lowerer<'a> {
             (false, _) => {
                 let (merged, lost) = merge(&own);
                 lost.into_iter().for_each(|message| self.warn(message));
-                let merged = self.arena.alloc(merged);
-                self.lower_simple(merged, target)
+                let known = self.merging.iter().find(|known| ***known == merged);
+                let merged = known.copied().unwrap_or_else(|| self.arena.alloc(merged));
+                self.merging.push(merged);
+                let ty = self.lower_simple(merged, target);
+                self.merging.pop();
+                ty
             }
         }
     }
@@ -1699,6 +1748,7 @@ impl<'a> Lowerer<'a> {
             extra: Extra::Unspecified,
             kept: None,
             only_aliases: BTreeSet::new(),
+            rivals: BTreeSet::new(),
             checks: match &base {
                 Some((base, _)) => self.missing(&Ty::Named(*base), key.1.clone(), target),
                 None => key.1.clone(),
