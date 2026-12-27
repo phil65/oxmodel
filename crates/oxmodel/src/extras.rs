@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::external::SIBLINGS;
+use crate::formats::INTERNAL;
 use crate::ir::{DefId, Module};
 use crate::layout::Expr;
 use crate::python;
@@ -35,7 +35,7 @@ impl Extras {
                 extras.deprecated = *deprecated == Value::Bool(true);
             }
             let own = schema.iter();
-            let own = own.filter(|(key, _)| key.starts_with("x-") && *key != SIBLINGS);
+            let own = own.filter(|(key, _)| key.starts_with("x-") && !key.starts_with(INTERNAL));
             extras
                 .extensions
                 .extend(own.map(|(key, value)| (key.clone(), value.clone())));

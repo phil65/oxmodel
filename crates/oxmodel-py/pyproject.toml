@@ -34,6 +34,8 @@ Repository = "https://github.com/phil65/oxmodel"
 
 [dependency-groups]
 dev = ["pytest>=9.0", "pydantic>=2.14", "jsonschema>=4.25", "pyyaml>=6.0", "ruff"]
+# For `scripts/formats.py`: the libraries of other formats.
+formats = ["fastavro>=1.14", "graphql-core>=3.3", "grpcio-tools>=1.86", "protobuf>=7", "msgspec>=0.23", "mypy>=2.5"]
 
 [tool.maturin]
 features = ["pyo3/extension-module"]

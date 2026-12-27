@@ -1,0 +1,5 @@
+syntax = "proto2";
+message Old { required string name = 1; optional int32 n = 2 [default = -0x10, deprecated=true]; optional Kind k = 3 [default = B];
+ repeated group Result = 4 { required string url = 1; } optional double d = 5 [default = 1]; optional float inf = 6 [default = -inf]; extensions 100 to max;
+ enum Kind { A = 1; B = 2; } }
+extend Old { optional int32 more = 100; }

@@ -5,6 +5,7 @@ class OxmodelError(ValueError): ...
 def generate(
     source: bytes,
     *,
+    input_format: str | None,
     class_name: str | None,
     base_class: str | None,
     operations: bool,

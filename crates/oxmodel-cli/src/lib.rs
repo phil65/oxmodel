@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::{error, fs};
 
 use clap::Parser;
-use oxmodel::Options;
+use oxmodel::{InputFormat, Options};
 
 pub use headers::Fetch;
 pub use load::{generate, location};
@@ -26,6 +26,11 @@ struct Args {
     /// Don't write; fail if the output file is not up to date
     #[arg(long, requires = "output")]
     check: bool,
+    /// What the input is written in, if its extension doesn't say so (`.avsc`, `.graphql`, `.gql`,
+    /// `.graphqls`, `.proto`; else `schema`: OpenAPI or JSON Schema). `example` is data to make
+    /// models for
+    #[arg(long, value_name = "FORMAT", value_parser = ["schema", "avro", "graphql", "protobuf", "example"])]
+    input_format: Option<String>,
     /// Name for a JSON Schema itself, instead of its title or the file name
     #[arg(long, value_name = "NAME")]
     class_name: Option<String>,
@@ -178,6 +183,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
         location(base.as_os_str()).map_err(|error| format!("{}: {error}", base.display()))
     });
     let options = Options {
+        input_format: args.input_format.as_deref().and_then(InputFormat::parse),
         class_name: args.class_name.clone(),
         base_class: args.base_class.clone(),
         operations: args.operations,

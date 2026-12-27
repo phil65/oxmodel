@@ -23,6 +23,14 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("invalid YAML: {0}")]
     Yaml(String),
+    #[error("invalid {format}, line {line}: {message}")]
+    Syntax {
+        format: &'static str,
+        line: usize,
+        message: String,
+    },
+    #[error("invalid Avro schema: {0}")]
+    Avro(String),
     #[error("not an OpenAPI document or JSON Schema: {0}")]
     UnknownDocument(&'static str),
     #[error("nothing to generate, as other documents are missing: {0}")]
@@ -116,6 +124,17 @@ impl Document {
             is_schema,
             json_schema_dialect: dialect.siblings,
         })
+    }
+
+    /// A JSON Schema that refers to nothing but itself.
+    pub fn from_schema(root: Value) -> Self {
+        Self {
+            root,
+            links: Links::default(),
+            prefixes: &[&["$defs"]],
+            is_schema: true,
+            json_schema_dialect: true,
+        }
     }
 
     pub fn is_swagger(&self) -> bool {

@@ -14,6 +14,7 @@ use crate::document::{Document, Named, document_name, is_inside_schema, normaliz
 use crate::enums::{self, given_names, has_class};
 use crate::external::SIBLINGS;
 use crate::extras::Extras;
+use crate::formats::{EXCLUSIVE, FIELD_NAME};
 use crate::ir::{
     Atom, Body, Class, Constraint, Def, DefId, Default, EnumClass, Extra, Field, Module, Ty,
 };
@@ -1029,7 +1030,7 @@ impl<'a> Lowerer<'a> {
             Part::Own(schema) => out.own.push(schema),
             Part::Union(schema, key) => out.unions.push(Union {
                 branches: self.branches(schema, key),
-                any_of: key == "anyOf",
+                any_of: key == "anyOf" && schema.get(EXCLUSIVE).is_none(),
                 via: via.clone(),
             }),
             Part::Full(schema) => {
@@ -1269,7 +1270,14 @@ impl<'a> Lowerer<'a> {
             [Part::Own(own)] if !is_object(own) => self.lower_simple(own, target),
             [Part::Union(schema, union)] => {
                 let branches = self.branches(schema, union);
-                self.lower_union(&branches, union == "anyOf", tag(schema), target)
+                let exclusive = schema.get(EXCLUSIVE).and_then(Value::as_bool);
+                let any_of = union == "anyOf" && exclusive.is_none();
+                let ty = self.lower_union(&branches, any_of, tag(schema), target);
+                if exclusive == Some(false) {
+                    // There is nothing to find out about the members.
+                    self.one_of.pop();
+                }
+                ty
             }
             _ => {
                 let ty = self.lower_conjunction(&parts, whole, target, &key, held);
@@ -2060,7 +2068,10 @@ impl<'a> Lowerer<'a> {
         };
         Field {
             wire: wire.into(),
-            name: String::new(),
+            name: last(FIELD_NAME)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
             ty,
             default,
             description: schemas

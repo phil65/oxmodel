@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, TypeAliasType, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeAliasType, overload
 
 from oxmodel._oxmodel import OxmodelError, __version__
 from oxmodel._oxmodel import generate as _generate
@@ -21,8 +21,17 @@ if TYPE_CHECKING:
     from pydantic import BaseModel
 
 type Source = str | bytes | os.PathLike[str] | Mapping[str, Any]
+type InputFormat = Literal["schema", "avro", "graphql", "protobuf", "example"]
 
-__all__ = ["Generated", "OxmodelError", "Warning", "__version__", "generate", "load"]
+__all__ = [
+    "Generated",
+    "InputFormat",
+    "OxmodelError",
+    "Warning",
+    "__version__",
+    "generate",
+    "load",
+]
 
 # No schema gets a name with an underscore in front.
 _BASE_MODULE, _BASE = "oxmodel_given", "_OxmodelBase"
@@ -113,6 +122,7 @@ def _to_json(source: Mapping[str, Any]) -> bytes:
 def generate(
     source: Source,
     *,
+    input_format: InputFormat | None = None,
     class_name: str | None = None,
     base_class: str | None = None,
     operations: bool = False,
@@ -139,11 +149,15 @@ def generate(
     line_length: int = 88,
     types_module: str | None = None,
 ) -> Generated:
-    """Generate a Python module from an OpenAPI document or a JSON Schema.
+    """Generate a Python module from an OpenAPI document, a JSON Schema or another format.
 
     Args:
         source: The document: a path object, JSON or YAML text, or the parsed document. A `str`
             is always the text, never a path.
+        input_format: What the source is written in: `schema` (OpenAPI or JSON Schema), `avro`,
+            `graphql`, `protobuf`, or `example` for data to make models for. By default, the
+            extension of a path object says so (`.avsc`, `.graphql`, `.gql`, `.graphqls`,
+            `.proto`), and everything else is a `schema`
         class_name: Name for a JSON Schema itself (not its `$defs`), instead of its title or the
             name of its file
         base_class: Dotted path of a class to derive the models from, instead of
@@ -216,6 +230,7 @@ def generate(
             base = path if base is None else base
     code, warnings, found, types_code = _generate(
         data,
+        input_format=input_format,
         class_name=class_name,
         base_class=base_class,
         operations=operations,

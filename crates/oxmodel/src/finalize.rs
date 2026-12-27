@@ -679,7 +679,12 @@ fn name_fields(module: &mut Module, options: &Options) {
                 if slot.is_some() {
                     continue;
                 }
-                let name = field_name(&field.wire, options.snake_case, |name| {
+                let wanted = if field.name.is_empty() {
+                    &field.wire
+                } else {
+                    &field.name
+                };
+                let name = field_name(wanted, options.snake_case, |name| {
                     taken.contains(name)
                         || read.contains(name)
                         || (name != field.wire && wires.contains(name))
@@ -1122,7 +1127,7 @@ fn is_exact_multiple(value: &Value, step: &serde_json::Number) -> bool {
 }
 
 /// A rough check, strict enough that Pydantic accepts what passes.
-fn looks_valid(atom: Atom, text: &str) -> bool {
+pub fn looks_valid(atom: Atom, text: &str) -> bool {
     const DATE: &str = concat!(
         r"[1-9]\d{3}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])",
         r"|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|1\d|2[0-8]))",

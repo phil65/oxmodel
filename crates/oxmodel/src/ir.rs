@@ -301,7 +301,7 @@ pub enum Default {
 pub struct Field {
     /// The property in the document.
     pub wire: String,
-    /// The attribute, set by `finalize`.
+    /// The attribute, set by `finalize`; before that, what it is called at best, or empty.
     pub name: String,
     pub ty: Ty,
     pub default: Default,

@@ -1,0 +1,28 @@
+# not a description
+schema { query: Root }
+"""When."""
+scalar DateTime @specifiedBy(url: "https://x")
+directive @auth(role: String = "x") repeatable on FIELD_DEFINITION | OBJECT
+interface Node { id: ID! }
+"""
+A pet.
+  Indented.
+"""
+type Pet implements Node & Named @auth(role: "a") {
+  id: ID!
+  "Its name."
+  name(upper: Boolean = false, how: [Int!] = [1,2]): String!
+  born: DateTime
+  tags: [String!]!
+  friends(first: Int): [Pet]
+  kind: Kind @deprecated(reason: "no")
+}
+interface Named { name: String! }
+type Owner implements Node { id: ID!, pets: [[Pet!]!] }
+union Found = | Pet | Owner
+enum Kind { "Meow" CAT DOG @deprecated }
+type Root { node(id: ID!): Node, search: [Found!]!, named: Named! }
+input Filter @oneOf { kind: Kind, name: String }
+input Page { limit: Int! = 20, order: Order = {by: "name", kinds: [CAT]}, f: Filter! }
+input Order { by: String!, kinds: [Kind!] = [DOG] }
+extend type Owner { email: String }

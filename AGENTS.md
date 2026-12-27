@@ -10,6 +10,8 @@ what is missing, benchmarks); keep it in step with behavior changes.
 ## Layout
 
 - `crates/oxmodel/`: the library, a pipeline:
+  - `formats`: only for other formats: Avro, GraphQL, Protobuf (`lexer` for these two) and examples → JSON Schema, with
+    what it can't say as warnings. Keywords that start with `x-oxmodel-` are for oxmodel itself.
   - `document`: JSON / YAML → `serde_json::Value`, references, named schemas.
   - `external`: only if references lead out of the document: loads the other ones (through a callback, there is no I/O
     in this crate) and rewrites the references to `#/pointer` or `label#/pointer`, see its module comment.
@@ -56,6 +58,8 @@ cd crates/oxmodel-py && uvx ty check python tests ../../scripts --python .venv -
 uv run --project crates/oxmodel-py python scripts/conformance.py openapi.yaml --seconds 40
 # damaged documents: no crash, no hang, and the models still work
 uv run --project crates/oxmodel-py python scripts/fuzz.py openapi.yaml --seconds 30
+# Avro, GraphQL and Protobuf against the libraries for them
+uv run --project crates/oxmodel-py --group formats python scripts/formats.py scripts/samples/*.* --seconds 10
 # the official JSON Schema suite (a clone of it); `--loose` shows what is accepted without a warning
 uv run --project crates/oxmodel-py python scripts/suite.py JSON-Schema-Test-Suite --draft 2020
 ```
@@ -103,6 +107,9 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 |---|---|---|---|---|
 | OpenAPI | https://spec.openapis.org/oas/latest.html | 3.0, 3.1, of 3.2 the methods and `querystring` (and `definitions` of Swagger 2.0) | `document.rs`, `lower.rs` | new minor versions |
 | JSON Schema | https://json-schema.org/specification | draft 4 to 2020-12 (without a really dynamic `$dynamicRef`) | `json_schema.rs`, `lower.rs`, `merge.rs` | new drafts |
+| Avro | https://avro.apache.org/docs/current/specification/ | 1.12 | `formats/avro.rs` | new logical types |
+| GraphQL | https://spec.graphql.org/ | September 2025, type system documents | `formats/graphql.rs` | new editions |
+| Protobuf | https://protobuf.dev/programming-guides/json/ | proto2, proto3, editions, as JSON | `formats/protobuf.rs` | new editions |
 | Pydantic | https://docs.pydantic.dev/latest/ | 2.11+ (`validate_by_name`, `serialize_by_alias`) | `emit.rs`, `names.rs` (reserved names) | new minor versions |
 
 ## Conventions
