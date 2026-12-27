@@ -15,7 +15,8 @@ pub enum Spelling {
 ///
 /// In a class, `[`, `--`, `&&` and `~~` are only characters in ECMA-262, but nested classes and
 /// set operations in Rust (and maybe in a later Python). `\<` and `\>` are the characters too,
-/// not the ends of a word. `\d`, `\w` and `\b` are about ASCII only.
+/// not the ends of a word. `\d`, `\w` and `\b` are about ASCII only, and `.` is no line break of
+/// any kind.
 pub fn portable(pattern: &str, spelling: Spelling) -> Cow<'_, str> {
     rewrite(pattern, spelling).map_or(Cow::Borrowed(pattern), Cow::Owned)
 }
@@ -24,6 +25,7 @@ pub fn portable(pattern: &str, spelling: Spelling) -> Cow<'_, str> {
 fn rewrite(pattern: &str, spelling: Spelling) -> Option<String> {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut changed = false;
+    let any = !has_flag(pattern, 's');
     let mut rest = pattern;
     while let Some(c) = rest.chars().next() {
         if c == '[' {
@@ -39,8 +41,10 @@ fn rewrite(pattern: &str, spelling: Spelling) -> Option<String> {
             rest = &rest[end..];
         } else {
             let atom = atom(rest);
+            let dot = (any && atom == ".").then_some(NO_LINE_BREAK);
             let text = angle_bracket(atom)
                 .or_else(|| ascii_shorthand(atom, spelling))
+                .or(dot)
                 .unwrap_or(atom);
             changed |= text != atom;
             out.push_str(text);
@@ -48,6 +52,17 @@ fn rewrite(pattern: &str, spelling: Spelling) -> Option<String> {
         }
     }
     changed.then_some(out)
+}
+
+/// `.` in ECMA-262; Rust and Python only leave out `\n`.
+const NO_LINE_BREAK: &str = r"[^\n\r\u2028\u2029]";
+
+/// Whether a group turns on a flag, which ECMA-262 has only had since 2025: `(?s)`, `(?im:a)`.
+fn has_flag(pattern: &str, flag: char) -> bool {
+    pattern.split("(?").skip(1).any(|group| {
+        let flags = group.split([':', ')']).next().unwrap_or_default();
+        flags.contains(flag) && flags.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    })
 }
 
 /// Shorthands that Rust and Python read as Unicode: `é` is a `\w` there.
@@ -183,16 +198,12 @@ fn is_shorthand(atom: &str) -> bool {
 
 /// `$` as `\Z`; `None` if it may stand for the end of a line.
 pub fn very_end(pattern: &str) -> Option<String> {
+    if has_flag(pattern, 'm') {
+        return None;
+    }
     let mut out = String::with_capacity(pattern.len() + 1);
     let mut rest = pattern;
     while !rest.is_empty() {
-        let flags = rest.strip_prefix("(?");
-        let flags = flags.and_then(|flags| flags.split_once([':', ')']));
-        if flags.is_some_and(|(flags, _)| {
-            flags.contains('m') && flags.bytes().all(|b| b.is_ascii_lowercase())
-        }) {
-            return None;
-        }
         let length = if rest.starts_with('[') {
             class_end(rest)?
         } else {

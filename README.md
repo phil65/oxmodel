@@ -70,7 +70,8 @@ class Pet(BaseModel):
 - **Enums are `Literal`s**, or [classes](#enum-classes) if you want.
 - **Names** that Python or Pydantic can't use (`_links`, `+1`, `class`, `schema`, or `Config: Config`) get an
   alias, which is also used for serialization. `Pet(links=...)` works too, except in classes that allow
-  additional properties, or meet such an object in a union: there, `links` would be another property.
+  additional properties, or meet such an object in a union: there, `links` would be another property. If another
+  member of a union has a property `links` itself, the field gets a name that is free.
 - **Nothing is dropped silently.** What the models don't check is a warning; `--strict` makes it an error.
 
 ## Models without a file
@@ -414,6 +415,8 @@ oxmodel is young and does one thing. If you need more,
   (`https://a.example` → `https://a.example/`).
 - `date-time` and `time` have microseconds in Python: further digits, as Go writes them, are cut off
   (`04:05:06.123456789` → `04:05:06.123456`).
+- In a class with additional properties, one that is called like the Python name of a field (`links` next to an optional
+  `_links`) stays what it is, but `exclude_unset=True` then also writes `"_links": null`.
 - `duration` is `str` and not `timedelta` for this reason: that has no months and years, and Pydantic would send `P1M`
   back as `P30D`, and `P365D` as `P1Y`.
 

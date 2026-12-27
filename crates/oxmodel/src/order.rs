@@ -32,11 +32,12 @@ pub fn order(module: &Module, second_names: &HashMap<DefId, DefId>) -> Vec<DefId
         .collect()
 }
 
-/// The aliases that are only another name of a definition which uses them itself, with that
-/// definition.
+/// The aliases that are only another name of a definition which uses them itself, or of a class
+/// that uses itself, with that definition.
 ///
-/// They are written as `A = B`: with `type A = B`, Pydantic 2.12 and 2.13 follow the two without
-/// end, which ends the process.
+/// They are written as `A = B`: with `type A = B`, Pydantic 2.12 and 2.13 follow the first ones
+/// without end, which ends the process. All versions take the others for circles of their own, if
+/// they are used outside of a class or in one that waits for another class.
 pub fn second_names(module: &Module) -> HashMap<DefId, DefId> {
     let target = |id: DefId| match module.def(id).body {
         Body::Alias(Ty::Named(target)) => Some(target),
@@ -49,7 +50,9 @@ pub fn second_names(module: &Module) -> HashMap<DefId, DefId> {
             while let Some(next) = target(last) {
                 last = next; // Not in a circle, see `finalize::break_alias_cycles`
             }
-            leads_to(module, last, id).then_some((id, last))
+            let circular = leads_to(module, last, id)
+                || (module.def(last).class().is_some() && leads_to(module, last, last));
+            circular.then_some((id, last))
         })
         .collect()
 }

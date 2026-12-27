@@ -144,6 +144,8 @@ pub fn lower<'a>(
         slots: Vec::new(),
         by_ref: HashMap::new(),
         memo: HashMap::new(),
+        running: HashMap::new(),
+        merging: Vec::new(),
         enums: HashMap::new(),
         bare_refs: HashMap::new(),
         warnings: IndexSet::new(),
@@ -401,6 +403,10 @@ struct Lowerer<'a> {
     by_ref: HashMap<String, DefId>,
     /// Types of inline schemas, so that a property reached twice gives one class.
     memo: HashMap<Key, (Ty, Vec<usize>)>,
+    /// What is being lowered, with the alias it gets if it leads back to itself, and its name.
+    running: HashMap<Key, (Option<DefId>, String)>,
+    /// The merged schemas that are being lowered: in a circle, the same ones come again.
+    merging: Vec<&'a Value>,
     /// The enum classes of schemas, or of several for one property.
     enums: HashMap<(Vec<*const Value>, Vec<Value>), DefId>,
     /// The references of schemas where they have siblings, as schemas of their own.
@@ -1232,6 +1238,14 @@ impl<'a> Lowerer<'a> {
             }
             return known.clone();
         }
+        if let Some(id) = self.circle(&key) {
+            return Ty::Named(id);
+        }
+        // What is taken for granted here may not hold where it comes again.
+        if held.is_empty() {
+            let name = self.target_name(target);
+            self.running.insert(key.clone(), (None, name));
+        }
         self.depth += 1;
         self.heard.push(Vec::new());
         let ty = match parts[..] {
@@ -1255,12 +1269,30 @@ impl<'a> Lowerer<'a> {
             }
         };
         self.depth -= 1;
-        let ty = self.with_missing(ty, key.1.clone(), target);
+        let mut ty = self.with_missing(ty, key.1.clone(), target);
         let heard = self.heard();
+        if let Some((Some(id), _)) = self.running.remove(&key) {
+            self.slots[id.0].def.body = Body::Alias(ty);
+            self.slots[id.0].warned.extend(&heard);
+            ty = Ty::Named(id);
+        }
         if !self.assumes(held) {
             self.memo.insert(key, (ty.clone(), heard));
         }
         ty
+    }
+
+    /// The alias for a type that is being made and has itself in it, as `list[...]` of a schema
+    /// that is combined with others can have. Without one there would be no end.
+    fn circle(&mut self, key: &Key) -> Option<DefId> {
+        let (known, name) = self.running.get(key)?;
+        if known.is_some() {
+            return *known;
+        }
+        let name = self.names.take(&name.clone());
+        let id = self.add_slot(None, name);
+        self.running.get_mut(key).expect("found above").0 = Some(id);
+        Some(id)
     }
 
     /// Whether a type may only be right where these schemas hold.
@@ -1393,8 +1425,12 @@ impl<'a> Lowerer<'a> {
             (false, _) => {
                 let (merged, lost) = merge(&own);
                 lost.into_iter().for_each(|message| self.warn(message));
-                let merged = self.arena.alloc(merged);
-                self.lower_simple(merged, target)
+                let known = self.merging.iter().find(|known| ***known == merged);
+                let merged = known.copied().unwrap_or_else(|| self.arena.alloc(merged));
+                self.merging.push(merged);
+                let ty = self.lower_simple(merged, target);
+                self.merging.pop();
+                ty
             }
         }
     }
@@ -1699,6 +1735,7 @@ impl<'a> Lowerer<'a> {
             extra: Extra::Unspecified,
             kept: None,
             only_aliases: BTreeSet::new(),
+            rivals: BTreeSet::new(),
             checks: match &base {
                 Some((base, _)) => self.missing(&Ty::Named(*base), key.1.clone(), target),
                 None => key.1.clone(),

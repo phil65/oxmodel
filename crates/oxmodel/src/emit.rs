@@ -569,14 +569,17 @@ impl<'a> Emitter<'a> {
             }
             Ty::Constrained(inner, constraints) => {
                 let args = constraints.iter().map(|constraint| match constraint {
-                    Constraint::Number(name, number) => format!("{name}={number}"),
-                    Constraint::Length(name, length) => format!("{name}={length}"),
-                    Constraint::Pattern(pattern) => format!("pattern={}", python::string(pattern)),
+                    Constraint::Number(name, number) => Expr::atom(format!("{name}={number}")),
+                    Constraint::Length(name, length) => Expr::atom(format!("{name}={length}")),
+                    Constraint::Pattern(pattern) => {
+                        Expr::atom(format!("pattern={}", python::string(pattern)))
+                    }
                     Constraint::PythonPattern(pattern) => {
-                        format!("pattern=re.compile({})", python::string(pattern))
+                        let pattern = Expr::atom(python::string(pattern));
+                        Expr::prefixed("pattern=", Expr::call("re.compile", vec![pattern]))
                     }
                 });
-                let args = args.map(Expr::atom).collect();
+                let args = args.collect();
                 if constraints
                     .iter()
                     .any(|c| matches!(c, Constraint::PythonPattern(_)))
