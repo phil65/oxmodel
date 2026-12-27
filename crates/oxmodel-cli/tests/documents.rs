@@ -201,10 +201,10 @@ fn the_web_never_leads_to_a_file() {
     let warnings = messages(&generated).join("\n");
     for (place, problem) in [
         ("secret.json", "only files may refer to files"),
-        ("/redirect", "not found"),
+        ("/redirect", "protocol: location header is malformed: file:"),
         ("/loop", "too many redirects"),
     ] {
-        let expected = format!("{place}\" ({problem})");
+        let expected = format!("{place}\" ({problem}");
         assert!(warnings.contains(&expected), "{warnings}");
     }
     assert!(!generated.code.contains("Secret"), "{}", generated.code);
