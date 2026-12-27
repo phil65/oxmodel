@@ -64,6 +64,13 @@ impl Expr {
         Self::Prefixed(prefix.into(), Box::new(value))
     }
 
+    /// All in one line.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        self.flat(&mut out);
+        out
+    }
+
     fn flat(&self, out: &mut String) {
         let join = |items: &[Self], separator: &str, out: &mut String| {
             for (i, item) in items.iter().enumerate() {
@@ -120,6 +127,13 @@ impl Writer {
     pub fn line(&mut self, indent: usize, text: &str) {
         self.newline_indent(indent);
         self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    /// An expression with something right after it (`class A(B):`), not indented.
+    pub fn statement(&mut self, expr: &Expr, end: &str) {
+        self.write(expr, 0, 0, end.len());
+        self.out.push_str(end);
         self.out.push('\n');
     }
 

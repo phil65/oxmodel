@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 
-use oxmodel::Options;
+use oxmodel::{InputFormat, Options, OutputFormat};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
@@ -27,11 +27,13 @@ type Parts = (
 );
 
 #[pyfunction]
-#[pyo3(signature = (source, *, class_name, base_class, operations, parameters, response_headers, fetch, headers, base, merge_classes, enum_classes, names, types, format_types, only, only_paths, constant_defaults, descriptions, schema_extras, snake_case, camel_aliases, alias_config, formats, validators, line_length, types_module, source_name))]
+#[pyo3(signature = (source, *, input_format, output_format, class_name, base_class, operations, parameters, response_headers, fetch, headers, base, merge_classes, enum_classes, names, types, format_types, only, only_paths, constant_defaults, descriptions, schema_extras, snake_case, camel_aliases, alias_config, formats, validators, line_length, types_module, source_name))]
 #[expect(clippy::too_many_arguments, reason = "keyword arguments in Python")]
 fn generate(
     py: Python<'_>,
     source: &[u8],
+    input_format: Option<String>,
+    output_format: &str,
     class_name: Option<String>,
     base_class: Option<String>,
     operations: bool,
@@ -63,7 +65,15 @@ fn generate(
         let failed = |error| PyOSError::new_err(format!("{}: {error}", base.display()));
         oxmodel_cli::location(&base).map_err(failed)
     });
+    let input_format = input_format.map(|name| {
+        let unknown = || OxmodelError::new_err(format!("unknown input format {name:?}"));
+        InputFormat::parse(&name).ok_or_else(unknown)
+    });
+    let unknown = || OxmodelError::new_err(format!("unknown output format {output_format:?}"));
+    let output_format = OutputFormat::parse(output_format).ok_or_else(unknown)?;
     let options = Options {
+        output_format,
+        input_format: input_format.transpose()?,
         class_name,
         base_class,
         operations,

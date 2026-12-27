@@ -33,7 +33,7 @@ jobs:
       - name: ty
         working-directory: crates/oxmodel-py
         run: |
-          uv sync
+          uv sync --group formats
           uvx ty check python tests ../../scripts --python .venv --extra-search-path ../../scripts
 
   rust:
@@ -110,6 +110,12 @@ jobs:
           uv run --project crates/oxmodel-py python scripts/conformance.py claude-code-settings.json --seconds 20
           for spec in github claude-code-settings; do
             uv run --project crates/oxmodel-py python scripts/conformance.py $spec.json --seconds 30 --validators
+          done
+          uv run --project crates/oxmodel-py --group formats python scripts/formats.py \
+            scripts/samples/*.* --seconds 10
+          for format in typed-dict msgspec; do
+            uv run --project crates/oxmodel-py --group formats python scripts/conformance.py github.json \
+              --seconds 20 --output-format $format
           done
           git clone -q --depth 1 https://github.com/json-schema-org/JSON-Schema-Test-Suite suite
           for draft in 4 6 7 2019 2020; do

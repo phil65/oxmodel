@@ -8,11 +8,11 @@ use serde_json::Value;
 use crate::enums::{settle_tags, settle_unions};
 use crate::ir::{Atom, Body, Constraint, DefId, Default, Extra, Module, Ty, Union};
 use crate::lower::{class_of_path, integer_bound};
-use crate::names::{TypeNames, field_name, is_builtin};
+use crate::names::{TypeNames, field_name, is_attribute, is_builtin};
 use crate::overlap::keep_properties;
 use crate::pattern::{Spelling, portable, python_reads, very_end};
 use crate::validators::CheckId;
-use crate::{Options, Warning};
+use crate::{Options, OutputFormat, Warning};
 
 pub fn finalize(module: &mut Module, options: &Options) {
     if module.defs.iter().any(|def| def.replaced) {
@@ -47,7 +47,7 @@ pub fn finalize(module: &mut Module, options: &Options) {
         ty => ty,
     });
     break_alias_cycles(module);
-    settle_patterns(module);
+    settle_patterns(module, options.output_format == OutputFormat::Msgspec);
     name_fields(module, options);
     set_discriminators(module);
     settle_tags(module);
@@ -116,12 +116,12 @@ fn own_type<'a>(module: &'a Module, ty: &'a Ty) -> Option<&'a str> {
     None
 }
 
-fn ids(module: &Module) -> impl Iterator<Item = DefId> + use<> {
+pub fn ids(module: &Module) -> impl Iterator<Item = DefId> + use<> {
     (0..module.defs.len()).map(DefId)
 }
 
 /// Rebuild every type of the module; `f` sees the module as it was before.
-fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
+pub fn map_types(module: &mut Module, mut f: impl FnMut(&Module, Ty) -> Ty) {
     let mut types = Vec::new();
     let mut map = |ty: &Ty| types.push(ty.clone().map(&mut |ty| f(module, ty)));
     let unions = module.any_of.iter().chain(&module.one_of);
@@ -406,7 +406,7 @@ fn break_alias_cycles(module: &mut Module) {
     }
 }
 
-fn warn(module: &mut Module, id: DefId, path: &str, message: &str) {
+pub fn warn(module: &mut Module, id: DefId, path: &str, message: &str) {
     let location = format!("{}{path}", module.def(id).name);
     let message = message.into();
     module
@@ -470,8 +470,8 @@ fn for_fancy_regex(pattern: &str) -> String {
     out
 }
 
-/// Leave out patterns no engine reads, and mark those for Python's `re`.
-fn settle_patterns(module: &mut Module) {
+/// Leave out patterns no engine reads, and mark those for Python's `re`: with `python`, all of them.
+fn settle_patterns(module: &mut Module, python: bool) {
     let mut engines: HashMap<String, Engine> = HashMap::new();
     let mut dropped = Vec::new();
     for id in ids(module) {
@@ -483,21 +483,37 @@ fn settle_patterns(module: &mut Module) {
                 let Constraint::Pattern(pattern) = constraint else {
                     continue;
                 };
-                let engine = engines
-                    .entry(pattern.clone())
-                    .or_insert_with(|| engine(pattern));
+                let engine =
+                    engines
+                        .entry(pattern.clone())
+                        .or_insert_with(|| match engine(pattern) {
+                            Engine::Rust if python => {
+                                let known = python_pattern(pattern).is_some();
+                                if known {
+                                    Engine::Python
+                                } else {
+                                    Engine::Neither
+                                }
+                            }
+                            engine => engine,
+                        });
                 if *engine == Engine::Neither {
                     dropped.push((id, path.to_string(), pattern.clone()));
                 }
             }
         });
     }
+    let problem = if python {
+        "no regex for Python"
+    } else {
+        "invalid regex"
+    };
     for (id, path, pattern) in dropped {
         warn(
             module,
             id,
             &path,
-            &format!("pattern {pattern:?} is not checked: invalid regex"),
+            &format!("pattern {pattern:?} is not checked: {problem}"),
         );
     }
     let as_it_is = |(pattern, engine): (&String, &Engine)| {
@@ -581,15 +597,14 @@ fn enums_behind(module: &Module, id: DefId, names: &mut HashSet<String>) {
     }
 }
 
-fn families(module: &Module) -> Vec<Family> {
+fn families(module: &Module, options: &Options) -> Vec<Family> {
     let mut families = vec![Family::default(); module.defs.len()];
     for id in ids(module) {
         let Some(class) = module.def(id).class() else {
             continue;
         };
-        let mut read: HashSet<String> = ["Field", "ConfigDict", "Annotated", "Literal"]
-            .map(String::from)
-            .into();
+        let read = options.output_format.read().iter();
+        let mut read: HashSet<String> = read.copied().map(String::from).collect();
         walk_types(module, id, |_, ty| {
             let name = match ty {
                 Ty::Atom(atom) => atom.root_name(),
@@ -648,7 +663,7 @@ fn families(module: &Module) -> Vec<Family> {
 }
 
 fn name_fields(module: &mut Module, options: &Options) {
-    let families = families(module);
+    let families = families(module, options);
     // Bases first: an overriding field keeps the name it has there.
     let mut order: Vec<DefId> = ids(module)
         .filter(|id| module.def(*id).class().is_some())
@@ -679,8 +694,15 @@ fn name_fields(module: &mut Module, options: &Options) {
                 if slot.is_some() {
                     continue;
                 }
-                let name = field_name(&field.wire, options.snake_case, |name| {
-                    taken.contains(name)
+                let wanted = if field.name.is_empty() {
+                    &field.wire
+                } else {
+                    &field.name
+                };
+                let pydantic = options.output_format == OutputFormat::Pydantic;
+                let name = field_name(wanted, options.snake_case, |name| {
+                    (pydantic && is_attribute(name))
+                        || taken.contains(name)
                         || read.contains(name)
                         || (name != field.wire && wires.contains(name))
                 });
@@ -787,7 +809,7 @@ fn set_discriminators(module: &mut Module) {
 
 /// The field whose constant tells the members of a union apart: the declared one, or any that
 /// does so in all of them.
-fn discriminator(module: &Module, members: &[Ty], declared: Option<&str>) -> Option<String> {
+pub fn discriminator(module: &Module, members: &[Ty], declared: Option<&str>) -> Option<String> {
     let classes: Vec<DefId> = members
         .iter()
         .map(|member| match member.unchecked() {
@@ -1122,7 +1144,7 @@ fn is_exact_multiple(value: &Value, step: &serde_json::Number) -> bool {
 }
 
 /// A rough check, strict enough that Pydantic accepts what passes.
-fn looks_valid(atom: Atom, text: &str) -> bool {
+pub fn looks_valid(atom: Atom, text: &str) -> bool {
     const DATE: &str = concat!(
         r"[1-9]\d{3}-((0[13578]|1[02])-(0[1-9]|[12]\d|3[01])",
         r"|(0[469]|11)-(0[1-9]|[12]\d|30)|02-(0[1-9]|1\d|2[0-8]))",

@@ -1,0 +1,125 @@
+{
+  "type": "record",
+  "name": "Order",
+  "namespace": "com.shop",
+  "doc": "An order.",
+  "fields": [
+    {
+      "name": "id",
+      "type": {
+        "type": "string",
+        "logicalType": "uuid"
+      }
+    },
+    {
+      "name": "state",
+      "type": {
+        "type": "enum",
+        "name": "State",
+        "symbols": [
+          "NEW",
+          "PAID"
+        ]
+      },
+      "default": "NEW"
+    },
+    {
+      "name": "at",
+      "type": {
+        "type": "long",
+        "logicalType": "timestamp-millis"
+      }
+    },
+    {
+      "name": "local",
+      "type": {
+        "type": "long",
+        "logicalType": "local-timestamp-millis"
+      }
+    },
+    {
+      "name": "day",
+      "type": [
+        "null",
+        {
+          "type": "int",
+          "logicalType": "date"
+        }
+      ],
+      "default": null
+    },
+    {
+      "name": "total",
+      "type": {
+        "type": "bytes",
+        "logicalType": "decimal",
+        "precision": 8,
+        "scale": 2
+      },
+      "doc": "In EUR."
+    },
+    {
+      "name": "raw",
+      "type": "bytes",
+      "default": "ab"
+    },
+    {
+      "name": "hash",
+      "type": {
+        "type": "fixed",
+        "name": "MD5",
+        "size": 16
+      }
+    },
+    {
+      "name": "parent",
+      "type": [
+        "null",
+        "Order"
+      ]
+    },
+    {
+      "name": "pay",
+      "type": [
+        {
+          "type": "record",
+          "name": "Card",
+          "fields": [
+            {
+              "name": "number",
+              "type": "string"
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "Cash",
+          "fields": [
+            {
+              "name": "number",
+              "type": "string"
+            },
+            {
+              "name": "change",
+              "type": "double"
+            }
+          ]
+        },
+        "long"
+      ]
+    },
+    {
+      "name": "tags",
+      "type": {
+        "type": "map",
+        "values": {
+          "type": "array",
+          "items": [
+            "null",
+            "int"
+          ]
+        }
+      }
+    }
+  ]
+}

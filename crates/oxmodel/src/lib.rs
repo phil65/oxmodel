@@ -1,6 +1,7 @@
-//! Generate Pydantic v2 models from OpenAPI documents and JSON Schemas.
+//! Generate Pydantic v2 models from OpenAPI documents and JSON Schemas, and other classes from other
+//! formats, see [`InputFormat`] and [`OutputFormat`].
 //!
-//! The pipeline: `document` parses JSON or YAML (`json_schema`: `$id`, anchors and drafts), `lower` turns the schemas into a small typed
+//! The pipeline: `formats` turns other formats into JSON Schema, `document` parses JSON or YAML (`json_schema`: `$id`, anchors and drafts), `lower` turns the schemas into a small typed
 //! IR (`ir`), `finalize` settles what needs the whole picture (field names, discriminators,
 //! defaults), `order` sorts the definitions and `emit` writes formatted Python.
 
@@ -10,6 +11,7 @@ mod enums;
 mod external;
 mod extras;
 mod finalize;
+mod formats;
 mod ir;
 mod json_schema;
 mod layout;
@@ -23,6 +25,7 @@ mod parameters;
 mod pattern;
 mod python;
 mod select;
+mod targets;
 mod unicode;
 mod uri;
 mod validators;
@@ -33,11 +36,18 @@ use ir::DefId;
 
 pub use document::Error;
 pub use external::{LoadError, Loaded, Loader};
+pub use formats::InputFormat;
+pub use targets::OutputFormat;
 pub use uri::resolve as resolve_uri;
 
 /// What the generated code looks like.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// What the source is written in; `None`: the extension of `source_name` says so, and without
+    /// a known one it is OpenAPI or JSON Schema.
+    pub input_format: Option<InputFormat>,
+    /// What the generated classes are.
+    pub output_format: OutputFormat,
     /// Name of the class for a JSON Schema itself (not its `$defs`), instead of its title or the
     /// name of its file.
     pub class_name: Option<String>,
@@ -100,6 +110,8 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            input_format: None,
+            output_format: OutputFormat::Pydantic,
             class_name: None,
             base_class: None,
             operations: false,
@@ -188,12 +200,44 @@ pub fn generate_with<'l>(
 fn generate_from<'l>(
     source: &[u8],
     options: &Options,
-    loader: Option<&'l mut Loader<'l>>,
+    mut loader: Option<&'l mut Loader<'l>>,
 ) -> Result<Generated, Error> {
-    let document = document::Document::parse(source, options.location.as_deref(), loader)?;
+    targets::check(options)?;
+    let converted = formats::convert(source, options, loader.as_deref_mut())?;
+    let json = converted.as_ref().is_none_or(|converted| converted.json);
+    let (document, problems, mut own) = match converted {
+        Some(converted) => {
+            let document = document::Document::from_schema(converted.root);
+            (document, converted.problems, converted.options)
+        }
+        None => {
+            let location = options.location.as_deref();
+            let document = document::Document::parse(source, location, loader)?;
+            (document, Vec::new(), None)
+        }
+    };
+    // These types are for JSON as it is, in which a date is a text.
+    if json && options.output_format == OutputFormat::TypedDict {
+        own.get_or_insert_with(|| options.clone()).formats = false;
+    }
+    let options = own.as_ref().unwrap_or(options);
     let arena = typed_arena::Arena::new();
     let mut module = lower::lower(&document, &arena, options)?;
+    for problem in problems {
+        let id = module.names.iter().find(|(key, _)| *key == problem.key);
+        let id = id.map(|(_, id)| *id);
+        let name = id.map_or("", |id| &module.def(id).name);
+        let warning = Warning {
+            location: format!("{name}{}", problem.path),
+            message: problem.message,
+        };
+        // Of a type of its own, nothing has to be known.
+        if id.is_none_or(|id| !module.def(id).replaced) {
+            module.warnings.push((warning, id.into_iter().collect()));
+        }
+    }
     finalize::finalize(&mut module, options);
+    targets::adapt(&mut module, options, json);
     let second_names = order::second_names(&module);
     let mut order = order::order(&module, &second_names);
     let base = options.base_class.as_deref();

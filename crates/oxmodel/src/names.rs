@@ -34,14 +34,15 @@ const RESERVED_TYPES: &[&str] = &[
 /// The module a name is from that generated code reads: nothing else can be imported with it.
 pub fn home(name: &str) -> Option<&'static str> {
     Some(match name {
-        "Annotated" | "Any" | "Literal" => "typing",
+        "Annotated" | "Any" | "Literal" | "NotRequired" | "TypedDict" => "typing",
+        "dataclass" | "field" => "dataclasses",
         "Decimal" => "decimal",
         "Enum" | "IntEnum" | "StrEnum" => "enum",
         "IPv4Address" | "IPv6Address" => "ipaddress",
         "UUID" => "uuid",
         "bool" | "bytes" | "dict" | "float" | "int" | "list" | "str" | "tuple" => "builtins",
         // Names for whole modules.
-        "dt" | "re" => "",
+        "dt" | "re" | "msgspec" => "",
         name if RESERVED_TYPES.contains(&name) => "pydantic",
         _ => return None,
     })
@@ -323,13 +324,18 @@ impl TypeNames {
     }
 }
 
+/// Whether a field of a Pydantic model can't be called like this.
+pub fn is_attribute(name: &str) -> bool {
+    RESERVED_FIELDS.contains(&name)
+}
+
 /// The attribute for a property. `taken` tells which names can't be used in this class.
 pub fn field_name(wire: &str, snake: bool, taken: impl Fn(&str) -> bool) -> String {
     let mut name = sanitize_field(wire);
     if snake {
         name = snake_case(&name);
     }
-    let bad = |name: &str| is_keyword(name) || RESERVED_FIELDS.contains(&name) || taken(name);
+    let bad = |name: &str| is_keyword(name) || taken(name);
     if !bad(&name) {
         return name;
     }
@@ -437,7 +443,7 @@ mod tests {
             ("", "field"),
             ("***", "field"),
         ] {
-            assert_eq!(field_name(wire, false, |_| false), name, "{wire}");
+            assert_eq!(field_name(wire, false, is_attribute), name, "{wire}");
         }
         assert_eq!(field_name("Config", false, |n| n == "Config"), "config");
         assert_eq!(field_name("id", false, |n| n == "id" || n == "id_"), "id_2");

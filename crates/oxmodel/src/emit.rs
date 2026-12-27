@@ -15,7 +15,9 @@ use crate::layout::{Expr, Writer};
 use crate::lower::split_path;
 use crate::names::to_camel;
 use crate::validators::{CheckId, Renamed, Used};
-use crate::{Options, python};
+use crate::{Options, OutputFormat, python};
+
+pub mod plain;
 
 /// The module, and that with the types that need no class if they have one of their own.
 ///
@@ -78,6 +80,7 @@ fn emit_part(
         base: "BaseModel",
         imports: BTreeMap::new(),
         modules: BTreeSet::new(),
+        packages: BTreeSet::new(),
         out: Writer::new(options.line_length),
         tests: Used::default(),
         checks: IndexSet::new(),
@@ -101,7 +104,12 @@ fn emit_part(
             "\n\n"
         });
         match &def.body {
-            Body::Class(class) => emitter.class(*id, def, class),
+            Body::Class(class) => match options.output_format {
+                OutputFormat::Pydantic => emitter.class(*id, def, class),
+                OutputFormat::TypedDict => emitter.typed_dict(def, class),
+                OutputFormat::Dataclass => emitter.dataclass(def, class),
+                OutputFormat::Msgspec => emitter.structure(def, class),
+            },
             Body::Enum(class) => emitter.enum_class(def, class),
             Body::Alias(ty) => match second_names.get(id) {
                 Some(first) => emitter.alias("", def, &Ty::Named(*first)),
@@ -120,6 +128,7 @@ fn is_standard(module: &str) -> bool {
         Some(
             "builtins"
                 | "collections"
+                | "dataclasses"
                 | "datetime"
                 | "decimal"
                 | "enum"
@@ -144,6 +153,8 @@ struct Emitter<'a> {
     imports: BTreeMap<&'a str, BTreeSet<&'a str>>,
     /// Modules imported as a whole.
     modules: BTreeSet<&'static str>,
+    /// The same for those that aren't from the standard library.
+    packages: BTreeSet<&'static str>,
     out: Writer,
     /// What the checks need, and which ones there are.
     tests: Used,
@@ -249,8 +260,11 @@ impl<'a> Emitter<'a> {
             head.line(0, &format!("import {module}"));
         }
         for (i, group) in [standard, other].iter().enumerate() {
-            if i == 1 && !group.is_empty() {
+            if i == 1 && !(group.is_empty() && self.packages.is_empty()) {
                 head.out.push('\n');
+                for package in &self.packages {
+                    head.line(0, &format!("import {package}"));
+                }
             }
             for (module, names) in group {
                 let mut names: Vec<&str> = names.iter().copied().collect();
@@ -574,15 +588,21 @@ impl<'a> Emitter<'a> {
                     Constraint::Pattern(pattern) => {
                         Expr::atom(format!("pattern={}", python::string(pattern)))
                     }
+                    Constraint::PythonPattern(pattern)
+                        if self.options.output_format == OutputFormat::Msgspec =>
+                    {
+                        Expr::atom(format!("pattern={}", python::string(pattern)))
+                    }
                     Constraint::PythonPattern(pattern) => {
                         let pattern = Expr::atom(python::string(pattern));
                         Expr::prefixed("pattern=", Expr::call("re.compile", vec![pattern]))
                     }
                 });
                 let args = args.collect();
-                if constraints
-                    .iter()
-                    .any(|c| matches!(c, Constraint::PythonPattern(_)))
+                if self.options.output_format == OutputFormat::Pydantic
+                    && constraints
+                        .iter()
+                        .any(|c| matches!(c, Constraint::PythonPattern(_)))
                 {
                     self.modules.insert("re");
                 }
@@ -617,14 +637,14 @@ impl<'a> Emitter<'a> {
                 let members = union.members.iter().map(|member| self.ty(member)).collect();
                 let members = Expr::Union(members);
                 match &union.discriminator {
-                    None => members,
-                    Some(name) => {
+                    Some(name) if self.options.output_format == OutputFormat::Pydantic => {
                         self.import("typing", "Annotated");
                         self.import("pydantic", "Field");
                         let tag = Expr::atom(format!("discriminator={}", python::string(name)));
                         let args = vec![members, Expr::call("Field", vec![tag])];
                         Expr::subscript("Annotated", args)
                     }
+                    _ => members,
                 }
             }
         }
@@ -632,9 +652,15 @@ impl<'a> Emitter<'a> {
 
     fn annotated(&mut self, inner: &Ty, args: Vec<Expr>) -> Expr {
         self.import("typing", "Annotated");
-        self.import("pydantic", "Field");
+        let function = if self.options.output_format == OutputFormat::Msgspec {
+            self.packages.insert("msgspec");
+            "msgspec.Meta"
+        } else {
+            self.import("pydantic", "Field");
+            "Field"
+        };
         let inner = self.ty(inner);
-        Expr::subscript("Annotated", vec![inner, Expr::call("Field", args)])
+        Expr::subscript("Annotated", vec![inner, Expr::call(function, args)])
     }
 
     fn number_decimal_serializer(&mut self) -> Expr {
@@ -647,6 +673,24 @@ impl<'a> Emitter<'a> {
 
     fn atom(&mut self, atom: Atom) -> Expr {
         let name = atom.python();
+        let format = self.options.output_format;
+        if format != OutputFormat::Pydantic {
+            match atom {
+                Atom::DateTime => {
+                    self.modules.insert("datetime as dt");
+                    if format == OutputFormat::Msgspec {
+                        self.import("typing", "Annotated");
+                        self.packages.insert("msgspec");
+                    }
+                    return plain::date_time(format);
+                }
+                Atom::NumberDecimal => {
+                    self.import("decimal", name);
+                    return Expr::atom(name);
+                }
+                _ => {}
+            }
+        }
         match atom {
             Atom::Any => self.import("typing", name),
             Atom::Decimal => self.import("decimal", name),

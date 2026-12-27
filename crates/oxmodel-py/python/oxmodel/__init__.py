@@ -10,7 +10,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, TypeAliasType, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeAliasType, overload
 
 from oxmodel._oxmodel import OxmodelError, __version__
 from oxmodel._oxmodel import generate as _generate
@@ -20,9 +20,20 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
-type Source = str | bytes | os.PathLike[str] | Mapping[str, Any]
+type Source = str | bytes | os.PathLike[str] | Mapping[str, Any] | list[Any]
+type InputFormat = Literal["schema", "avro", "graphql", "protobuf", "example"]
+type OutputFormat = Literal["pydantic", "typed-dict", "dataclass", "msgspec"]
 
-__all__ = ["Generated", "OxmodelError", "Warning", "__version__", "generate", "load"]
+__all__ = [
+    "Generated",
+    "InputFormat",
+    "OutputFormat",
+    "OxmodelError",
+    "Warning",
+    "__version__",
+    "generate",
+    "load",
+]
 
 # No schema gets a name with an underscore in front.
 _BASE_MODULE, _BASE = "oxmodel_given", "_OxmodelBase"
@@ -58,12 +69,14 @@ class Generated:
     reference that leads to them (`common.yaml#/$defs/Money`)."""
     types: str | None = None
     """The source of the module `types_module`, if there is one."""
+    output_format: OutputFormat = "pydantic"
+    """What the classes are."""
 
     def load(self) -> dict[str, Any]:
         """Run the code and return the classes and type aliases by schema name, as in `names`.
 
-        Pydantic has to be installed. The classes are in no module that can be imported, so they
-        can't be pickled.
+        Pydantic has to be installed, or msgspec for its classes. They are in no module that can be
+        imported, so they can't be pickled.
         """
         if self.types is not None:
             msg = "models with a `types_module` are in two modules: import them instead"
@@ -72,18 +85,24 @@ class Generated:
 
     def _run(self, given: dict[str, Any]) -> dict[str, Any]:
         """Run the code; `given` are names it has without importing them."""
-        from pydantic import BaseModel
-
         module = ModuleType(f"oxmodel.loaded{next(_loaded)}")
         namespace: dict[str, Any] = module.__dict__
         namespace.update(given)
         # Pydantic looks for names in the module of a class, and then in the builtins: without a
         # module, a class `Warning` would be the wrong one.
         sys.modules[module.__name__] = module
+        done = False
         try:
             exec(compile(self.code, "<oxmodel>", "exec"), namespace)
+            done = True
         finally:
-            del sys.modules[module.__name__]
+            # Others than Pydantic look for names there when a class is used.
+            if self.output_format == "pydantic" or not done:
+                del sys.modules[module.__name__]
+        if self.output_format != "pydantic":
+            return {schema: namespace[name] for schema, name in self.names.items()}
+        from pydantic import BaseModel
+
         # Those in circles still wait for the names that came later.
         for value in list(namespace.values()):
             if (
@@ -95,7 +114,7 @@ class Generated:
         return {schema: namespace[name] for schema, name in self.names.items()}
 
 
-def _to_json(source: Mapping[str, Any]) -> bytes:
+def _to_json(source: Mapping[str, Any] | list[Any]) -> bytes:
     def text(value: object) -> str:
         # YAML readers make these from unquoted dates.
         if isinstance(value, dt.date | dt.time):
@@ -113,6 +132,8 @@ def _to_json(source: Mapping[str, Any]) -> bytes:
 def generate(
     source: Source,
     *,
+    input_format: InputFormat | None = None,
+    output_format: OutputFormat = "pydantic",
     class_name: str | None = None,
     base_class: str | None = None,
     operations: bool = False,
@@ -139,11 +160,18 @@ def generate(
     line_length: int = 88,
     types_module: str | None = None,
 ) -> Generated:
-    """Generate a Python module from an OpenAPI document or a JSON Schema.
+    """Generate a Python module from an OpenAPI document, a JSON Schema or another format.
 
     Args:
         source: The document: a path object, JSON or YAML text, or the parsed document. A `str`
             is always the text, never a path.
+        input_format: What the source is written in: `schema` (OpenAPI or JSON Schema), `avro`,
+            `graphql`, `protobuf`, or `example` for data to make models for. By default, the
+            extension of a path object says so (`.avsc`, `.graphql`, `.gql`, `.graphqls`,
+            `.proto`), and everything else is a `schema`
+        output_format: What to generate: models of `pydantic`, `typed-dict`s and `dataclass`es of
+            the standard library, or `Struct`s of `msgspec`. `base_class`, `validators`,
+            `schema_extras` and `types_module` are only for `pydantic`
         class_name: Name for a JSON Schema itself (not its `$defs`), instead of its title or the
             name of its file
         base_class: Dotted path of a class to derive the models from, instead of
@@ -207,7 +235,7 @@ def generate(
             data = source
         case str():
             data = source.encode()
-        case Mapping():
+        case Mapping() | list():
             data = _to_json(source)
         case _:
             path = Path(source)
@@ -216,6 +244,8 @@ def generate(
             base = path if base is None else base
     code, warnings, found, types_code = _generate(
         data,
+        input_format=input_format,
+        output_format=output_format,
         class_name=class_name,
         base_class=base_class,
         operations=operations,
@@ -243,7 +273,8 @@ def generate(
         types_module=types_module,
         source_name=name,
     )
-    return Generated(code, [Warning(*warning) for warning in warnings], dict(found), types_code)
+    problems = [Warning(*warning) for warning in warnings]
+    return Generated(code, problems, dict(found), types_code, output_format)
 
 
 @overload

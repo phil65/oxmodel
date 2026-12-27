@@ -301,7 +301,7 @@ pub enum Default {
 pub struct Field {
     /// The property in the document.
     pub wire: String,
-    /// The attribute, set by `finalize`.
+    /// The attribute, set by `finalize`; before that, what it is called at best, or empty.
     pub name: String,
     pub ty: Ty,
     pub default: Default,
@@ -324,6 +324,9 @@ pub struct Class {
     /// Properties of other members of a union: no field with an alias may be called like one, or
     /// a value for the other member would fill it. See `overlap`.
     pub rivals: BTreeSet<String>,
+    /// The property that tells it apart in unions and its value, if that is no field: only for
+    /// msgspec, see `targets`.
+    pub tag: Option<Box<(String, String)>>,
     /// Keywords for its properties as a whole; subclasses inherit them.
     pub checks: Vec<CheckId>,
     /// Required properties with a default, see [`crate::Options::constant_defaults`].
