@@ -11,7 +11,7 @@ use crate::python;
 pub struct Extras {
     title: Option<String>,
     examples: Vec<Value>,
-    /// Keywords that start with `x-`.
+    /// Keywords that start with `x-`, `readOnly` and `writeOnly`.
     extensions: Map<String, Value>,
     deprecated: bool,
 }
@@ -39,6 +39,17 @@ impl Extras {
             extras
                 .extensions
                 .extend(own.map(|(key, value)| (key.clone(), value.clone())));
+            for key in ["readOnly", "writeOnly"] {
+                match schema.get(key) {
+                    Some(Value::Bool(true)) => {
+                        extras.extensions.insert(key.into(), true.into());
+                    }
+                    Some(_) => {
+                        extras.extensions.shift_remove(key);
+                    }
+                    None => {}
+                }
+            }
         }
         extras
     }

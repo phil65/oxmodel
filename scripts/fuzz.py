@@ -54,6 +54,9 @@ KEYS += [
     "patternProperties",
     "deprecated",
     "multipleOf",
+    "readOnly",
+    "$dynamicRef",
+    "$dynamicAnchor",
 ]
 ODD: list[Any] = [
     None,

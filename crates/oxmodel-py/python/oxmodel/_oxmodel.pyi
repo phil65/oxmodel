@@ -9,6 +9,7 @@ def generate(
     base_class: str | None,
     operations: bool,
     parameters: bool,
+    response_headers: bool,
     fetch: bool,
     headers: list[tuple[str, str]],
     base: str | None,

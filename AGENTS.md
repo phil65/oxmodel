@@ -14,9 +14,11 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `external`: only if references lead out of the document: loads the other ones (through a callback, there is no I/O
     in this crate) and rewrites the references to `#/pointer` or `label#/pointer`, see its module comment.
     `uri`: the one spelling of a place, and Windows paths.
-  - `json_schema`: only for JSON Schema documents: rewrites references by `$id` and anchor to pointers, drafts.
-  - `operations`: only with the option: inline schemas of request bodies and responses, and their names.
-  - `parameters`: only with the option: object schemas made from the parameters of operations.
+  - `json_schema`: only for JSON Schema documents: rewrites references by `$id` and anchor to pointers (dynamic ones
+    if there is one place they can lead to), drafts.
+  - `operations`: all operations of a document, with those of callbacks. Only with the option: inline schemas of request
+    bodies and responses, and their names.
+  - `parameters`: only with the options: object schemas made from the parameters of operations and the headers of responses.
   - `lower`: schemas → IR. A schema is a list of `Part`s that all have to hold (own keywords, `allOf`
     members, unions). `plan_object` decides between base class, flattening and `dict`;
     `distribute` multiplies out unions next to other keywords; `merge` combines scalar schemas.
@@ -58,7 +60,7 @@ uv run --project crates/oxmodel-py python scripts/fuzz.py openapi.yaml --seconds
 uv run --project crates/oxmodel-py python scripts/suite.py JSON-Schema-Test-Suite --draft 2020
 ```
 
-`conformance.py` reads documents in several files, and has `--operations` and `--parameters`. With `--validators`
+`conformance.py` reads documents in several files, and has `--operations`, `--parameters` and `--response-headers`. With `--validators`
 (the other two have it too) it also breaks the keywords that the validators enforce: `silent` (accepted without a warning)
 has to be 0 as well.
 Both of the first two read JSON Schemas too (`--levels 6` for recursive ones, where `jsonschema` is slow).
@@ -99,8 +101,8 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 
 | Spec | URL | Targets | Code | Update check |
 |---|---|---|---|---|
-| OpenAPI | https://spec.openapis.org/oas/latest.html | 3.0, 3.1 (and `definitions` of Swagger 2.0) | `document.rs`, `lower.rs` | new minor versions |
-| JSON Schema | https://json-schema.org/specification | draft 4 to 2020-12 (without `$dynamicRef`) | `json_schema.rs`, `lower.rs`, `merge.rs` | new drafts |
+| OpenAPI | https://spec.openapis.org/oas/latest.html | 3.0, 3.1, of 3.2 the methods and `querystring` (and `definitions` of Swagger 2.0) | `document.rs`, `lower.rs` | new minor versions |
+| JSON Schema | https://json-schema.org/specification | draft 4 to 2020-12 (without a really dynamic `$dynamicRef`) | `json_schema.rs`, `lower.rs`, `merge.rs` | new drafts |
 | Pydantic | https://docs.pydantic.dev/latest/ | 2.11+ (`validate_by_name`, `serialize_by_alias`) | `emit.rs`, `names.rs` (reserved names) | new minor versions |
 
 ## Conventions

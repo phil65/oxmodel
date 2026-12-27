@@ -367,6 +367,19 @@ def test_headers():
         assert "s3cr3t" not in str(error.value)
 
 
+def test_read_only_and_write_only():
+    properties = {
+        "id": {"type": "integer", "readOnly": True},
+        "secret": {"type": "string", "writeOnly": True, "x-a": 1},
+        "name": {"type": "string", "readOnly": False},
+    }
+    schemas = {"A": {"type": "object", "properties": properties}}
+    found = load(schemas, schema_extras=True).A.model_json_schema()["properties"]
+    assert found["id"]["readOnly"] is True
+    assert (found["secret"]["writeOnly"], found["secret"]["x-a"]) == (True, 1)
+    assert "readOnly" not in found["name"]
+
+
 def test_schema_extras():
     text = '"""\\\n\'] + [evil'
     extras = {"title": text, "examples": [text, {"a": [None, 1.5]}], "x-é": {text: [True, 1e300]}}

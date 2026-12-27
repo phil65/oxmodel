@@ -47,6 +47,8 @@ pub struct Options {
     pub operations: bool,
     /// Generate a class for the query, path, header and cookie parameters of each operation.
     pub parameters: bool,
+    /// Generate a class for the headers of each response of an operation.
+    pub response_headers: bool,
     /// Use one class for inline objects that are the same.
     pub merge_classes: bool,
     /// Write `StrEnum`, `IntEnum` and `Enum` classes for enums with several values, instead of
@@ -61,8 +63,8 @@ pub struct Options {
     pub format_types: Vec<(String, String)>,
     /// Generate only the schemas with these keys of [`Generated::names`], and those they use.
     pub only: Vec<String>,
-    /// Generate only the operations or parameters of these paths, and what they use. `*` stands
-    /// for any text.
+    /// Generate only the operations, parameters and response headers of these paths, and what they
+    /// use. `*` stands for any text.
     pub only_paths: Vec<String>,
     /// Give required constants (`const`, an `enum` of one value) their value as default.
     pub constant_defaults: bool,
@@ -102,6 +104,7 @@ impl Default for Options {
             base_class: None,
             operations: false,
             parameters: false,
+            response_headers: false,
             merge_classes: false,
             enum_classes: false,
             names: Vec::new(),
@@ -151,7 +154,8 @@ pub struct Generated {
     /// The class or type alias of each named schema: (schema name, Python name), but for those
     /// with an own type. A JSON Schema
     /// itself has the name `#`, schemas of operations have their pointer, parameters that of the
-    /// operation and their place (`#/paths/~1pets/get/parameters/query`). Those of other documents
+    /// operation and their place (`#/paths/~1pets/get/parameters/query`), response headers theirs
+    /// (`#/paths/~1pets/get/responses/200/headers`). Those of other documents
     /// have the reference that leads to them from the input (`common.yaml#/$defs/Money`).
     pub names: Vec<(String, String)>,
 }

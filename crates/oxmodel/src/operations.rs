@@ -12,31 +12,139 @@ const METHODS: &[&str] = &[
 
 /// An operation, wherever the path leads.
 pub struct Operation<'a> {
-    /// Its `operationId`, or its method and path.
+    /// Its `operationId`, or its method and path. For a callback without one, the operation that
+    /// has it, and its name there.
     pub id: String,
-    pub method: &'static str,
+    /// Its pointer, by way of the path: `#/paths/~1pets/get`.
+    pub place: String,
     pub entry: Entry<'a>,
-}
-
-/// The operations of a path in the order of [`METHODS`].
-pub fn operations<'a>(
-    document: &'a Document,
-    item: &Entry<'a>,
-) -> impl Iterator<Item = Operation<'a>> {
-    METHODS.iter().filter_map(|method| {
-        let entry = document.get(item, method)?;
-        let id = document.get(&entry, "operationId");
-        let id = id.and_then(|id| id.value.as_str());
-        Some(Operation {
-            method,
-            id: id.map_or_else(|| format!("{method} {}", item.key), String::from),
-            entry,
-        })
-    })
+    /// The key of the path, or of that with the operation which has the callback.
+    pub path: &'a str,
+    /// The path itself, or the one in the callback.
+    pub item: Entry<'a>,
+    callback: bool,
 }
 
 /// Where the paths are.
 pub const PATHS: [&str; 2] = ["paths", "webhooks"];
+
+/// The operations of some paths, each path in the order of [`METHODS`], and after all of them those
+/// of their callbacks: no other class gets another name because of these.
+pub fn operations<'a>(document: &'a Document, wanted: impl Fn(&str) -> bool) -> Vec<Operation<'a>> {
+    let mut found = Vec::new();
+    for kind in PATHS {
+        for item in document.map(&[kind]).unwrap_or_default() {
+            if wanted(item.key) {
+                let mut paths = Paths {
+                    document,
+                    path: item.key,
+                    open: Vec::new(),
+                    found: &mut found,
+                };
+                let name = |method: &str| format!("{method} {}", item.key);
+                paths.item(&item, &child(&child("#", kind), item.key), &name);
+            }
+        }
+    }
+    found.sort_by_key(|operation| operation.callback);
+    found
+}
+
+struct Paths<'a, 'f> {
+    document: &'a Document,
+    path: &'a str,
+    /// The callbacks around the current one, which it may lead back to.
+    open: Vec<*const Value>,
+    found: &'f mut Vec<Operation<'a>>,
+}
+
+impl<'a> Paths<'a, '_> {
+    /// `name`: what an operation without `operationId` is called, by its method.
+    fn item(&mut self, item: &Entry<'a>, place: &str, name: &dyn Fn(&str) -> String) {
+        for (keys, entry) in methods(self.document, item) {
+            let id = self.document.get(&entry, "operationId");
+            let id = id.and_then(|id| id.value.as_str());
+            let id = id.map_or_else(|| name(&entry.key.to_lowercase()), String::from);
+            let place = keys
+                .iter()
+                .fold(place.into(), |at: String, key| child(&at, key));
+            let callbacks = self.document.get(&entry, "callbacks");
+            let callbacks = callbacks.map(|callbacks| self.document.entries(&callbacks));
+            self.found.push(Operation {
+                id: id.clone(),
+                place: place.clone(),
+                entry,
+                path: self.path,
+                item: item.clone(),
+                callback: !self.open.is_empty(),
+            });
+            for callback in callbacks.unwrap_or_default() {
+                let place = child(&child(&place, "callbacks"), callback.key);
+                self.callback(&callback, &place, &id);
+            }
+        }
+    }
+
+    /// A callback has paths of its own, with expressions for URLs as keys.
+    fn callback(&mut self, callback: &Entry<'a>, place: &str, id: &str) {
+        let layers = self.document.follow(callback);
+        let target = std::ptr::from_ref(layers.last().expect("the callback itself").value);
+        if self.open.contains(&target) {
+            return;
+        }
+        let name = match layers.get(1) {
+            Some(first) => name_there(self.document, &first.pointer),
+            None => format!("{id} {}", callback.key),
+        };
+        let items = self.document.entries(callback).into_iter();
+        let items: Vec<Entry> = items.filter(|item| !item.key.starts_with("x-")).collect();
+        let count = items.iter().map(|item| methods(self.document, item).len());
+        let single = count.sum::<usize>() == 1;
+        self.open.push(target);
+        for item in items {
+            self.item(&item, &child(place, item.key), &|method| {
+                if single {
+                    name.clone()
+                } else {
+                    format!("{name} {method}")
+                }
+            });
+        }
+        self.open.pop();
+    }
+}
+
+/// The operations in a path with the keys that lead to them.
+fn methods<'a>(document: &'a Document, item: &Entry<'a>) -> Vec<(Vec<&'a str>, Entry<'a>)> {
+    let known = METHODS.iter().filter_map(|method| {
+        let entry = document.get(item, method)?;
+        Some((vec![*method], entry))
+    });
+    // Since OpenAPI 3.2: any other method.
+    let others = document.get(item, "additionalOperations");
+    let others = others.map(|others| document.entries(&others));
+    let others = others.unwrap_or_default().into_iter();
+    let others = others.map(|entry| (vec!["additionalOperations", entry.key], entry));
+    known.chain(others).collect()
+}
+
+/// The responses of an operation with what to add to its name. The first success is what the
+/// operation is for; the others have their status in the name.
+pub fn responses<'a>(document: &'a Document, operation: &Entry<'a>) -> Vec<(String, Entry<'a>)> {
+    let responses = document.get(operation, "responses");
+    let responses = responses.map(|responses| document.entries(&responses));
+    let responses = responses.unwrap_or_default();
+    let success = responses.iter().find(|r| r.key.starts_with('2'));
+    let success = success.map(|response| response.key);
+    let name = |response: Entry<'a>| {
+        if Some(response.key) == success {
+            ("Response".into(), response)
+        } else {
+            (format!("Response {}", response.key), response)
+        }
+    };
+    responses.into_iter().map(name).collect()
+}
 
 /// Bodies and responses with a schema of their own, those of `components` first.
 pub fn inline_schemas(document: &Document) -> Vec<Named<'_>> {
@@ -94,14 +202,16 @@ struct Found<'a> {
 impl<'a> Found<'a> {
     fn paths(&mut self, wanted: impl Fn(&str) -> bool) {
         let document = self.document;
-        let paths = PATHS.iter().filter_map(|key| document.map(&[key]));
-        for item in paths.flatten().filter(|item| wanted(item.key)) {
-            if let Some(parameters) = document.get(&item, "parameters") {
-                self.parameters(&parameters, item.key);
+        let mut path = None;
+        for operation in operations(document, wanted) {
+            // Those of the path, once.
+            if path.replace(operation.item.pointer.clone()).as_ref()
+                != Some(&operation.item.pointer)
+                && let Some(parameters) = document.get(&operation.item, "parameters")
+            {
+                self.parameters(&parameters, operation.item.key);
             }
-            for operation in operations(document, &item) {
-                self.operation(&operation.entry, &operation.id);
-            }
+            self.operation(&operation.entry, &operation.id);
         }
     }
 
@@ -112,19 +222,8 @@ impl<'a> Found<'a> {
         if let Some(parameters) = self.document.get(operation, "parameters") {
             self.parameters(&parameters, id);
         }
-        let responses = self.document.get(operation, "responses");
-        let responses = responses.map(|responses| self.document.entries(&responses));
-        let responses = responses.unwrap_or_default();
-        // The first success is what the operation is for; the others have their status in the name.
-        let success = responses.iter().find(|r| r.key.starts_with('2'));
-        let success = success.map(|response| response.key);
-        for response in &responses {
-            let name = if Some(response.key) == success {
-                format!("{id} Response")
-            } else {
-                format!("{id} Response {}", response.key)
-            };
-            self.body(response, &name, "Response");
+        for (suffix, response) in responses(self.document, operation) {
+            self.body(&response, &format!("{id} {suffix}"), "Response");
         }
     }
 

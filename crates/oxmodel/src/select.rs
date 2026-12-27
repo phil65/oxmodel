@@ -23,8 +23,9 @@ impl<'a> Selection<'a> {
         if let Some(path) = paths.first()
             && !options.operations
             && !options.parameters
+            && !options.response_headers
         {
-            let problem = "selecting paths needs `operations` or `parameters`";
+            let problem = "selecting paths needs `operations`, `parameters` or `response_headers`";
             return Err(Error::Selection(path.clone(), problem));
         }
         Ok((!keys.is_empty() || !paths.is_empty()).then_some(Self { keys, paths }))

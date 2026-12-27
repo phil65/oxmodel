@@ -90,6 +90,8 @@ they are in no module.
 By default only the named schemas of an OpenAPI document (`components.schemas`) are generated, and what they refer to.
 With `--operations`, schemas written inline in request bodies and responses get a name from the `operationId`:
 `CreatePetBody`, `CreatePetResponse` (the first 2xx) and `CreatePetResponse404`. This covers JSON and form contents.
+Callbacks that operations have are included: without an `operationId`, they are called like the operation and the
+callback (`SubscribeOnDataBody`), or like the one in `components.callbacks` (`FinishedBody`).
 In `generated.names` they have their JSON pointer (`#/paths/~1pets/post/requestBody/content/application~1json/schema`).
 
 ## Parameters
@@ -129,7 +131,13 @@ class ListPetsHeaders(BaseModel):
   is one class: `FilterParameter`.
 - `Accept`, `Content-Type` and `Authorization` are left out as header parameters, as OpenAPI 3 says.
 - The form fields of Swagger 2.0 (`in: formData`) become `UploadFileBody`.
-- In `generated.names` they are `#/paths/~1pets/get/parameters/query` (`path`, `header`, `cookie`, `formData`).
+- A parameter `in: querystring` (OpenAPI 3.2) is the whole query: `ListPetsQuery` is what its schema says.
+- In `generated.names` they are `#/paths/~1pets/get/parameters/query` (`path`, `header`, `cookie`, `formData`,
+  `querystring`).
+
+With `--response-headers`, the headers of responses get classes in the same way: `ListPetsResponseHeaders` and
+`ListPetsResponse404Headers`, or `NotFoundResponseHeaders` for the response `NotFound` in `components`. Their key is
+`#/paths/~1pets/get/responses/200/headers`. `Content-Type` is left out, as OpenAPI 3 says.
 
 ## Validators
 
@@ -245,8 +253,8 @@ $ oxmodel openapi.yaml --operations --parameters --only-path /pets --only-path '
 ```
 
 - **`--only`** takes the keys of `generated.names` and generates these schemas with all they use.
-- **`--only-path`** goes with `--operations` or `--parameters`: it generates the bodies and responses, or the parameters,
-  of these paths with all they use. `*` stands for any text, also with a `/` in it.
+- **`--only-path`** goes with `--operations`, `--parameters` or `--response-headers`: it generates the bodies and
+  responses, the parameters, or the headers of these paths with all they use. `*` stands for any text, also with a `/` in it.
 - With both, all that one of them selects is generated.
 - **Names don't depend on the selection**: everything is read, and what isn't wanted is left out at the end. So
   `pet` stays `Pet2` if there is a `Pet` as well.
@@ -254,8 +262,8 @@ $ oxmodel openapi.yaml --operations --parameters --only-path /pets --only-path '
 
 ## Titles, examples and extensions
 
-With `--schema-extras`, `title`, `examples` (`example`) and the `x-` extensions of the schemas are in the models, and so
-in the JSON Schema that Pydantic makes from them:
+With `--schema-extras`, `title`, `examples` (`example`), `readOnly`, `writeOnly` and the `x-` extensions of the schemas are
+in the models, and so in the JSON Schema that Pydantic makes from them:
 
 ```python
 class Pet(BaseModel):
@@ -306,7 +314,8 @@ class (or alias), and so does each of its `$defs` / `definitions`. The class is 
 `title`, else the file (`linked-list.schema.json` → `LinkedList`). `generated.names["#"]` is its name. References by
 `$id` and `$anchor` work inside of the document and between files: what one of them has under its `$id` is not looked
 for elsewhere. If the `$id` of a file is a URL, its relative references are looked for next to the file, then at the URL
-(with `--fetch`). Until draft 7, keywords next to a `$ref` are ignored, as these drafts say.
+(with `--fetch`). Until draft 7, keywords next to a `$ref` are ignored, as these drafts say. A `$dynamicRef` or
+`$recursiveRef` is a reference like any other if the document has only one place it can lead to.
 
 ## Is it right?
 
@@ -343,6 +352,7 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--base-class my.pkg.Base` | `base_class=` | derive the models from this class |
 | `--operations` | `operations=True` | also generate the schemas written inline in request bodies and responses |
 | `--parameters` | `parameters=True` | also generate classes for the parameters of operations |
+| `--response-headers` | `response_headers=True` | also generate classes for the headers of responses |
 | `--fetch` | `fetch=True` | fetch the URLs that are referred to |
 | `--header 'Name: value'` | `headers={...}` | send this when fetching, only to the host of `--base` |
 | `--base specs/` | `base=` | file, folder or URL that references are relative to, instead of the input file |
@@ -352,8 +362,8 @@ write the same code, so this compares the tools, not two implementations of one.
 | `--type Money=shop.Money` | `types={...}` | types to import instead of generating a schema, or for a property (`Pet.photo`) |
 | `--format-type date-time=datetime.datetime` | `format_types={...}` | types to import for formats |
 | `--only Pet` | `only=[...]` | only these schemas and those they use |
-| `--only-path '/pets*'` | `only_paths=[...]` | only the operations and parameters of these paths, and what they use |
-| `--schema-extras` | `schema_extras=True` | `title`, `examples` and `x-` extensions in the models |
+| `--only-path '/pets*'` | `only_paths=[...]` | only the operations, parameters and response headers of these paths, and what they use |
+| `--schema-extras` | `schema_extras=True` | `title`, `examples`, `readOnly`, `writeOnly` and `x-` extensions in the models |
 | `--constant-defaults` | `constant_defaults=True` | `kind: Literal["cat"] = "cat"` for required constants. `exclude_unset=True` leaves them out unless they were passed |
 | `--snake-case` | `snake_case=True` | `snake_case` for all fields, with aliases |
 | `--camel-aliases` | `camel_aliases=True` | the class of `--base-class` has `alias_generator=to_camel`: leave out the aliases it makes. Pyright then accepts the `snake_case` names as arguments |
@@ -373,11 +383,12 @@ oxmodel is young and does one thing. If you need more,
 
 **Input**
 
-- No models for contents other than JSON and forms, for response headers and callbacks, nor for `in: querystring` of
-  OpenAPI 3.2.
+- No models for contents other than JSON and forms, nor for `itemSchema` of OpenAPI 3.2. Callbacks in `components` count
+  only if an operation refers to them.
 - In OpenAPI documents, `$id` and `$anchor` are only used for references between files.
 - `--fetch` only knows the certificates of the usual authorities.
-- JSON Schema: no draft 3, and no `$dynamicRef` / `$recursiveRef` (with a warning).
+- JSON Schema: no draft 3, and no `$dynamicRef` / `$recursiveRef` that may lead to several places (with a warning), which
+  is always so if the document refers to others.
 - No GraphQL, Avro, Protobuf or example data.
 
 **Output**
@@ -385,7 +396,7 @@ oxmodel is young and does one thing. If you need more,
 - Only Pydantic v2 `BaseModel`: no dataclasses, `TypedDict` or `msgspec`.
 - One module; schema names with dots (`billing.alert`) don't become packages.
 - No templates.
-- `readOnly` and `writeOnly` are not in the models.
+- `readOnly` and `writeOnly` change nothing in the models: there is one class for requests and responses.
 
 **Validation: where the models accept more than the schema**
 

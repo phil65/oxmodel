@@ -20,6 +20,7 @@ use crate::ir::{
 use crate::merge::{count, is_valid, merge, permits, type_names};
 use crate::names::{TypeNames, is_identifier, is_keyword, pascal_case};
 use crate::operations::{PATHS, has_path, schemas_of_paths};
+use crate::parameters::{self, Parameters};
 use crate::select::{Selection, matches};
 use crate::validators::{self, CheckId, Checker, Checks, is_nullable};
 use crate::{Error, Options, Warning};
@@ -445,11 +446,17 @@ impl<'a> Lowerer<'a> {
         } else {
             Vec::new()
         };
-        let mut parameters = Vec::new();
+        let mut objects = Vec::new();
         let mut same = Vec::new();
-        if self.options.parameters {
-            let found = crate::parameters::schemas(self.document, self.arena);
-            parameters = found.schemas;
+        if self.options.parameters || self.options.response_headers {
+            let mut found = Parameters::default();
+            if self.options.parameters {
+                found.extend(parameters::schemas(self.document, self.arena));
+            }
+            if self.options.response_headers {
+                found.extend(parameters::response_headers(self.document, self.arena));
+            }
+            objects = found.schemas;
             same = found.same;
             let selection = self.selection;
             let warnings = found
@@ -461,7 +468,7 @@ impl<'a> Lowerer<'a> {
         let mut schemas = match self.document.schemas() {
             Err(_)
                 if !(operations.is_empty()
-                    && parameters.is_empty()
+                    && objects.is_empty()
                     && self.document.external_schemas().is_empty()) =>
             {
                 Vec::new()
@@ -472,7 +479,7 @@ impl<'a> Lowerer<'a> {
             .into_iter()
             .partition(|named| reference(named.schema).is_none() || !self.plain_ref(named.schema));
         schemas.extend(inline);
-        schemas.extend(parameters);
+        schemas.extend(objects);
         let mut names = vec![None; schemas.len()];
         if let Some(name) = &self.options.class_name {
             self.check_class_name(name)?;
@@ -824,8 +831,14 @@ impl<'a> Lowerer<'a> {
             let mut tokens = key.strip_prefix("#/").unwrap_or_default().split('/');
             let kind = tokens.next().unwrap_or_default();
             let path = tokens.next().filter(|_| PATHS.contains(&kind));
-            let is_parameters = tokens.nth(1) == Some("parameters") && tokens.count() == 1;
-            if is_parameters && path.is_some_and(|path| selection.has_path(&unescape(path))) {
+            // `parameters/query` or `responses/200/headers` of an operation there or in a callback
+            let last: Vec<&str> = tokens.collect();
+            let is_object = match last[..] {
+                [.., "responses", _, "headers"] => true,
+                [.., "parameters", place] => place.parse::<usize>().is_err(),
+                _ => false,
+            };
+            if is_object && path.is_some_and(|path| selection.has_path(&unescape(path))) {
                 roots.push(*id);
             }
         }

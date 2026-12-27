@@ -262,7 +262,7 @@ pub fn link<'l>(
 }
 
 /// Whether there is anything to do: usually not.
-fn leads_out(value: &Value) -> bool {
+pub fn leads_out(value: &Value) -> bool {
     match value {
         Value::Object(map) => {
             let out = |value: &Value| value.as_str().is_some_and(|r| !r.starts_with('#'));

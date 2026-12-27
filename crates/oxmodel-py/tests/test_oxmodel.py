@@ -777,6 +777,39 @@ def test_other_names_of_recursive_classes(validators: bool):
                 refuses({"checked": {"x": 1}})
 
 
+@pytest.mark.parametrize("draft", ["2019-09", "2020-12"])
+def test_references_that_are_dynamic_by_name_only(draft: str):
+    old = draft == "2019-09"
+    schema = {
+        "$schema": f"https://json-schema.org/draft/{draft}/schema",
+        "$id": "https://a.example/tree",
+        "type": "object",
+        "properties": {
+            "data": {"type": "integer"},
+            "children": {"items": {"$recursiveRef": "#"} if old else {"$dynamicRef": "#node"}},
+        },
+        **({"$recursiveAnchor": True} if old else {"$dynamicAnchor": "node"}),
+    }
+    generated = oxmodel.generate(schema)
+    assert generated.warnings == []
+    tree = generated.load()["#"]
+    data = {"children": [{"data": 1, "children": [{"data": 2}]}]}
+    assert tree.model_validate(data).model_dump(exclude_unset=True) == data
+    with pytest.raises(ValidationError):
+        tree.model_validate({"children": [{"children": [{"data": "x"}]}]})
+
+
+def test_response_headers():
+    header = {"schema": {"type": "integer"}, "required": True}
+    responses = {"200": {"headers": {"X-Rate": header}}}
+    paths = {"/pets": {"get": {"operationId": "listPets", "responses": responses}}}
+    generated = oxmodel.generate({"openapi": "3.1.0", "paths": paths}, response_headers=True)
+    key = "#/paths/~1pets/get/responses/200/headers"
+    assert generated.names == {key: "ListPetsResponseHeaders"}
+    # Headers are texts.
+    assert generated.load()[key].model_validate({"X-Rate": "12"}).X_Rate == 12
+
+
 def test_load_circles():
     day = {"type": "string", "format": "date"}
     schemas = {
