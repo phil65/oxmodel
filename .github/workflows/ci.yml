@@ -113,6 +113,10 @@ jobs:
           done
           uv run --project crates/oxmodel-py --group formats python scripts/formats.py \
             scripts/samples/*.* --seconds 10
+          for format in typed-dict msgspec; do
+            uv run --project crates/oxmodel-py --group formats python scripts/conformance.py github.json \
+              --seconds 20 --output-format $format
+          done
           git clone -q --depth 1 https://github.com/json-schema-org/JSON-Schema-Test-Suite suite
           for draft in 4 6 7 2019 2020; do
             uv run --project crates/oxmodel-py python scripts/suite.py suite --draft $draft

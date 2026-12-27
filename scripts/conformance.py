@@ -478,9 +478,44 @@ def schema_validator(document: dict[str, Any], pointer: str, checker: Any) -> An
     return draft({"$ref": f"urn:document{pointer}"}, registry=registry, format_checker=checker)
 
 
+class Structs:
+    """What of a `TypeAdapter` is needed here, for a type of msgspec."""
+
+    def __init__(self, ty: Any) -> None:
+        import msgspec
+
+        self.json = msgspec.json
+        self.decoder = msgspec.json.Decoder(ty)
+        self.payload: Any = None
+
+    def validate_json(self, text: str) -> Any:
+        # `1.0` is an integer for JSON Schema, but not always for msgspec.
+        self.payload = json.loads(
+            text, parse_float=lambda n: int(f) if (f := float(n)).is_integer() else f
+        )
+        # Its `ValidationError` is a `ValueError`, too.
+        return self.decoder.decode(json.dumps(self.payload))
+
+    def dump_json(self, model: Any, *, exclude_unset: bool) -> bytes:
+        back = json.loads(self.json.encode(model))
+        return json.dumps(only(back, self.payload) if exclude_unset else back).encode()
+
+
+def only(value: Any, wanted: Any) -> Any:
+    """Leave out the defaults that were not in the payload."""
+    match value, wanted:
+        case dict(), dict():
+            return {k: only(v, wanted[k]) for k, v in value.items() if k in wanted}
+        case list(), list():
+            rest = value[len(wanted) :]
+            return [only(a, b) for a, b in zip(value, wanted, strict=False)] + rest
+    return value
+
+
 def check(
     path: Path, seconds: float, seed: int, limit: int, levels: int = 99, **options: Any
 ) -> int:
+    target = options.get("output_format", "pydantic")
     document = bundle(path)
     generated = oxmodel.generate(path, **options)
     module = ModuleType("generated_models")
@@ -555,7 +590,8 @@ def check(
                 own = changed[name] if name in places else {"$ref": f"#/{prefix}/{pointer}"}
                 schema = {"allOf": [own], **referee}
                 try:
-                    adapter = TypeAdapter(getattr(module, generated.names[name]))
+                    ty = getattr(module, generated.names[name])
+                    adapter: Any = Structs(ty) if target == "msgspec" else TypeAdapter(ty)
                 except Exception as error:  # noqa: BLE001
                     problems["broken"].append(f"{name}: {error}")
                     names = [n for n in names if n != name]
@@ -580,9 +616,11 @@ def check(
             text = json.dumps(payload)
             try:
                 model = adapter.validate_json(text)
-            except ValidationError as error:
+            except ValueError as error:
                 counts["rejected"] += 1
-                first = error.errors(include_url=False, include_context=False)[0]
+                first: Any = error
+                if isinstance(error, ValidationError):
+                    first = error.errors(include_url=False, include_context=False)[0]
                 problems["rejected"].append(f"{name}: {first} in {text[:200]}")
                 continue
             back = json.loads(adapter.dump_json(model, exclude_unset=True))
@@ -590,7 +628,10 @@ def check(
                 # If a check refuses the member of a union that has the property, it is an unknown
                 # one for the member that is left, and these are ignored.
                 ignored = difference.endswith(" is missing") and validator.is_valid(back)
-                kind = "ignored" if ignored and options.get("validators") else "changed"
+                # Other classes don't keep additional properties, and msgspec warns about it.
+                other = target != "pydantic" and difference.endswith(" is missing")
+                loses = other or (ignored and options.get("validators"))
+                kind = "ignored" if loses else "changed"
                 counts[kind] += 1
                 problems[kind].append(f"{name}{difference}")
             for _ in range(6 if options.get("validators") else 0):
@@ -617,7 +658,7 @@ def check(
                 counts["invalid"] += 1
                 try:
                     adapter.validate_json(json.dumps(wrong))
-                except ValidationError:
+                except ValueError:
                     continue
                 counts[f"loose: {kind}"] += 1
                 problems["loose"].append(f"{name}: {kind} at {where}")
@@ -640,6 +681,9 @@ def main() -> None:
     parser.add_argument("--operations", action="store_true")
     parser.add_argument("--parameters", action="store_true")
     parser.add_argument("--response-headers", action="store_true")
+    parser.add_argument(
+        "--output-format", choices=["pydantic", "typed-dict", "msgspec"], default="pydantic"
+    )
     parser.add_argument("--merge-classes", action="store_true")
     parser.add_argument("--validators", action="store_true")
     parser.add_argument("--enum-classes", action="store_true")
@@ -653,6 +697,7 @@ def main() -> None:
         key: getattr(args, key) for key in ("levels", "snake_case", "operations", "parameters")
     }
     options["response_headers"] = args.response_headers
+    options["output_format"] = args.output_format
     options["merge_classes"] = args.merge_classes
     options["validators"] = args.validators
     options["enum_classes"] = args.enum_classes

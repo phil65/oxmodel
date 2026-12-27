@@ -175,6 +175,9 @@ pub fn lower<'a>(
             });
         }
     }
+    for name in options.output_format.reserved() {
+        lowerer.names.reserve(name);
+    }
     if options.enum_classes {
         for base in enums::BASES {
             lowerer.names.reserve(base);
@@ -1757,6 +1760,7 @@ impl<'a> Lowerer<'a> {
             kept: None,
             only_aliases: BTreeSet::new(),
             rivals: BTreeSet::new(),
+            tag: None,
             checks: match &base {
                 Some((base, _)) => self.missing(&Ty::Named(*base), key.1.clone(), target),
                 None => key.1.clone(),

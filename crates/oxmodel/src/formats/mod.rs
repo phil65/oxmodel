@@ -80,6 +80,8 @@ pub struct Problem {
 pub struct Converted {
     pub root: Value,
     pub problems: Vec<Problem>,
+    /// Whether the models are for JSON, and not for data that has Python's types already.
+    pub json: bool,
     /// The options that go with it, if they differ.
     pub options: Option<Options>,
 }
@@ -100,6 +102,7 @@ pub fn convert(
             return Ok(Some(Converted {
                 root: example::schema(source)?,
                 problems: Vec::new(),
+                json: true,
                 options: None,
             }));
         }
@@ -131,6 +134,7 @@ pub fn convert(
     Ok(Some(Converted {
         root: json!({"$defs": definitions.schemas}),
         problems: definitions.problems,
+        json: format != Some(InputFormat::Avro),
         options: own,
     }))
 }

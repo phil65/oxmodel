@@ -32,6 +32,8 @@ what is missing, benchmarks); keep it in step with behavior changes.
   - `overlap`: which classes have to keep unknown properties, as a value may match several members of an `anyOf`.
   - `finalize`: what needs all definitions: identical classes (option), `overlap`, numbers next to boolean literals, `null` of referenced classes, regex engines, field names,
     discriminators, defaults (in this order: each step reads the ones before).
+  - `targets`: only for other output formats than Pydantic: what the types become that these don't have (`msgspec` has many
+    rules for unions), with warnings.
   - `enums`: only with the option: enum classes, their members, and where a `Literal` of the members is needed.
   - `select`: only with the options: what is generated of all definitions, and which warnings are about it
     (`Lowerer::heard`: a type from the `memo` brings its warnings along).
@@ -39,6 +41,7 @@ what is missing, benchmarks); keep it in step with behavior changes.
     inherit the latter, so a subclass resets what its base says about itself.
   - `order`: definitions after those they use; bases always first.
   - `emit` + `layout` + `python`: Python code in the layout of `ruff format`; literals and docstrings. With `types_module`, two modules.
+    `emit/plain`: the classes that are no Pydantic models, and defaults as Python values.
 - `crates/oxmodel-cli/`: the `oxmodel` command (a library too, for the wheel). `load`: reads files and fetches URLs.
   `headers`: which place gets the headers for it.
 - `crates/oxmodel-py/`: PyO3 bindings, PyPI `oxmodel`; the wheel has the command as well.
@@ -64,7 +67,8 @@ uv run --project crates/oxmodel-py --group formats python scripts/formats.py scr
 uv run --project crates/oxmodel-py python scripts/suite.py JSON-Schema-Test-Suite --draft 2020
 ```
 
-`conformance.py` reads documents in several files, and has `--operations`, `--parameters` and `--response-headers`. With `--validators`
+`conformance.py` reads documents in several files, and has `--operations`, `--parameters`, `--response-headers` and
+`--output-format` (`fuzz.py` has it too, both need `--group formats` for `msgspec`). With `--validators`
 (the other two have it too) it also breaks the keywords that the validators enforce: `silent` (accepted without a warning)
 has to be 0 as well.
 Both of the first two read JSON Schemas too (`--levels 6` for recursive ones, where `jsonschema` is slow).
@@ -110,6 +114,7 @@ change in `lower`, `merge` or `finalize`. `rejected` and `changed` have to be 0.
 | Avro | https://avro.apache.org/docs/current/specification/ | 1.12 | `formats/avro.rs` | new logical types |
 | GraphQL | https://spec.graphql.org/ | September 2025, type system documents | `formats/graphql.rs` | new editions |
 | Protobuf | https://protobuf.dev/programming-guides/json/ | proto2, proto3, editions, as JSON | `formats/protobuf.rs` | new editions |
+| msgspec | https://jcristharif.com/msgspec/ | 0.23 (types, constraints, tagged unions) | `targets.rs`, `emit/plain.rs` | new minor versions |
 | Pydantic | https://docs.pydantic.dev/latest/ | 2.11+ (`validate_by_name`, `serialize_by_alias`) | `emit.rs`, `names.rs` (reserved names) | new minor versions |
 
 ## Conventions

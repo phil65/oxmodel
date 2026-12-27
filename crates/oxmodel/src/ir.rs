@@ -324,6 +324,9 @@ pub struct Class {
     /// Properties of other members of a union: no field with an alias may be called like one, or
     /// a value for the other member would fill it. See `overlap`.
     pub rivals: BTreeSet<String>,
+    /// The property that tells it apart in unions and its value, if that is no field: only for
+    /// msgspec, see `targets`.
+    pub tag: Option<Box<(String, String)>>,
     /// Keywords for its properties as a whole; subclasses inherit them.
     pub checks: Vec<CheckId>,
     /// Required properties with a default, see [`crate::Options::constant_defaults`].

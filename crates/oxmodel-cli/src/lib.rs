@@ -9,16 +9,17 @@ use std::path::{Path, PathBuf};
 use std::{error, fs};
 
 use clap::Parser;
-use oxmodel::{InputFormat, Options};
+use oxmodel::{InputFormat, Options, OutputFormat};
 
 pub use headers::Fetch;
 pub use load::{generate, location};
 
-/// Generate Pydantic v2 models from an OpenAPI document or a JSON Schema.
+/// Generate Pydantic v2 models from an OpenAPI document, a JSON Schema or another format.
 #[derive(Parser)]
 #[command(name = "oxmodel", version)]
 struct Args {
-    /// OpenAPI document or JSON Schema, as JSON or YAML (`-`: standard input)
+    /// OpenAPI document or JSON Schema, as JSON or YAML, or a file in another format, see
+    /// `--input-format` (`-`: standard input)
     input: PathBuf,
     /// File to write (default: standard output); left alone if nothing changes
     #[arg(short, long)]
@@ -31,6 +32,10 @@ struct Args {
     /// models for
     #[arg(long, value_name = "FORMAT", value_parser = ["schema", "avro", "graphql", "protobuf", "example"])]
     input_format: Option<String>,
+    /// What to generate: Pydantic models, or `TypedDict`s, dataclasses or `msgspec.Struct`s
+    #[arg(long, value_name = "FORMAT", default_value = "pydantic",
+          value_parser = ["pydantic", "typed-dict", "dataclass", "msgspec"])]
+    output_format: String,
     /// Name for a JSON Schema itself, instead of its title or the file name
     #[arg(long, value_name = "NAME")]
     class_name: Option<String>,
@@ -184,6 +189,7 @@ fn run(args: &Args) -> Result<u8, Box<dyn error::Error>> {
     });
     let options = Options {
         input_format: args.input_format.as_deref().and_then(InputFormat::parse),
+        output_format: OutputFormat::parse(&args.output_format).expect("checked by clap"),
         class_name: args.class_name.clone(),
         base_class: args.base_class.clone(),
         operations: args.operations,

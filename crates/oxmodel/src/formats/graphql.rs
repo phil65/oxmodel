@@ -8,7 +8,7 @@ use serde_json::{Map, Number, Value, json};
 use super::lexer::{Language, Token, Tokens};
 use super::{Definitions, EXCLUSIVE, nullable, reference};
 use crate::Error;
-use crate::names::field_name;
+use crate::names::{field_name, is_attribute};
 
 /// What a query can ask for in all objects.
 const TYPE_NAME: &str = "__typename";
@@ -72,7 +72,7 @@ pub fn read(source: &[u8], snake_case: bool, definitions: &mut Definitions) -> R
     let mut names: HashSet<&str> = fields.map(|field| &*field.name).collect();
     names.insert(TYPE_NAME);
     schema.renamed = names.iter().any(|name| {
-        let own = field_name(name, snake_case, |_| false);
+        let own = field_name(name, snake_case, is_attribute);
         own != **name && names.contains(&*own)
     });
     for (name, definition) in &schema.types {

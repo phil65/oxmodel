@@ -15,9 +15,14 @@ import time
 import warnings
 from pathlib import Path
 from types import ModuleType
-from typing import Any, TypeAliasType
+from typing import Any, TypeAliasType, get_type_hints
 
 import oxmodel
+
+try:
+    import msgspec
+except ImportError:  # only for `--output-format msgspec`
+    msgspec: Any = None
 from conformance import load
 from pydantic import TypeAdapter
 
@@ -138,13 +143,22 @@ def pointers(schema: Any, path: str) -> list[str]:
     return out
 
 
-def build(code: str) -> None:
+def build(code: str, target: str) -> None:
     """Import a module and complete all its types."""
     module = ModuleType("fuzzed_models")
     sys.modules[module.__name__] = module
     exec(compile(code, "models.py", "exec"), module.__dict__)
     for value in list(vars(module).values()):
-        if isinstance(value, TypeAliasType):
+        own = (
+            isinstance(value, TypeAliasType) or getattr(value, "__module__", "") == module.__name__
+        )
+        if target == "msgspec":
+            if own or isinstance(value, TypeAliasType):
+                msgspec.json.Decoder(value)
+        elif target != "pydantic" and isinstance(value, type) and own:
+            get_type_hints(value)
+            TypeAdapter(value)
+        elif isinstance(value, TypeAliasType):
             TypeAdapter(value)
         elif hasattr(value, "model_rebuild") and value.__module__ == module.__name__:
             value.model_rebuild()
@@ -156,6 +170,7 @@ def main() -> None:
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--validators", action="store_true")
+    parser.add_argument("--output-format", default="pydantic")
     args = parser.parse_args()
     warnings.simplefilter("ignore")
     document = load(args.document)
@@ -194,11 +209,12 @@ def main() -> None:
                 "operations": both,
                 "merge_classes": both,
                 "enum_classes": rng.random() < 0.5,
-                "schema_extras": rng.random() < 0.5,
+                "schema_extras": rng.random() < 0.5 and args.output_format == "pydantic",
+                "output_format": args.output_format,
                 "validators": args.validators,
                 "only": list(some)[:1] if rng.random() < 0.2 else (),
             }
-            build(oxmodel.generate(text, **options).code)
+            build(oxmodel.generate(text, **options).code, args.output_format)
         except (Exception, BaseException) as error:
             if isinstance(error, KeyboardInterrupt):
                 raise

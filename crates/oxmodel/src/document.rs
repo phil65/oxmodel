@@ -53,6 +53,8 @@ pub enum Error {
     },
     #[error("can't select {0:?}: {1}")]
     Selection(String, &'static str),
+    #[error("`{0}` is only for Pydantic models, not for other output formats")]
+    OnlyPydantic(&'static str),
     #[error("a base class is needed to leave aliases or their settings to it")]
     NoBaseForAliases,
 }
