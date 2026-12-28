@@ -1,0 +1,26 @@
+#:schema https://raw.githubusercontent.com/phil65/repodeck/main/schema/repodeck.schema.json
+schema_version = 1
+
+[[watch]]
+name = "OpenAPI"
+type = "github-release"
+repo = "OAI/OpenAPI-Specification"
+pin = "3.2.0"
+notes = "Of 3.2 only the methods and `querystring`."
+code = ["crates/oxmodel/src/document.rs", "crates/oxmodel/src/lower.rs"]
+
+[[watch]]
+name = "JSON Schema"
+type = "manual"
+url = "https://json-schema.org/specification"
+pin = "2020-12"
+cadence = "90d"
+code = ["crates/oxmodel/src/json_schema.rs", "crates/oxmodel/src/lower.rs", "crates/oxmodel/src/merge.rs"]
+
+[[watch]]
+name = "Pydantic"
+type = "pypi"
+package = "pydantic"
+pin = "2.11"
+notes = "The oldest version the generated models need; look at new minor versions."
+code = ["crates/oxmodel/src/emit.rs", "crates/oxmodel/src/names.rs"]
